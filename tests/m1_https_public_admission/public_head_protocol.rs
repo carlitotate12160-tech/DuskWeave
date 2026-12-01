@@ -3,8 +3,10 @@
 
 use crate::https_support;
 use crate::native;
-use crate::pub_fixture::{broker, db_now_ms};
-use crate::public_head_fixture::{drive_d1_select_head, setup_public_run};
+use crate::pub_fixture::{assert_db_raise, broker, db_now_ms};
+use crate::public_head_fixture::{
+    PublicCampaign, attempt_event_phases, drive_d1_select_head, setup_public_run,
+};
 use duskweave::m1_effect_control::https::{HttpsBoundary, HttpsEvent, acquire_with_clock};
 use duskweave::m1_https::codec::encode_frame;
 use duskweave::m1_https::ipc::{
@@ -297,8 +299,79 @@ pub(crate) fn run_public_head_step(
     proto
 }
 
+#[derive(Debug, PartialEq)]
+struct UnknownDurableWitness {
+    step_attempt: Option<Uuid>,
+    step_status: String,
+    step_outcome: Option<String>,
+    step_result: Option<Uuid>,
+    session_count: i64,
+    session_id: Uuid,
+    session_gen: i64,
+    ctrl_phase: String,
+    possibly_started: bool,
+    granted_phase: Option<String>,
+    disposal_confirmed: bool,
+    event_phases: Vec<String>,
+    result_count: i64,
+    fence_gen: i64,
+    fence_epoch: i64,
+    charged: Value,
+    held_calls: i64,
+    callbacks: (usize, usize, usize, usize, usize),
+}
+
+fn unknown_durable_witness(
+    a: &mut Client,
+    runs: &mut PgRunStore,
+    camp: &PublicCampaign,
+    proto: &PublicHeadProtocol,
+) -> UnknownDurableWitness {
+    let step = runs.https_step(camp.run_id, 1).unwrap();
+    let row = a
+        .query_one(
+            "SELECT s.sc, s.attempt, s.generation, c.phase, c.possibly_started, c.granted_phase, \
+                    c.disposal_confirmed, (SELECT count(*) FROM execution.live_https_results WHERE run_id=$1), \
+                    f.generation, f.epoch, execution.inference_capacity_snapshot($2,$3)->'charged', \
+                    (execution.https_loop_protected_held($2,$3)->>'calls')::bigint \
+             FROM (SELECT count(*) OVER() sc, attempt, generation FROM execution.live_effect_sessions WHERE run_id=$1) s \
+             JOIN execution.live_effect_control c ON c.attempt=s.attempt \
+             JOIN execution.session_fences f ON f.engagement_id=$2 AND f.campaign_id=$3",
+            &[&camp.run_id, &camp.e, &camp.c],
+        )
+        .unwrap();
+    let att: Uuid = row.get(1);
+    let event_phases = attempt_event_phases(a, att);
+    UnknownDurableWitness {
+        step_attempt: step.head_attempt_id,
+        step_status: step.status,
+        step_outcome: step.head_outcome,
+        step_result: step.head_result_id,
+        session_count: row.get(0),
+        session_id: att,
+        session_gen: row.get(2),
+        ctrl_phase: row.get(3),
+        possibly_started: row.get(4),
+        granted_phase: row.get(5),
+        disposal_confirmed: row.get(6),
+        event_phases,
+        result_count: row.get(7),
+        fence_gen: row.get(8),
+        fence_epoch: row.get(9),
+        charged: row.get(10),
+        held_calls: row.get(11),
+        callbacks: (
+            proto.ready_calls,
+            proto.start_calls,
+            proto.poll_calls,
+            proto.ack_calls,
+            proto.stop_calls,
+        ),
+    }
+}
+
 pub(crate) fn assert_unknown_and_recovery(a: &mut Client) {
-    let (camp, mut runs) = setup_public_run(a, 120);
+    let (mut camp, mut runs) = setup_public_run(a, 120);
     let _ = drive_d1_select_head(a, &camp, &mut runs);
     let mut store = PgHttpsAttemptStore::new(broker());
     let mut proto = PublicHeadProtocol::new(HttpsOutcome::HeadResponse, 200)
@@ -316,21 +389,110 @@ pub(crate) fn assert_unknown_and_recovery(a: &mut Client) {
         runs.release_protected_capacity(camp.run_id, 1, "unknown")
             .is_err()
     );
+    camp.finish_lease();
     runs.unknown(camp.run_id, RunPhase::AcquisitionOne).unwrap();
-    let held: Value = a
+    let before_rec = unknown_durable_witness(a, &mut runs, &camp, &proto);
+    assert_eq!(before_rec.step_attempt, Some(before_rec.session_id));
+    assert_eq!(before_rec.session_count, 1);
+    assert!(before_rec.possibly_started && before_rec.disposal_confirmed);
+    assert_eq!(before_rec.ctrl_phase, "closed");
+    assert_eq!(before_rec.granted_phase.as_deref(), Some("connect"));
+    assert_eq!(before_rec.event_phases, ["reserved", "may_start", "closed"]);
+    assert_eq!(before_rec.result_count, 0);
+    assert_eq!(before_rec.held_calls, 2);
+
+    let run_s = camp.run_id.to_string();
+    let (ok_i, insp) = https_support::cli(&["m1-run-inspect", "--run", &run_s]);
+    assert!(ok_i && insp["status"] == "unknown");
+    assert_eq!(
+        unknown_durable_witness(a, &mut runs, &camp, &proto),
+        before_rec
+    );
+    for _ in 0..2 {
+        let (ok_r, rec) = https_support::cli(&["m1-run-recover", "--run", &run_s]);
+        assert!(ok_r && rec == insp);
+        assert_eq!(
+            unknown_durable_witness(a, &mut runs, &camp, &proto),
+            before_rec
+        );
+    }
+}
+
+pub(crate) fn assert_guarded_block_sql(a: &mut Client) {
+    let assert_block_err = |b: &mut Client, r: Uuid, msg: &str| {
+        let e = b
+            .execute(
+                "SELECT execution.block_https_loop_head($1,1,'live_effect_refused')",
+                &[&r],
+            )
+            .unwrap_err();
+        assert_db_raise(e, "run_terminal_unknown", msg);
+    };
+    let stop_sql = |b: &mut Client, att: Uuid, g: i64, ok: bool| {
+        b.execute(
+            "SELECT execution.live_attempt_stop($1,$2,$3)",
+            &[&att, &g, &ok],
+        )
+        .unwrap();
+    };
+    let reserve_case = |adm: &mut Client, brk: &mut Client| {
+        let (camp, mut runs) = setup_public_run(adm, 120);
+        let _ = drive_d1_select_head(adm, &camp, &mut runs);
+        let rec: Value = brk
+            .query_one(
+                "SELECT execution.live_https_loop_head_reserve($1,1)",
+                &[&camp.run_id],
+            )
+            .unwrap()
+            .get(0);
+        let ipc: HttpsIpcRequest = serde_json::from_value(rec["request"].clone()).unwrap();
+        let g = ipc.session_generation as i64;
+        (camp, runs, ipc.attempt, g)
+    };
+    let mut brk = broker();
+    // Never-started closed+disposed succeeds; reserved and unconfirmed stop reject.
+    let (mut camp1, mut runs1, att1, g1) = reserve_case(a, &mut brk);
+    assert_block_err(&mut brk, camp1.run_id, "cannot block reserved");
+    stop_sql(&mut brk, att1, g1, false);
+    assert_block_err(&mut brk, camp1.run_id, "cannot block unconfirmed");
+    stop_sql(&mut brk, att1, g1, true);
+    brk.execute(
+        "SELECT execution.block_https_loop_head($1,1,'live_effect_refused')",
+        &[&camp1.run_id],
+    )
+    .unwrap();
+    let st1 = runs1.https_step(camp1.run_id, 1).unwrap();
+    assert_eq!(
+        (
+            st1.head_attempt_id,
+            st1.head_outcome.as_deref(),
+            st1.disposition.as_deref()
+        ),
+        (Some(att1), Some("blocked"), Some("live_effect_refused"))
+    );
+    camp1.finish_lease();
+    let _ = runs1.stop(camp1.run_id);
+
+    // Possibly-started attempt cannot be blocked by direct SQL even after close_disposed.
+    let (mut camp2, mut runs2, att2, g2) = reserve_case(a, &mut brk);
+    let _: i64 = brk
         .query_one(
-            "SELECT execution.https_loop_protected_held($1,$2)",
-            &[&camp.e, &camp.c],
+            "SELECT execution.live_attempt_may_start($1,$2)",
+            &[&att2, &g2],
         )
         .unwrap()
         .get(0);
-    // Unresolved unknown step retains its protected capacity hold until terminal release.
-    assert_eq!(held["calls"], 2);
-    let run_s = camp.run_id.to_string();
-    let (ok_i, insp) = https_support::cli(&["m1-run-inspect", "--run", &run_s]);
-    let (ok_r1, rec1) = https_support::cli(&["m1-run-recover", "--run", &run_s]);
-    let (ok_r2, rec2) = https_support::cli(&["m1-run-recover", "--run", &run_s]);
-    assert!(ok_i && ok_r1 && ok_r2);
-    assert_eq!((&rec1, &rec2), (&insp, &insp));
-    assert_eq!(insp["status"], "unknown");
+    stop_sql(&mut brk, att2, g2, true);
+    assert_block_err(&mut brk, camp2.run_id, "cannot block possibly_started");
+    let st2 = runs2.https_step(camp2.run_id, 1).unwrap();
+    let started: bool = a
+        .query_one(
+            "SELECT possibly_started FROM execution.live_effect_control WHERE attempt=$1",
+            &[&att2],
+        )
+        .unwrap()
+        .get(0);
+    assert!(st2.head_outcome.is_none() && started);
+    camp2.finish_lease();
+    let _ = runs2.stop(camp2.run_id);
 }

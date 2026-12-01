@@ -302,16 +302,12 @@ fn run_deadline(record: &duskweave::m1_run::RunRecord) -> std::time::Instant {
         .duration_since(UNIX_EPOCH)
         .expect("clock_unavailable")
         .as_millis();
+    let tp = record.request.timing_profile().expect("timing_profile");
+    let max_run = u128::from(tp.map_or(150000, |t| t.run_ms));
     let remain = u128::try_from(record.deadline_at_ms)
         .ok()
         .and_then(|d| d.checked_sub(now))
-        .filter(|d| {
-            *d <= if record.request.successor() {
-                400000
-            } else {
-                150000
-            }
-        })
+        .filter(|d| *d <= max_run)
         .expect("run_deadline");
     Instant::now() + Duration::from_millis(remain as u64)
 }

@@ -7,7 +7,7 @@ use crate::pub_fixture::{
     register_campaign, sample_release, seed_public_qual,
 };
 use crate::public_head_fixture::{
-    FOUR_FUNCTIONS_0041, PUBLIC_TARGET_IPV4, SQL_0041, admit_operator_reviewed_dns, is_at_0041,
+    FIVE_FUNCTIONS_0041, PUBLIC_TARGET_IPV4, SQL_0041, admit_operator_reviewed_dns, is_at_0041,
 };
 use duskweave::Fail;
 use duskweave::mission::{AssetRef, CampaignId, EngagementId};
@@ -48,9 +48,9 @@ fn proc_digest_snapshot(a: &mut Client) -> BTreeMap<String, String> {
     .collect()
 }
 
-fn assert_four_functions_0041(a: &mut Client) {
+fn assert_five_functions_0041(a: &mut Client) {
     let reference_owner: u32 = catalog_row(a, "execution.run_record").get(4);
-    for &(qualified, secdef, vol, broker_exec) in FOUR_FUNCTIONS_0041 {
+    for &(qualified, secdef, vol, broker_exec) in FIVE_FUNCTIONS_0041 {
         let row = catalog_row(a, qualified);
         let cfg: Vec<String> = row.get(2);
         let oid: u32 = row.get(5);
@@ -91,6 +91,7 @@ fn assert_sibling_roles_refused() {
             "SELECT terrain.current_dns_context_view('{}'::jsonb)",
             "SELECT execution.live_https_loop_head_reserve('00000000-0000-0000-0000-000000000001'::uuid, 1)",
             "SELECT execution.private_live_https_result_shape('{}'::jsonb, '{}'::jsonb, 'head', 1)",
+            "SELECT execution.block_https_loop_head('00000000-0000-0000-0000-000000000001'::uuid, 1, 'x')",
         ] {
             let err = c.query_one(sql, &[]).expect_err(&format!("{var}: {sql}"));
             assert_eq!(
@@ -124,7 +125,7 @@ fn fresh_0040_to_0041_preserves_empty_state() {
     a.batch_execute(SQL_0041).expect("apply exact 0041");
     assert!(is_at_0041(&mut a));
     assert_eq!(empty_counts(&mut a), [0, 0, 0, 0, 0]);
-    assert_four_functions_0041(&mut a);
+    assert_five_functions_0041(&mut a);
     assert_sibling_roles_refused();
 
     let procs_after = proc_digest_snapshot(&mut a);
@@ -133,8 +134,8 @@ fn fresh_0040_to_0041_preserves_empty_state() {
         .filter(|(k, v)| procs_before.get(*k) != Some(*v))
         .map(|(k, _)| k.clone())
         .collect();
-    assert_eq!(changed.len(), 4, "unexpected changed procs: {changed:?}");
-    println!("FRESH_0040_TO_0041_WITNESS counts=[0,0,0,0,0] four_functions=VERIFIED acl=VERIFIED");
+    assert_eq!(changed.len(), 5, "unexpected changed procs: {changed:?}");
+    println!("FRESH_0040_TO_0041_WITNESS counts=[0,0,0,0,0] five_functions=VERIFIED acl=VERIFIED");
 }
 
 #[ignore]
@@ -209,7 +210,7 @@ fn populated_0040_to_0041_preserves_history() {
     a.batch_execute(SQL_0041)
         .expect("apply 0041 over populated 0040");
     assert!(is_at_0041(&mut a));
-    assert_four_functions_0041(&mut a);
+    assert_five_functions_0041(&mut a);
     assert!(
         postgres_terrain_view::read(&mut crate::pub_fixture::broker(), &mission, &[asset], None)
             .is_ok(),

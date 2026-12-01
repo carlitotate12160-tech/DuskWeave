@@ -1,9 +1,10 @@
 -- DW-M1-PUBLIC-HTTPS-EFFECT-LINEAGE-R1: forward public HEAD application-lineage migration over 0040.
--- Replaces exactly four functions:
+-- Replaces exactly five functions:
 --   1. terrain.current_dns_context_view(jsonb)
 --   2. execution.private_live_attempt_bound(execution.live_effect_sessions)
 --   3. execution.private_live_https_result_shape(jsonb, jsonb, text, bigint)
 --   4. execution.live_https_loop_head_reserve(uuid, integer)
+--   5. execution.block_https_loop_head(uuid, integer, text)
 -- Preserves legacy DNS, LAB, controlled-fixture rules, catalog properties, and ACLs.
 BEGIN;
 
@@ -413,7 +414,14 @@ BEGIN
            OR ev.outcome <> 'qualified_dns_claim' OR coalesce(ev.lowest_ttl_seconds, 0) <= 0
            OR now_s < cc.perceived_at
            OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(cc.answers) ans WHERE ans->>'ipv4' = st.resolved_ipv4)
-           OR EXISTS (SELECT 1 FROM terrain.integrity_conflicts ic WHERE ic.engagement_id = a.e AND ic.campaign_id = a.c AND ic.claim_id = cc.claim_id AND ic.blocks_use) THEN
+           OR EXISTS (SELECT 1 FROM terrain.integrity_conflicts ic WHERE ic.engagement_id = a.e AND ic.campaign_id = a.c AND ic.claim_id = cc.claim_id AND ic.blocks_use)
+           OR EXISTS (
+               SELECT 1 FROM terrain.claim_integrity_holds h
+               WHERE h.engagement_id = a.e AND h.campaign_id = a.c
+                 AND h.subject_name = cc.subject_name AND h.claim_kind = cc.claim_kind
+                 AND h.vantage_ref = cc.vantage_ref AND h.resolver_ipv4 = cc.resolver_ipv4
+                 AND h.temporal_frontier >= (cc.payload->>'temporal_frontier')::bigint
+           ) THEN
             RAISE EXCEPTION 'live_premise_ineligible';
         END IF;
         cap_until := least(cc.valid_until, cc.perceived_at + least(ev.lowest_ttl_seconds, 60));
@@ -507,7 +515,14 @@ BEGIN
            OR ev.outcome <> 'qualified_dns_claim' OR coalesce(ev.lowest_ttl_seconds, 0) <= 0
            OR now_s < cc.perceived_at
            OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(cc.answers) ans WHERE ans->>'ipv4' = st.resolved_ipv4)
-           OR EXISTS (SELECT 1 FROM terrain.integrity_conflicts ic WHERE ic.engagement_id = a.e AND ic.campaign_id = a.c AND ic.claim_id = cc.claim_id AND ic.blocks_use) THEN
+           OR EXISTS (SELECT 1 FROM terrain.integrity_conflicts ic WHERE ic.engagement_id = a.e AND ic.campaign_id = a.c AND ic.claim_id = cc.claim_id AND ic.blocks_use)
+           OR EXISTS (
+               SELECT 1 FROM terrain.claim_integrity_holds h
+               WHERE h.engagement_id = a.e AND h.campaign_id = a.c
+                 AND h.subject_name = cc.subject_name AND h.claim_kind = cc.claim_kind
+                 AND h.vantage_ref = cc.vantage_ref AND h.resolver_ipv4 = cc.resolver_ipv4
+                 AND h.temporal_frontier >= (cc.payload->>'temporal_frontier')::bigint
+           ) THEN
             RAISE EXCEPTION 'live_premise_ineligible';
         END IF;
         cap_until := least(cc.valid_until, cc.perceived_at + least(ev.lowest_ttl_seconds, 60));
@@ -648,6 +663,26 @@ BEGIN
         IF prior.writer_oid IS DISTINCT FROM actor THEN RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_effect_refused'; END IF;
         RETURN execution.live_attempt_head_record(prior.attempt);
     END IF;
+    SELECT * INTO st FROM execution.https_loop_steps s1 WHERE s1.run_id = r AND s1.step_index = idx FOR UPDATE;
+    IF NOT FOUND OR st.next_intent_kind IS DISTINCT FROM 'https-head-v1' OR st.head_attempt_id IS NOT NULL
+       OR NOT EXISTS (SELECT 1 FROM execution.autonomous_control y WHERE y.run_id = r AND y.phase = st.acquisition_phase AND y.claimed)
+       OR st.protection_state IS DISTINCT FROM 'protected' OR st.next_decision_id IS NULL OR st.protected_capacity IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_effect_refused';
+    END IF;
+    PERFORM 1 FROM execution.session_fences sf WHERE sf.engagement_id = a.e AND sf.campaign_id = a.c FOR UPDATE;
+    IF EXISTS (
+        SELECT 1 FROM execution.live_effect_sessions ls
+        JOIN execution.live_effect_control lc ON lc.attempt = ls.attempt
+        WHERE (ls.e, ls.c) = (a.e, a.c)
+          AND (lc.phase <> 'closed' OR NOT lc.disposal_confirmed OR (lc.possibly_started AND NOT EXISTS (
+              SELECT 1 FROM execution.live_effect_events z WHERE z.attempt = ls.attempt AND z.phase = 'result_recorded'
+          )))
+    ) OR EXISTS (
+        SELECT 1 FROM execution.inference_reservations h WHERE (h.engagement_id, h.campaign_id) = (a.e, a.c)
+          AND h.record_revision = 1 AND NOT EXISTS (SELECT 1 FROM execution.inference_closures z WHERE (z.e, z.c, z.d) = (a.e, a.c, h.operation_id))
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_sender_not_closed';
+    END IF;
     reg := execution.run_current(r); f := reg->'fields'; p := f->'m1_permission'; lim := p->'campaign_limits'; infer_perm := f->'m1_inference_permission';
     SELECT * INTO q FROM execution.live_qualifications z WHERE z.qualification_ref = a.qualification_ref;
     n_ms := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
@@ -683,25 +718,6 @@ BEGIN
            OR infer_perm#>>'{live_binding,resolver_ipv4}' IS DISTINCT FROM host(q.resolver_ipv4) THEN
             RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_qualification_unavailable';
         END IF;
-    END IF;
-    SELECT * INTO st FROM execution.https_loop_steps s1 WHERE s1.run_id = r AND s1.step_index = idx FOR UPDATE;
-    IF NOT FOUND OR st.next_intent_kind IS DISTINCT FROM 'https-head-v1' OR st.head_attempt_id IS NOT NULL
-       OR NOT EXISTS (SELECT 1 FROM execution.autonomous_control y WHERE y.run_id = r AND y.phase = st.acquisition_phase AND y.claimed)
-       OR st.protection_state IS DISTINCT FROM 'protected' OR st.next_decision_id IS NULL OR st.protected_capacity IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_effect_refused';
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM execution.live_effect_sessions ls
-        JOIN execution.live_effect_control lc ON lc.attempt = ls.attempt
-        WHERE (ls.e, ls.c) = (a.e, a.c)
-          AND (lc.phase <> 'closed' OR NOT lc.disposal_confirmed OR (lc.possibly_started AND NOT EXISTS (
-              SELECT 1 FROM execution.live_effect_events z WHERE z.attempt = ls.attempt AND z.phase = 'result_recorded'
-          )))
-    ) OR EXISTS (
-        SELECT 1 FROM execution.inference_reservations h WHERE (h.engagement_id, h.campaign_id) = (a.e, a.c)
-          AND h.record_revision = 1 AND NOT EXISTS (SELECT 1 FROM execution.inference_closures z WHERE (z.e, z.c, z.d) = (a.e, a.c, h.operation_id))
-    ) THEN
-        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_sender_not_closed';
     END IF;
     IF p IS NULL OR jsonb_typeof(p) <> 'object' OR p->>'policy_version' IS DISTINCT FROM '1'
        OR now_s < (f->>'starts_at')::bigint OR now_s >= (f->>'ends_at')::bigint
@@ -838,7 +854,14 @@ BEGIN
        OR cc.vantage_ref IS DISTINCT FROM (p->>'vantage_ref')::uuid OR cc.resolver_ipv4 IS DISTINCT FROM (p->>'resolver_ipv4')
        OR ev.outcome <> 'qualified_dns_claim' OR coalesce(ev.lowest_ttl_seconds, 0) <= 0 OR now_s < cc.perceived_at
        OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(cc.answers) ans WHERE ans->>'ipv4' = st.resolved_ipv4)
-       OR EXISTS (SELECT 1 FROM terrain.integrity_conflicts ic WHERE ic.engagement_id = a.e AND ic.campaign_id = a.c AND ic.claim_id = cc.claim_id AND ic.blocks_use) THEN
+       OR EXISTS (SELECT 1 FROM terrain.integrity_conflicts ic WHERE ic.engagement_id = a.e AND ic.campaign_id = a.c AND ic.claim_id = cc.claim_id AND ic.blocks_use)
+       OR EXISTS (
+           SELECT 1 FROM terrain.claim_integrity_holds h
+           WHERE h.engagement_id = a.e AND h.campaign_id = a.c
+             AND h.subject_name = cc.subject_name AND h.claim_kind = cc.claim_kind
+             AND h.vantage_ref = cc.vantage_ref AND h.resolver_ipv4 = cc.resolver_ipv4
+             AND h.temporal_frontier >= (cc.payload->>'temporal_frontier')::bigint
+       ) THEN
         RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'live_premise_ineligible';
     END IF;
     cap_until := least(cc.valid_until, cc.perceived_at + least(ev.lowest_ttl_seconds, 60));
@@ -884,6 +907,81 @@ BEGIN
         status = 'acquisition_running', updated_at_ms = n_ms
     WHERE run_id = r AND step_index = idx;
     RETURN execution.live_attempt_head_record(attempt_id);
+END $$;
+
+-- 5. execution.block_https_loop_head(uuid, integer, text) from 0037 + atomic never-started LIVE attempt guard.
+CREATE OR REPLACE FUNCTION execution.block_https_loop_head(r uuid, idx integer, reason text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+#variable_conflict use_variable
+DECLARE
+    x execution.autonomous_runs;
+    st execution.https_loop_steps;
+    ls execution.live_effect_sessions;
+    lc execution.live_effect_control;
+    actor oid;
+    n bigint;
+BEGIN
+    IF NOT pg_has_role(session_user, 'dw_m1_broker', 'MEMBER') OR idx NOT BETWEEN 1 AND 3
+       OR reason IS NULL OR length(reason) NOT BETWEEN 1 AND 128 THEN
+        RAISE EXCEPTION 'run_terminal_unknown';
+    END IF;
+    SELECT * INTO x FROM execution.autonomous_runs WHERE run_id = r;
+    SELECT oid INTO actor FROM pg_catalog.pg_roles WHERE rolname = session_user;
+    IF NOT FOUND OR x.writer_oid <> actor OR x.request->>'version' IS DISTINCT FROM 'm1_https_loop_v1' THEN
+        RAISE EXCEPTION 'run_terminal_unknown';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(x.e::text || ':' || x.c::text, 0));
+    SELECT * INTO st FROM execution.https_loop_steps s1 WHERE s1.run_id = r AND s1.step_index = idx FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'run_terminal_unknown'; END IF;
+    IF st.head_attempt_id IS NOT NULL THEN
+        IF x.request->>'execution_mode' IS DISTINCT FROM 'live'
+           OR st.status IN ('completed', 'terminal', 'unknown', 'stopped')
+           OR st.head_result_id IS NOT NULL OR st.head_outcome IS NOT NULL THEN
+            RAISE EXCEPTION 'run_terminal_unknown';
+        END IF;
+        SELECT * INTO ls FROM execution.live_effect_sessions s2
+        WHERE s2.attempt = st.head_attempt_id FOR UPDATE;
+        IF NOT FOUND OR ls.run_id IS DISTINCT FROM r OR ls.e IS DISTINCT FROM x.e OR ls.c IS DISTINCT FROM x.c
+           OR ls.step_index IS DISTINCT FROM idx OR ls.decision IS DISTINCT FROM st.decision_id
+           OR ls.attempt_kind IS DISTINCT FROM 'head'
+           OR ls.run_kind IS DISTINCT FROM 'm1_https_loop_v1' OR ls.writer_oid IS DISTINCT FROM actor
+           OR ls.request->>'attempt' IS DISTINCT FROM st.head_attempt_id::text
+           OR ls.request->>'session_generation' IS DISTINCT FROM ls.generation::text
+           OR ls.request->>'run_id' IS DISTINCT FROM r::text
+           OR ls.request->>'step_index' IS DISTINCT FROM idx::text THEN
+            RAISE EXCEPTION 'run_terminal_unknown';
+        END IF;
+        SELECT * INTO lc FROM execution.live_effect_control c2
+        WHERE c2.attempt = st.head_attempt_id FOR UPDATE;
+        IF NOT FOUND OR lc.run_id IS DISTINCT FROM r OR lc.phase IS DISTINCT FROM 'closed'
+           OR NOT lc.disposal_confirmed OR lc.possibly_started OR lc.granted_phase IS NOT NULL
+           OR EXISTS (
+               SELECT 1 FROM execution.live_https_results hr
+               WHERE hr.attempt = st.head_attempt_id OR (hr.run_id = r AND hr.step_index = idx)
+           )
+           OR EXISTS (
+               SELECT 1 FROM execution.live_effect_events ev
+               WHERE ev.attempt = st.head_attempt_id
+                 AND (ev.run_id IS DISTINCT FROM r OR ev.generation IS DISTINCT FROM ls.generation
+                      OR ev.phase NOT IN ('reserved', 'stopped', 'closed'))
+           )
+           OR NOT EXISTS (
+               SELECT 1 FROM execution.live_effect_events ev
+               WHERE ev.attempt = st.head_attempt_id AND ev.run_id = r
+                 AND ev.generation = ls.generation AND ev.phase = 'reserved'
+           )
+           OR NOT EXISTS (
+               SELECT 1 FROM execution.live_effect_events ev
+               WHERE ev.attempt = st.head_attempt_id AND ev.run_id = r
+                 AND ev.generation = ls.generation AND ev.phase = 'closed'
+           ) THEN
+            RAISE EXCEPTION 'run_terminal_unknown';
+        END IF;
+    END IF;
+    n := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+    UPDATE execution.https_loop_steps
+    SET head_outcome = 'blocked', disposition = reason, updated_at_ms = n
+    WHERE run_id = r AND step_index = idx;
 END $$;
 
 COMMIT;

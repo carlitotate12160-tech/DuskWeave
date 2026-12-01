@@ -1,6 +1,7 @@
 //! Focused source-eligibility controls called inline by the `public_head` cases.
 #![allow(dead_code)]
 
+use crate::https_support;
 use crate::lab_support;
 use crate::native;
 use crate::pub_fixture::{
@@ -8,8 +9,8 @@ use crate::pub_fixture::{
     sample_release, seed_public_qual, seed_qual,
 };
 use crate::public_head_fixture::{
-    PUBLIC_TARGET_IPV4, PublicCampaign, admit_operator_reviewed_dns, bind_public_step_input,
-    drive_d1_select_head, setup_public_run,
+    PUBLIC_TARGET_IPV4, PublicCampaign, admit_operator_reviewed_dns, drive_d1_select_head,
+    load_mission, mission_for, setup_public_run, setup_public_run_with_dns,
 };
 use duskweave::Fail;
 use duskweave::m1_context::https_loop::PreparedHttpsLoop;
@@ -18,16 +19,15 @@ use duskweave::m1_inference_profile::{
     FIXTURE_PRO_V2_PROFILE, HTTPS_LAB_RESOLVER, HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE,
     LAB_RUN_PROFILE, LIVE_RUN_PROFILE, PRO_V2_PROFILE,
 };
-use duskweave::m1_run::{RunPhase, RunRequest};
 use duskweave::m1_terrain::TerrainSourceKind;
-use duskweave::m1_terrain_input::parse_terrain_dns_request;
+use duskweave::m1_terrain_input::{TerrainDnsRequest, parse_terrain_dns_request};
+use duskweave::m1_terrain_issued::IssuedDnsReference;
 use duskweave::mission::{AssetRef, CampaignId, EngagementId, OperationId, OperatorRef};
 use duskweave::postgres_m1_effect::PgStopWriter;
 use duskweave::postgres_m1_run::PgRunStore;
 use duskweave::postgres_m1_terrain::PgTerrainStore;
 use duskweave::postgres_mission::PgMissionStore;
 use duskweave::postgres_terrain_view;
-use duskweave::registration::MissionStore;
 use duskweave::withdrawal::{WithdrawalReason, WithdrawalRequest};
 use postgres::Client;
 use serde_json::{Value, json};
@@ -60,14 +60,7 @@ pub(crate) fn assert_positive_source_controls(
     );
 
     let mut ms = PgMissionStore::new(native::client("DW_TEST_DATABASE_URL"));
-    let view = ms
-        .mission_view(EngagementId(camp.e), CampaignId(camp.c))
-        .unwrap()
-        .unwrap();
-    let mission = ms
-        .outbox_event(EngagementId(camp.e), CampaignId(camp.c), view.operation_id)
-        .unwrap()
-        .unwrap();
+    let mission = load_mission(&mut ms, camp.e, camp.c);
     let asset = camp.req.context.candidates[0].asset_ref;
     let typed = postgres_terrain_view::read(&mut broker(), &mission, &[asset], None)
         .expect("typed read accepts operator_reviewed_dns under public tuple");
@@ -76,61 +69,35 @@ pub(crate) fn assert_positive_source_controls(
         typed.claims[0].source_kind,
         TerrainSourceKind::OperatorReviewedDns
     );
-
-    let obs_src: String = a
+    let row = a
         .query_one(
-            "SELECT source_kind FROM terrain.observations WHERE engagement_id=$1 AND campaign_id=$2",
-            &[&camp.e, &camp.c],
+            "SELECT (SELECT source_kind FROM terrain.observations WHERE engagement_id=$1 AND campaign_id=$2), \
+                    (SELECT count(*) FROM execution.live_dns_results WHERE run_id=$3), \
+                    (SELECT count(*) FROM execution.fixture_dns_results WHERE run_id=$3)",
+            &[&camp.e, &camp.c, &camp.run_id],
         )
-        .unwrap()
-        .get(0);
-    assert_eq!(obs_src, "operator_reviewed_dns");
-    let dns_res_count: i64 = a
-        .query_one(
-            "SELECT count(*) FROM execution.live_dns_results WHERE run_id=$1",
-            &[&camp.run_id],
-        )
-        .unwrap()
-        .get(0);
-    let fx_dns_count: i64 = a
-        .query_one(
-            "SELECT count(*) FROM execution.fixture_dns_results WHERE run_id=$1",
-            &[&camp.run_id],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!((dns_res_count, fx_dns_count), (0, 0));
-}
-
-fn mission_for(a: &mut Client, reg: &Value) -> (Uuid, Uuid, duskweave::mission::MissionRegistered) {
-    let e = Uuid::parse_str(reg["engagement_id"].as_str().unwrap()).unwrap();
-    let c = Uuid::parse_str(reg["campaign_id"].as_str().unwrap()).unwrap();
-    register_campaign(reg).unwrap();
-    let _ = a;
-    let mut ms = PgMissionStore::new(native::client("DW_TEST_DATABASE_URL"));
-    let mv = ms
-        .mission_view(EngagementId(e), CampaignId(c))
-        .unwrap()
         .unwrap();
-    let m = ms
-        .outbox_event(EngagementId(e), CampaignId(c), mv.operation_id)
-        .unwrap()
-        .unwrap();
-    (e, c, m)
+    assert_eq!(
+        (
+            row.get::<_, String>(0).as_str(),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        ("operator_reviewed_dns", 0, 0)
+    );
 }
 
 fn assert_sql_view_rejects_operator_dns(a: &mut Client, reg: &Value, label: &str) {
     let now_s = db_now_ms(a) / 1000;
-    let (e, c, mission) = mission_for(a, reg);
+    let (_, _, mission) = mission_for(reg);
     let _ = admit_operator_reviewed_dns(reg, "198.51.100.10", 120, now_s - 5, 0, true);
     let asset = AssetRef(Uuid::parse_str(reg["included_assets"][0].as_str().unwrap()).unwrap());
     let err = postgres_terrain_view::read(&mut broker(), &mission, &[asset], None)
         .expect_err(&format!("{label}: operator_reviewed_dns must be rejected"));
     assert_eq!(err, Fail::State("incompatible_lineage"), "{label}");
-    let _ = (e, c);
 }
 
-fn assert_fixture_sub_rejected_in_public(a: &mut Client) {
+fn assert_fixture_sub_integrity_rejected_in_public(a: &mut Client) {
     let now = db_now_ms(a);
     let (e, c, qref, rel) = (
         Uuid::new_v4(),
@@ -140,7 +107,7 @@ fn assert_fixture_sub_rejected_in_public(a: &mut Client) {
     );
     seed_public_qual(a, qref, &rel);
     let reg = public_registration_json(e, c, qref, &rel, now / 1000);
-    let (_, _, mission) = mission_for(a, &reg);
+    let (_, _, mission) = mission_for(&reg);
     let (_, dns_req) =
         admit_operator_reviewed_dns(&reg, PUBLIC_TARGET_IPV4, 120, now / 1000 - 5, 0, true);
     a.execute(
@@ -151,43 +118,133 @@ fn assert_fixture_sub_rejected_in_public(a: &mut Client) {
     )
     .unwrap();
     let asset = AssetRef(Uuid::parse_str(dns_req["asset_ref"].as_str().unwrap()).unwrap());
-    let err = postgres_terrain_view::read(&mut broker(), &mission, &[asset], None)
-        .expect_err("public mode must reject fixture_dns_acquisition");
+    let err = postgres_terrain_view::read(&mut broker(), &mission, &[asset], None).expect_err(
+        "integrity check: public mode must reject tampered fixture_dns_acquisition row",
+    );
     assert_eq!(err, Fail::State("incompatible_lineage"));
+}
+
+fn assert_controlled_fixture_intake_and_public_rejection(a: &mut Client) {
+    // Positive path: genuine controlled-fixture result -> owner intake -> SQL/typed-view.
+    let (_srv, reqs) = https_support::start_server(https_support::principal_witness_proposal);
+    let q = https_support::registered_with(0xf403, |_| {});
+    let (ok, receipt) = https_support::run_cli(&q);
+    assert!(ok, "controlled-fixture CLI failed: {receipt}");
+    assert_eq!(
+        (&receipt["status"], reqs.lock().unwrap().len()),
+        (&json!("completed"), 4)
+    );
+    let m = &q["context"]["mission"];
+    let fe = Uuid::parse_str(m["engagement_id"].as_str().unwrap()).unwrap();
+    let fc = Uuid::parse_str(m["campaign_id"].as_str().unwrap()).unwrap();
+    let row = a
+        .query_one(
+            "SELECT o.source_kind, fr.result FROM terrain.observations o \
+             JOIN execution.fixture_dns_results fr ON fr.result=o.correlation_id \
+             WHERE o.engagement_id=$1 AND o.campaign_id=$2",
+            &[&fe, &fc],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "fixture_dns_acquisition");
+    let iref = IssuedDnsReference::controlled_fixture(
+        EngagementId(fe),
+        CampaignId(fc),
+        row.get(1),
+        https_support::RUN_PROFILE,
+    )
+    .unwrap();
+    let mut ms = PgMissionStore::new(native::client("DW_TEST_DATABASE_URL"));
+    let mut ts = PgTerrainStore::new(native::client("DW_TERRAIN_DATABASE_URL"));
+    assert!(ts.record_issued(&mut ms, &iref).unwrap().is_ok());
+    let fm = load_mission(&mut ms, fe, fc);
+    let fa = AssetRef(Uuid::parse_str(q["seed_names"][0]["asset_ref"].as_str().unwrap()).unwrap());
+    let typed = postgres_terrain_view::read(&mut broker(), &fm, &[fa], None).unwrap();
+    assert_eq!(
+        typed.claims[0].source_kind,
+        TerrainSourceKind::FixtureDnsAcquisition
+    );
+
+    // Negative path: public campaign rejects fixture_dns_acquisition intake with 0 owner rows.
+    let (now, rel) = (db_now_ms(a), sample_release());
+    let [pe, pc, pq] = [(); 3].map(|_| Uuid::new_v4());
+    seed_public_qual(a, pq, &rel);
+    let reg = public_registration_json(pe, pc, pq, &rel, now / 1000);
+    register_campaign(&reg).unwrap();
+    let pub_fx = json!({
+        "version": "m1_terrain_dns_issued_observation_v1", "engagement_id": pe, "campaign_id": pc,
+        "operator_ref": reg["operator_ref"], "expected_mission_revision": 1, "goal_ref": reg["goal_ref"],
+        "exercise_mode": "blind", "correlation_id": Uuid::new_v4(), "source_kind": "fixture_dns_acquisition",
+        "vantage_ref": reg["m1_permission"]["vantage_ref"], "resolver_ipv4": reg["m1_permission"]["resolver_ipv4"],
+        "subject_name": reg["m1_permission"]["contact_rules"][0]["rule"]["exact"],
+        "asset_ref": reg["included_assets"][0], "expected_claim_revision": 0, "perceived_at": now / 1000 - 5,
+        "uncertainty_seconds": 0, "transport": "udp", "qtype": "A", "qclass": "IN", "rcode": "noerror",
+        "truncated": false, "completeness": "complete", "limitations": ["single_vantage_only"],
+        "answers": [{"ipv4": PUBLIC_TARGET_IPV4, "ttl_seconds": 120}]
+    });
+    assert_eq!(
+        parse_terrain_dns_request(&serde_json::to_vec(&pub_fx).unwrap()).unwrap_err(),
+        Fail::Input("issued_source_requires_owner_reference")
+    );
+    let raw_fx: TerrainDnsRequest = serde_json::from_value(pub_fx).unwrap();
+    assert_eq!(
+        ts.record_dns(&mut ms, &raw_fx, OperationId(Uuid::new_v4()))
+            .unwrap_err(),
+        Fail::State("terrain_accept_refused")
+    );
+    let (e_pub, c_pub) = (EngagementId(pe), CampaignId(pc));
+    let fx_res: Uuid = row.get(1);
+    let r_pub =
+        IssuedDnsReference::controlled_fixture(e_pub, c_pub, fx_res, HTTPS_PUBLIC_RUN_PROFILE);
+    assert_eq!(
+        r_pub.err(),
+        Some(Fail::Input("invalid_issued_source_reference"))
+    );
+    let bad =
+        IssuedDnsReference::controlled_fixture(e_pub, c_pub, fx_res, https_support::RUN_PROFILE)
+            .unwrap();
+    assert_eq!(
+        ts.record_issued(&mut ms, &bad).unwrap_err(),
+        Fail::State("issued_result_unavailable")
+    );
+    let owner_rows: i64 = a
+        .query_one(
+            "SELECT (SELECT count(*) FROM terrain.observations WHERE engagement_id=$1 AND campaign_id=$2) \
+                  + (SELECT count(*) FROM terrain.current_claims WHERE engagement_id=$1 AND campaign_id=$2) \
+                  + (SELECT count(*) FROM terrain.outbox WHERE engagement_id=$1 AND campaign_id=$2)",
+            &[&pe, &pc],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(owner_rows, 0);
 }
 
 fn assert_legacy_and_lab_lanes_reject_operator_dns(a: &mut Client) {
     let now = db_now_ms(a);
     let rel = sample_release();
+    let mut seed = |profile, kind, resolver| {
+        let q = Uuid::new_v4();
+        seed_qual(
+            a,
+            q,
+            profile,
+            kind,
+            resolver,
+            &rel,
+            (now - 60_000, now + 3_600_000),
+        )
+        .unwrap();
+        q
+    };
+    let lab_reg =
+        |q| lab_support::lab_registration_json(Uuid::new_v4(), Uuid::new_v4(), q, &rel, now / 1000);
     // 1. HTTPS LAB rejects operator_reviewed_dns.
-    let q_hlab = Uuid::new_v4();
-    seed_qual(
-        a,
-        q_hlab,
-        HTTPS_LAB_RUN_PROFILE,
-        "HTTPS_LOOP_LAB",
-        HTTPS_LAB_RESOLVER,
-        &rel,
-        (now - 60_000, now + 3_600_000),
-    )
-    .unwrap();
-    let reg_hlab = lab_support::lab_registration_json(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        q_hlab,
-        &rel,
-        now / 1000,
-    );
-    assert_sql_view_rejects_operator_dns(a, &reg_hlab, "https_lab");
+    let q_hlab = seed(HTTPS_LAB_RUN_PROFILE, "HTTPS_LOOP_LAB", HTTPS_LAB_RESOLVER);
+    let q_dns_live = seed(LIVE_RUN_PROFILE, "LIVE", PUBLIC_RESOLVER);
+    let q_dns_lab = seed(LAB_RUN_PROFILE, "LAB", HTTPS_LAB_RESOLVER);
+    assert_sql_view_rejects_operator_dns(a, &lab_reg(q_hlab), "https_lab");
 
     // 2. HTTPS controlled fixture rejects operator_reviewed_dns.
-    let mut reg_fx = lab_support::lab_registration_json(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        q_hlab,
-        &rel,
-        now / 1000,
-    );
+    let mut reg_fx = lab_reg(q_hlab);
     let ip_fx = reg_fx["m1_inference_permission"].as_object_mut().unwrap();
     ip_fx.insert("version".into(), json!("m1_https_loop_v1"));
     ip_fx.insert("run_profile".into(), json!("m1_https_loop_v1"));
@@ -201,41 +258,13 @@ fn assert_legacy_and_lab_lanes_reject_operator_dns(a: &mut Client) {
     assert_sql_view_rejects_operator_dns(a, &reg_fx, "https_fixture");
 
     // 3. Legacy live DNS and legacy LAB DNS reject operator_reviewed_dns.
-    let q_dns_live = Uuid::new_v4();
-    seed_qual(
-        a,
-        q_dns_live,
-        LIVE_RUN_PROFILE,
-        "LIVE",
-        PUBLIC_RESOLVER,
-        &rel,
-        (now - 60_000, now + 3_600_000),
-    )
-    .unwrap();
     let mut reg_dns_live =
         public_registration_json(Uuid::new_v4(), Uuid::new_v4(), q_dns_live, &rel, now / 1000);
     reg_dns_live["m1_inference_permission"]["version"] = json!("m1_inference_permission_v6");
     reg_dns_live["m1_inference_permission"]["run_profile"] = json!(LIVE_RUN_PROFILE);
     assert_sql_view_rejects_operator_dns(a, &reg_dns_live, "legacy_live_dns");
 
-    let q_dns_lab = Uuid::new_v4();
-    seed_qual(
-        a,
-        q_dns_lab,
-        LAB_RUN_PROFILE,
-        "LAB",
-        HTTPS_LAB_RESOLVER,
-        &rel,
-        (now - 60_000, now + 3_600_000),
-    )
-    .unwrap();
-    let mut reg_dns_lab = lab_support::lab_registration_json(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        q_dns_lab,
-        &rel,
-        now / 1000,
-    );
+    let mut reg_dns_lab = lab_reg(q_dns_lab);
     let ip = &mut reg_dns_lab["m1_inference_permission"];
     ip["version"] = json!("m1_inference_permission_v6");
     ip["run_profile"] = json!(LAB_RUN_PROFILE);
@@ -251,56 +280,26 @@ fn assert_legacy_and_lab_lanes_reject_operator_dns(a: &mut Client) {
     assert_ne!(FIXTURE_PRO_V2_PROFILE, PRO_V2_PROFILE);
 }
 
-fn setup_reserve_premise_case(
+fn assert_reserve_refused_without_session(
     a: &mut Client,
-    ttl_seconds: i64,
-    commit_history: bool,
-    mutate_after_d1: impl FnOnce(&mut Client, &mut PgRunStore, &PublicCampaign, OperationId, Value),
+    run_id: Uuid,
+    allowed_errs: &[&str],
 ) -> String {
-    let (e, c, run_id, qref) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    let rel = sample_release();
-    seed_public_qual(a, qref, &rel);
-    let now_ms = db_now_ms(a);
-    let reg = public_registration_json(e, c, qref, &rel, now_ms / 1000);
-    register_campaign(&reg).unwrap();
-    let (dns_op, dns_json) = admit_operator_reviewed_dns(
-        &reg,
-        PUBLIC_TARGET_IPV4,
-        ttl_seconds,
-        (now_ms / 1000) - 5,
-        0,
-        commit_history,
-    );
-    let req_v =
-        crate::pub_fixture::public_run_request_json(&reg, run_id, qref, &rel, now_ms + 600_000);
-    let req = RunRequest::parse(&serde_json::to_vec(&req_v).unwrap()).unwrap();
-    let mut runs = PgRunStore::new(broker());
-    assert!(runs.start(&req, &rel).unwrap());
-    let rec = runs.inspect(run_id).unwrap();
-    let camp = PublicCampaign {
-        e,
-        c,
-        run_id,
-        qref,
-        rel,
-        now_ms,
-        reg,
-        req,
-        rec,
-    };
-    let _ = drive_d1_select_head(a, &camp, &mut runs);
-    mutate_after_d1(a, &mut runs, &camp, dns_op, dns_json);
     let err = broker()
         .query_one(
             "SELECT execution.live_https_loop_head_reserve($1,1)",
             &[&run_id],
         )
-        .expect_err("ineligible operator premise must fail reserve");
+        .expect_err("expected reserve refusal");
+    let msg = err
+        .as_db_error()
+        .expect("PostgreSQL error")
+        .message()
+        .to_string();
+    assert!(
+        allowed_errs.contains(&msg.as_str()),
+        "expected {allowed_errs:?}, got {msg}"
+    );
     let count: i64 = a
         .query_one(
             "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1",
@@ -309,14 +308,27 @@ fn setup_reserve_premise_case(
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
-    let _ = runs.stop(run_id);
-    let _ = RunPhase::AcquisitionOne;
-    let _ = bind_public_step_input;
-    err.as_db_error().unwrap().message().to_string()
+    msg
+}
+
+fn setup_reserve_premise_case(
+    a: &mut Client,
+    ttl_seconds: i64,
+    commit_history: bool,
+    mutate_after_d1: impl FnOnce(&mut Client, &mut PgRunStore, &PublicCampaign, OperationId, Value),
+) -> String {
+    let (camp, mut runs, dns_op, dns_json) =
+        setup_public_run_with_dns(a, ttl_seconds, commit_history);
+    let _ = drive_d1_select_head(a, &camp, &mut runs);
+    mutate_after_d1(a, &mut runs, &camp, dns_op, dns_json);
+    let msg = assert_reserve_refused_without_session(a, camp.run_id, &["live_premise_ineligible"]);
+    let _ = runs.stop(camp.run_id);
+    msg
 }
 
 pub(crate) fn assert_negative_source_controls(a: &mut Client) {
-    assert_fixture_sub_rejected_in_public(a);
+    assert_fixture_sub_integrity_rejected_in_public(a);
+    assert_controlled_fixture_intake_and_public_rejection(a);
     assert_legacy_and_lab_lanes_reject_operator_dns(a);
 
     // History-pending operator premise (no trajectory.terrain_history accepted row).
@@ -368,45 +380,27 @@ fn reserve_should_refuse_any(
     mutate_sql: impl FnOnce(&mut Client, &PublicCampaign),
     allowed_errs: &[&str],
 ) {
-    let (camp, mut runs) = setup_public_run(a, 120);
+    let (mut camp, mut runs) = setup_public_run(a, 120);
     let _ = drive_d1_select_head(a, &camp, &mut runs);
+    camp.finish_lease();
     mutate_sql(a, &camp);
-    let err = broker()
-        .query_one(
-            "SELECT execution.live_https_loop_head_reserve($1,1)",
-            &[&camp.run_id],
-        )
-        .expect_err("expected reserve refusal");
-    let db = err.as_db_error().expect("expected PostgreSQL error");
-    assert!(
-        allowed_errs.contains(&db.message()),
-        "expected {allowed_errs:?}, got {}",
-        db.message()
-    );
-    let count: i64 = a
-        .query_one(
-            "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1",
-            &[&camp.run_id],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(count, 0);
+    assert_reserve_refused_without_session(a, camp.run_id, allowed_errs);
     let _ = runs.stop(camp.run_id);
 }
 
 pub(crate) fn assert_reserve_negative_matrix(a: &mut Client) {
-    let bad_quals = [
+    let bad_quals: [(&str, &str, &str, Option<&str>); 2] = [
         (
             HTTPS_PUBLIC_RUN_PROFILE,
             "LIVE",
             PUBLIC_RESOLVER,
-            "f".repeat(64),
+            Some(&"f".repeat(64)),
         ),
         (
             "autonomous-https-genai-lab-v1",
             "HTTPS_LOOP_LAB",
             "192.0.2.53",
-            String::new(),
+            None,
         ),
     ];
     for (rp, lane, resv, rel_override) in bad_quals {
@@ -414,11 +408,7 @@ pub(crate) fn assert_reserve_negative_matrix(a: &mut Client) {
             a,
             |adm, camp| {
                 let (now, q_id) = (db_now_ms(adm), Uuid::new_v4());
-                let rel = if rel_override.is_empty() {
-                    &camp.rel
-                } else {
-                    &rel_override
-                };
+                let rel = rel_override.unwrap_or(&camp.rel);
                 seed_qual(
                     adm,
                     q_id,
@@ -441,22 +431,23 @@ pub(crate) fn assert_reserve_negative_matrix(a: &mut Client) {
             ],
         );
     }
-    for bad_ip in ["198.51.100.10", "127.0.0.1", "10.0.0.1"] {
+    for (set_sql, expected) in [
+        ("resolved_ipv4='198.51.100.10'", "live_policy_denied"),
+        ("resolved_ipv4='127.0.0.1'", "live_policy_denied"),
+        ("resolved_ipv4='10.0.0.1'", "live_policy_denied"),
+        ("protection_state='none'", "live_effect_refused"),
+    ] {
+        let sql = format!(
+            "UPDATE execution.https_loop_steps SET {set_sql} WHERE run_id=$1 AND step_index=1"
+        );
         reserve_should_refuse_any(
             a,
             |adm, camp| {
-                adm.execute("UPDATE execution.https_loop_steps SET resolved_ipv4=$1 WHERE run_id=$2 AND step_index=1", &[&bad_ip, &camp.run_id]).unwrap();
+                adm.execute(&sql, &[&camp.run_id]).unwrap();
             },
-            &["live_policy_denied"],
+            &[expected],
         );
     }
-    reserve_should_refuse_any(
-        a,
-        |adm, camp| {
-            adm.execute("UPDATE execution.https_loop_steps SET protection_state='none' WHERE run_id=$1 AND step_index=1", &[&camp.run_id]).unwrap();
-        },
-        &["live_effect_refused"],
-    );
     reserve_should_refuse_any(
         a,
         |_, camp| {

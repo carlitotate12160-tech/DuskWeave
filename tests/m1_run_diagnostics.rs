@@ -452,7 +452,25 @@ fn expired_acquisition_phase_publishes_diagnosis_within_remaining_run_budget() {
         .iter()
         .find(|d| d["phase"] == "acquisition")
         .expect("expired phase must be diagnosable from a fresh process");
-    assert!(diagnostic["elapsed_ms"].as_u64().unwrap() >= 59000);
+    let elapsed_ms = diagnostic["elapsed_ms"]
+        .as_u64()
+        .expect("finite elapsed_ms");
+    let claimed = brackets.claimed.unwrap();
+    let ms = |t: std::time::Instant| t.saturating_duration_since(brackets.started).as_millis();
+    let min_ms = ms(brackets.earliest_stop)
+        .saturating_sub(ms(claimed) + brackets.uncertainty.as_millis())
+        .saturating_sub(2) as u64;
+    let max_ms = (ms(done) + brackets.uncertainty.as_millis()).saturating_add(2) as u64;
+    assert!(
+        elapsed_ms > 0 && elapsed_ms >= min_ms && elapsed_ms <= max_ms,
+        "elapsed_ms={elapsed_ms} out of [{min_ms},{max_ms}] started=0ms claimed={}ms earliest={}ms child_done={}ms expiry_upper={}ms done={}ms unc={}ms: {diagnostic}",
+        ms(claimed),
+        ms(brackets.earliest_stop),
+        ms(child_done),
+        ms(expiry_upper),
+        ms(done),
+        brackets.uncertainty.as_millis()
+    );
     assert_eq!(diagnostic["cause"], "phase_deadline");
     assert_eq!(diagnostic["cause_source"], "parent_observed");
     assert_eq!(receipt["diagnostics"], fresh["diagnostics"]);
@@ -462,17 +480,8 @@ fn expired_acquisition_phase_publishes_diagnosis_within_remaining_run_budget() {
         assert_eq!(recovered[key], fresh[key], "{key}");
     }
     println!(
-        "expired_phase parent_ms={parent_ms} started={}ms claimed={}ms \
-         expiry_slack={}ms child_done={}ms parent_done={}ms diagnostic={diagnostic}",
-        brackets
-            .started
-            .saturating_duration_since(launched)
-            .as_millis(),
-        brackets
-            .claimed
-            .unwrap()
-            .saturating_duration_since(launched)
-            .as_millis(),
+        "expired_phase parent_ms={parent_ms} claimed={}ms expiry_slack={}ms child_done={}ms parent_done={}ms diagnostic={diagnostic}",
+        claimed.saturating_duration_since(launched).as_millis(),
         expiry_upper
             .saturating_duration_since(child_done)
             .as_millis(),

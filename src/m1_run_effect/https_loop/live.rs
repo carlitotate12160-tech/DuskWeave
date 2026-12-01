@@ -61,11 +61,11 @@ fn live_loop_mode(run: &RunRecord) -> Res<LiveLoopMode> {
 }
 
 pub(super) fn acquire(run: &RunRecord, phase: RunPhase) -> Res<()> {
-    let _ = live_loop_mode(run)?;
+    let mode = live_loop_mode(run)?;
     let mut broker = PgRunStore::new(m1_reasoning_cli::broker_connection()?);
     let (mut dns, mut head, mut d_dns, mut d_head) = (
         run_dns_controller,
-        run_head_controller,
+        production_head_controller(mode),
         deliver_dns,
         deliver_https_step,
     );
@@ -76,6 +76,17 @@ pub(super) fn acquire(run: &RunRecord, phase: RunPhase) -> Res<()> {
         deliver_head: &mut d_head,
     };
     acquire_with(&mut broker, run, phase, &mut ops)
+}
+
+fn production_head_controller(mode: LiveLoopMode) -> fn(Uuid, u32) -> Res<()> {
+    match mode {
+        LiveLoopMode::Lab => run_head_controller,
+        LiveLoopMode::Public => refuse_public_head,
+    }
+}
+
+fn refuse_public_head(_run_id: Uuid, _step: u32) -> Res<()> {
+    Err(Fail::State("live_effect_refused"))
 }
 
 pub(super) fn acquire_with(
@@ -213,17 +224,25 @@ fn acquire_head_only(
     let id = run.request.run_id;
     let step_u32 = u32::try_from(step_idx).map_err(|_| Fail::State("run_phase_refused"))?;
     if let Err(err) = (ops.run_head)(id, step_u32) {
-        let step = broker.https_step(id, step_idx)?;
-        if step.head_attempt_id.is_none()
-            && let Fail::State(reason) = err
-            && is_pre_effect_refusal(reason)
-        {
-            return broker.block_https_head(id, step_idx, reason);
-        }
-        let _ = broker.mark_https_effect_unknown(id, step_idx, "head", failure_tag(&err));
-        return Err(err);
+        return handle_head_error(broker, id, step_idx, err);
     }
     (ops.deliver_head)(broker, run, step_idx)
+}
+
+fn handle_head_error(broker: &mut PgRunStore, id: Uuid, step_idx: usize, err: Fail) -> Res<()> {
+    let step = broker.https_step(id, step_idx)?;
+    if let Fail::State(reason) = err
+        && is_head_blockable_refusal(reason)
+    {
+        if step.head_attempt_id.is_none() {
+            return broker.block_https_head(id, step_idx, reason);
+        }
+        if broker.block_https_head(id, step_idx, reason).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = broker.mark_https_effect_unknown(id, step_idx, "head", failure_tag(&err));
+    Err(err)
 }
 
 fn run_dns_controller(run_id: Uuid, step: u32, kind: &'static str) -> Res<()> {
@@ -242,6 +261,10 @@ fn is_pre_effect_refusal(code: &str) -> bool {
     PRE_EFFECT_REFUSALS.contains(&code)
 }
 
+fn is_head_blockable_refusal(code: &str) -> bool {
+    is_pre_effect_refusal(code) || code == "live_effect_release_refused"
+}
+
 fn failure_tag(err: &Fail) -> &'static str {
     match err {
         Fail::State(code)
@@ -253,6 +276,9 @@ fn failure_tag(err: &Fail) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/support/m1_public_head_failure.rs"]
+mod public_head_failure_tests;
 #[cfg(test)]
 #[path = "../../../tests/support/m1_public_head_dispatch.rs"]
 mod public_head_tests;

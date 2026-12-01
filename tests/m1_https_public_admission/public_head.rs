@@ -14,6 +14,7 @@ use crate::public_head_source::{
     assert_negative_source_controls, assert_positive_source_controls,
     assert_reserve_negative_matrix,
 };
+use crate::{public_head_decision, public_head_fencing};
 use duskweave::Fail;
 use duskweave::m1_https::ipc::{
     HTTPS_IPC_MAX_CONTROL, HTTPS_IPC_MAX_FRAME, HttpsIpcRequest, HttpsOutcome,
@@ -37,7 +38,7 @@ fn assert_outcome_lineage_episode(
     status_code: u16,
     expected_outcome_str: &str,
 ) {
-    let (camp, mut runs) = setup_public_run(a, 120);
+    let (mut camp, mut runs) = setup_public_run(a, 120);
     let (d1_prep, d1_pack, d1_gen, d1_rep) = drive_d1_select_head(a, &camp, &mut runs);
     let d1_pack_val: Value = serde_json::from_str(d1_prep.prepared.utf8()).unwrap();
     assert_positive_source_controls(&d1_prep, &d1_pack_val, a, &camp);
@@ -150,6 +151,7 @@ fn assert_outcome_lineage_episode(
     else {
         panic!("expected D2 terminal defer");
     };
+    camp.finish_lease();
     runs.terminate_https_loop(camp.run_id, 2, reason).unwrap();
 
     let held: Value = a
@@ -216,7 +218,7 @@ fn public_head_application_lineage_consumes_feedback() {
 }
 
 fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {
-    let (camp, mut runs) = setup_public_run(a, 120);
+    let (mut camp, mut runs) = setup_public_run(a, 120);
     let _ = drive_d1_select_head(a, &camp, &mut runs);
     let mut brk = broker();
     let rec: Value = brk
@@ -251,13 +253,52 @@ fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {
         )
         .unwrap()
         .get(0);
-    let _: i64 = brk
+    let _ = brk
         .query_one(
             "SELECT execution.live_attempt_head_phase($1,$2,'head')",
             &[&ipc.attempt, &g],
         )
         .unwrap()
+        .get::<_, i64>(0);
+
+    // Before STOP, an otherwise-current HEAD attempt passes live_attempt_current,
+    // while varying only attempt_kind to dns_refresh fails with P0001/live_effect_refused.
+    let cur_dl: i64 = brk
+        .query_one(
+            "SELECT execution.live_attempt_current($1,$2)",
+            &[&ipc.attempt, &g],
+        )
+        .unwrap()
         .get(0);
+    assert!(cur_dl >= ipc.deadline_at_ms);
+    a.execute(
+        "UPDATE execution.live_effect_sessions SET attempt_kind='dns_refresh' WHERE attempt=$1",
+        &[&ipc.attempt],
+    )
+    .unwrap();
+    let bound_err = brk
+        .query_one(
+            "SELECT execution.live_attempt_current($1,$2)",
+            &[&ipc.attempt, &g],
+        )
+        .expect_err("non-head public attempt_kind must be refused before STOP");
+    assert_db_raise(
+        bound_err,
+        "live_effect_refused",
+        "public non-head attempt_kind",
+    );
+    a.execute(
+        "UPDATE execution.live_effect_sessions SET attempt_kind='head' WHERE attempt=$1",
+        &[&ipc.attempt],
+    )
+    .unwrap();
+    assert!(
+        brk.query_one(
+            "SELECT execution.live_attempt_current($1,$2)",
+            &[&ipc.attempt, &g],
+        )
+        .is_ok()
+    );
 
     let obs_ms = ipc
         .authority_evaluated_at_ms
@@ -358,26 +399,19 @@ fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {
         &[&ipc.attempt, &g],
     )
     .unwrap();
-    // Private attempt bound rejects non-head public attempt kind (dns_refresh).
-    a.execute(
-        "UPDATE execution.live_effect_sessions SET attempt_kind='dns_refresh' WHERE attempt=$1",
-        &[&ipc.attempt],
-    )
-    .unwrap();
-    let bound_err = brk
+    let stopped_err = brk
         .query_one(
             "SELECT execution.live_attempt_current($1,$2)",
             &[&ipc.attempt, &g],
         )
-        .unwrap_err();
-    assert!(bound_err.as_db_error().is_some());
-    a.execute(
-        "UPDATE execution.live_effect_sessions SET attempt_kind='head' WHERE attempt=$1",
-        &[&ipc.attempt],
-    )
-    .unwrap();
+        .expect_err("stopped/closed attempt must be refused");
+    assert_db_raise(
+        stopped_err,
+        "live_effect_stopped",
+        "stopped attempt current-use",
+    );
 
-    // Conflicting duplicate Terrain HTTPS delivery -> terrain_identity_conflict.
+    // Identical duplicate Terrain HTTPS delivery succeeds idempotently; conflicting replay -> Fail::Conflict("input_mismatch").
     let step1 = runs.https_step(camp.run_id, 1).unwrap();
     let op = duskweave::mission::OperationId(step1.head_terrain_operation_id.unwrap());
     let mut ms = PgMissionStore::new(native::client("DW_TEST_DATABASE_URL"));
@@ -385,6 +419,10 @@ fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {
     let ev = PgHttpsTerrainStore::new(&mut ts)
         .record_https(&mut ms, &ok_head, op)
         .unwrap();
+    let ev_dup = PgHttpsTerrainStore::new(&mut ts)
+        .record_https(&mut ms, &ok_head, op)
+        .unwrap();
+    assert_eq!(ev_dup, ev);
     // History-pending dependency refusal before trajectory.terrain_history accepted row!
     assert_eq!(
         runs.complete_phase(camp.run_id, RunPhase::AcquisitionOne)
@@ -400,10 +438,11 @@ fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {
     assert_db_raise(terrain_err, "run_terrain_pending", "run_terrain_pending");
     let mut alt_head = ok_head.clone();
     alt_head.uncertainty_seconds = 2;
-    assert!(
+    assert_eq!(
         PgHttpsTerrainStore::new(&mut ts)
             .record_https(&mut ms, &alt_head, op)
-            .is_err()
+            .unwrap_err(),
+        Fail::Conflict("input_mismatch")
     );
 
     // Recover after committing missing HTTPS history!
@@ -415,6 +454,7 @@ fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {
     runs.complete_phase(camp.run_id, RunPhase::AcquisitionOne)
         .unwrap();
     assert!(runs.https_predecessor(camp.run_id, 2).unwrap().is_some());
+    camp.finish_lease();
     let _ = runs.stop(camp.run_id);
 }
 
@@ -428,4 +468,6 @@ fn public_head_refusals_and_recovery_preserve_closed_boundaries() {
     assert_reserve_negative_matrix(&mut a);
     assert_result_substitution_and_attempt_bounds(&mut a);
     assert_unknown_and_recovery(&mut a);
+    public_head_fencing::run_all(&mut a);
+    public_head_decision::assert_missing_lease_expires_at_bound(&mut a);
 }

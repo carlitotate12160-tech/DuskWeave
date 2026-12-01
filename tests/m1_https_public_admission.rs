@@ -22,6 +22,10 @@ mod decision;
 mod pub_fixture;
 #[path = "m1_https_public_admission/public_head.rs"]
 mod public_head;
+#[path = "m1_https_public_admission/public_head_decision.rs"]
+mod public_head_decision;
+#[path = "m1_https_public_admission/public_head_fencing.rs"]
+mod public_head_fencing;
 #[path = "m1_https_public_admission/public_head_fixture.rs"]
 mod public_head_fixture;
 #[path = "m1_https_public_admission/public_head_protocol.rs"]

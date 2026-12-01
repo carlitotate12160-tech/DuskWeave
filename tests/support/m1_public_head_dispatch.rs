@@ -1,22 +1,30 @@
 use super::tests::{prepare_step2, sample_run_record, seed_run};
 use super::*;
 use duskweave::m1_autonomous_context::{AutonomousContext, RunContextBinding};
-use duskweave::m1_inference_profile::{HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE};
+use duskweave::m1_inference_profile::{
+    HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE,
+};
 use duskweave::m1_reasoning::inference::{self, InferenceInput, Provider, Received, Scope};
 use duskweave::m1_reasoning::postgres::{Basis, PgBroker, PgDecisionStore};
 use duskweave::m1_reasoning::postgres_terrain::TerrainBasis;
 use duskweave::m1_reasoning::proposal::{ProposalBasis, RecordingPremises};
 use duskweave::m1_reasoning::request::{BoundCall, reference_ids};
 use duskweave::m1_reasoning::response;
+use duskweave::m1_run::RunRequest;
+use duskweave::m1_terrain_input::parse_terrain_dns_request;
 use duskweave::mission::OperationId;
 use duskweave::postgres_inference_budget::PgInferenceReservationStore;
-use duskweave::postgres_mission::{PgContextReader, PgMissionStore};
+use duskweave::postgres_m1_terrain::PgTerrainStore;
+use duskweave::postgres_mission::{PgAllocator, PgContextReader, PgMissionStore};
+use duskweave::postgres_terrain_history::record_terrain_history;
 use duskweave::postgres_trajectory::PgTrajectory;
+use duskweave::registration::OperationAllocator;
+use duskweave::trajectory::HistoryStatus;
 use postgres::Client;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn pg(var: &str) -> Client {
+pub(super) fn pg(var: &str) -> Client {
     std::env::var(var)
         .expect("dsn")
         .parse::<postgres::Config>()
@@ -25,7 +33,7 @@ fn pg(var: &str) -> Client {
         .unwrap()
 }
 
-fn pg_admin() -> Client {
+pub(super) fn pg_admin() -> Client {
     let mut cfg: postgres::Config = std::env::var("DW_TEST_ADMIN_DATABASE_URL")
         .unwrap()
         .parse()
@@ -38,16 +46,16 @@ fn pg_admin() -> Client {
     cfg.connect(postgres::NoTls).unwrap()
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
 }
 
-struct StepOneDnsBasis(TerrainBasis);
+pub(super) struct HttpsBasis(pub TerrainBasis);
 
-impl ProposalBasis for StepOneDnsBasis {
+impl ProposalBasis for HttpsBasis {
     fn reference_eligible(&self, r: &str) -> bool {
         self.0.reference_eligible(r)
     }
@@ -118,21 +126,30 @@ impl Provider for StepOneDnsProvider {
     }
 }
 
-fn prepare_step1_dns(runs: &mut PgRunStore, rec: &RunRecord, reg: &Value) {
+pub(super) fn infer_step1<P: Provider>(
+    runs: &mut PgRunStore,
+    rec: &RunRecord,
+    run_profile: &str,
+    perm: Uuid,
+    qref: Uuid,
+    rel: &str,
+    provider: &mut P,
+) {
     let run_id = rec.request.run_id;
+    let e = rec.request.context.mission.engagement_id.0;
+    let c = rec.request.context.mission.campaign_id.0;
     runs.start_phase(run_id, RunPhase::DecisionOne).unwrap();
-    runs.claim_phase(run_id, RunPhase::DecisionOne, &"a".repeat(64))
+    runs.claim_phase(run_id, RunPhase::DecisionOne, rel)
         .unwrap();
     let d1 = runs.https_step(run_id, 1).unwrap().decision_id;
-    let qref = rec.request.live_binding.as_ref().unwrap().qualification_ref;
     let auto = AutonomousContext {
         binding: RunContextBinding {
             engagement_id: rec.request.context.mission.engagement_id,
             campaign_id: rec.request.context.mission.campaign_id,
-            run_profile: HTTPS_LAB_RUN_PROFILE.into(),
+            run_profile: run_profile.into(),
             execution_mode: "live".into(),
             inference_profile: rec.request.inference_profile.clone(),
-            release_sha256: "a".repeat(64),
+            release_sha256: rel.into(),
             qualification_ref: qref,
         },
         predecessor: None,
@@ -147,24 +164,14 @@ fn prepare_step1_dns(runs: &mut PgRunStore, rec: &RunRecord, reg: &Value) {
     )
     .unwrap();
     let pack = prep.prepared.utf8().as_bytes();
-    runs.bind_https_input(
-        rec.request.context.mission.engagement_id.0,
-        rec.request.context.mission.campaign_id.0,
-        d1,
-        run_id,
-        &"c".repeat(64),
-        &prep.endpoint_map,
-        pack,
-    )
-    .unwrap();
-    let perm_id: Uuid =
-        serde_json::from_value(reg["m1_inference_permission"]["permission_id"].clone()).unwrap();
+    runs.bind_https_input(e, c, d1, run_id, &"c".repeat(64), &prep.endpoint_map, pack)
+        .unwrap();
     let scope = Scope {
-        engagement: rec.request.context.mission.engagement_id.0,
-        campaign: rec.request.context.mission.campaign_id.0,
+        engagement: e,
+        campaign: c,
         decision: d1,
         mission_revision: 1,
-        permission: perm_id,
+        permission: perm,
     };
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut port = PgBroker {
@@ -174,7 +181,7 @@ fn prepare_step1_dns(runs: &mut PgRunStore, rec: &RunRecord, reg: &Value) {
         request: rec.request.context.mission.clone(),
         deadline,
     };
-    let mut basis = StepOneDnsBasis(TerrainBasis {
+    let mut basis = HttpsBasis(TerrainBasis {
         mission: Basis {
             client: pg("DW_INFERENCE_BROKER_DATABASE_URL"),
             scope: scope.clone(),
@@ -190,7 +197,7 @@ fn prepare_step1_dns(runs: &mut PgRunStore, rec: &RunRecord, reg: &Value) {
     let mut traj = PgTrajectory::new(pg("DW_TRAJECTORY_DATABASE_URL"));
     let receipt = inference::infer(
         &mut port,
-        &mut StepOneDnsProvider,
+        provider,
         &mut basis,
         &mut store,
         &mut traj,
@@ -205,9 +212,29 @@ fn prepare_step1_dns(runs: &mut PgRunStore, rec: &RunRecord, reg: &Value) {
     assert_eq!(receipt.publication, "committed");
     runs.complete_phase(run_id, RunPhase::DecisionOne).unwrap();
     let _ = runs.resolve_https_step_action(rec, 1).unwrap();
-    runs.start_phase(run_id, RunPhase::AcquisitionOne).unwrap();
-    runs.claim_phase(run_id, RunPhase::AcquisitionOne, &"a".repeat(64))
+}
+
+fn prepare_step1_dns(runs: &mut PgRunStore, rec: &RunRecord, reg: &Value) {
+    let qref = rec.request.live_binding.as_ref().unwrap().qualification_ref;
+    let perm: Uuid =
+        serde_json::from_value(reg["m1_inference_permission"]["permission_id"].clone()).unwrap();
+    infer_step1(
+        runs,
+        rec,
+        HTTPS_LAB_RUN_PROFILE,
+        perm,
+        qref,
+        &"a".repeat(64),
+        &mut StepOneDnsProvider,
+    );
+    runs.start_phase(rec.request.run_id, RunPhase::AcquisitionOne)
         .unwrap();
+    runs.claim_phase(
+        rec.request.run_id,
+        RunPhase::AcquisitionOne,
+        &"a".repeat(64),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -217,6 +244,10 @@ fn public_head_mode_predicate_and_router_accept_or_reject_expected_tuples() {
 
     rec.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
     assert!(matches!(live_loop_mode(&rec), Ok(LiveLoopMode::Public)));
+    assert_eq!(
+        production_head_controller(LiveLoopMode::Public)(Uuid::nil(), 1),
+        Err(Fail::State("live_effect_refused"))
+    );
 
     rec.request.execution_mode = "controlled_fixture".into();
     assert_eq!(
@@ -334,10 +365,118 @@ fn assert_blocks_stale_refresh(admin: &mut Client) {
     let _ = runs_ref.stop(pub_ref.request.run_id);
 }
 
+fn assert_public_not_needed_head_refused_before_reserve(admin: &mut Client) {
+    let (mut pub_head, mut runs_head) = prepare_step2(120, "none");
+    assert!(matches!(
+        runs_head.https_refresh_decision(pub_head.request.run_id, 2),
+        Ok(RefreshDecision::NotNeeded)
+    ));
+    pub_head.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
+    acquire(&pub_head, RunPhase::AcquisitionTwo)
+        .expect("public NotNeeded HEAD must block cleanly before reserve or launcher");
+    let step2_sessions: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1 AND step_index=2",
+            &[&pub_head.request.run_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(step2_sessions, 0);
+    let st2 = runs_head.https_step(pub_head.request.run_id, 2).unwrap();
+    assert_eq!(st2.head_outcome.as_deref(), Some("blocked"));
+    assert_eq!(st2.disposition.as_deref(), Some("live_effect_refused"));
+    assert_ne!(st2.status, "unknown");
+    assert!(st2.head_attempt_id.is_none());
+    let _ = runs_head.stop(pub_head.request.run_id);
+}
+
+pub(super) fn seed_public_head_ready<P: Provider>(
+    admin: &mut Client,
+    provider: &mut P,
+) -> (RunRecord, PgRunStore) {
+    let [e, c, run_id, qref, op, auth, perm, goal, asset, vantage] =
+        [(); 10].map(|_| Uuid::new_v4());
+    let (rel, hex, now) = ("a".repeat(64), "b".repeat(64), now_ms());
+    let (s, ip): (i64, std::net::IpAddr) = (now / 1000, "1.1.1.1".parse().unwrap());
+    admin.execute(
+        "INSERT INTO execution.live_qualifications (qualification_ref,run_profile,purpose,release_sha256,launcher_sha256,capture_sha256,exporter_sha256,image_digest,manifest_sha256,boot_id,resolver_ipv4,valid_from_ms,valid_until_ms) VALUES ($1,$2,'LIVE',$3,$4,$4,$4,$5,$4,$6,$7,$8,$9)",
+        &[&qref, &HTTPS_PUBLIC_RUN_PROFILE, &rel, &hex, &format!("sha256:{hex}"), &Uuid::from_u128(1), &ip, &(now - 60_000), &(now + 3_600_000)],
+    ).unwrap();
+    let reg: Value = serde_json::from_str(&format!(
+        r#"{{"engagement_id":"{e}","campaign_id":"{c}","operator_ref":"{op}","authority_ref":"{auth}","authority_revision":1,"goal_ref":"{goal}","included_assets":["{asset}"],"excluded_assets":[],"exercise_mode":"blind","starts_at":{},"ends_at":{},"m1_permission":{{"policy_version":1,"ct_base_domain":"example.invalid","provider_disclosure":"crt_sh","vantage_ref":"{vantage}","resolver_ipv4":"1.1.1.1","approved_path":"/","starts_at":{},"ends_at":{},"excluded_names":[],"concurrency":1,"contact_rules":[{{"asset_ref":"{asset}","rule":{{"exact":"probe.example.invalid"}},"priority":1}}],"discovery_rules":[{{"label_suffix":"example.invalid"}}],"campaign_limits":{{"episodes":3,"provider_calls":8,"dns_questions":3,"dns_followups":1,"tcp_connections":2,"head_requests":2}}}},"m1_inference_permission":{{"version":"m1_https_loop_v1","permission_id":"{perm}","engagement_id":"{e}","campaign_id":"{c}","operator_ref":"{op}","authority_ref":"{auth}","authority_revision":1,"mission_revision":1,"goal_ref":"{goal}","exercise_mode":"blind","run_profile":"{HTTPS_PUBLIC_RUN_PROFILE}","execution_mode":"live","profile":"{PRO_V2_PROFILE}","recipient":"https://api.deepseek.com/responses","starts_at":{},"ends_at":{},"provider_terms_approved":true,"provider_terms_ref":"{}","field_classes":["mission_question_constraints","scoped_opaque_references","owner_qualified_summaries","admitted_operator_premises","manifest_availability","omissions_unknown","capacity","admitted_repair_fields_codes","admitted_campaign_decision_feedback"],"live_binding":{{"qualification_ref":"{qref}","release_sha256":"{rel}","resolver_ipv4":"1.1.1.1"}},"campaign_limits":{{"calls":8,"output_token_capacity":65536,"wall_time_ms":996000,"request_bytes":131072,"response_bytes":524288}},"operation_limits":{{"context_bytes":8192,"candidates":8,"request_bytes":16384,"configuration_bytes":16384,"response_bytes":65536,"calls_per_decision":2,"output_tokens_per_call":8192,"decision_wall_time_ms":249000,"per_call_wall_time_ms":122000,"soft_completion_ms":120000,"shared_wall_time_ms":244000,"phase_wall_time_ms":254000,"connect_time_ms":5000,"proposal_bytes":8192,"repair_bytes":2048,"text_field_bytes":1024,"repair_error_codes":8,"json_depth":32,"collection_entries":64,"concurrency":1,"cancel_grace_ms":2000,"accounting_window_ms":3000}}}}}}"#,
+        s - 120, s + 3600, s - 90, s + 3500, s - 90, s + 3500, Uuid::new_v4()
+    )).unwrap();
+    let (mut alloc, mut miss, mut traj) = (
+        PgAllocator::new(pg("DW_TEST_DATABASE_URL")),
+        PgMissionStore::new(pg("DW_TEST_DATABASE_URL")),
+        PgTrajectory::new(pg("DW_TEST_DATABASE_URL")),
+    );
+    let op_reg = duskweave::registration::prepare_operation(&mut alloc).unwrap();
+    let input = duskweave::input::parse_register(&serde_json::to_vec(&reg).unwrap()).unwrap();
+    assert_eq!(
+        duskweave::registration::register(&mut alloc, &mut miss, &mut traj, op_reg, &input)
+            .unwrap()
+            .history,
+        HistoryStatus::Completed
+    );
+    let dns = json!({
+        "version": "m1_terrain_dns_observation_v1", "engagement_id": e, "campaign_id": c,
+        "operator_ref": op, "expected_mission_revision": 1, "goal_ref": goal, "exercise_mode": "blind",
+        "correlation_id": Uuid::new_v4(), "source_kind": "operator_reviewed_dns",
+        "vantage_ref": vantage, "resolver_ipv4": "1.1.1.1", "subject_name": "probe.example.invalid",
+        "asset_ref": asset, "expected_claim_revision": 0, "perceived_at": s - 5, "uncertainty_seconds": 1,
+        "transport": "udp", "qtype": "A", "qclass": "IN", "rcode": "noerror",
+        "truncated": false, "completeness": "complete", "limitations": ["single_vantage_only"],
+        "answers": [{"ipv4": "93.184.216.34", "ttl_seconds": 120}]
+    });
+    let parsed = parse_terrain_dns_request(&serde_json::to_vec(&dns).unwrap()).unwrap();
+    let dns_op = OperationId(OperationAllocator::allocate(&mut alloc).unwrap());
+    let (ev, _, _, _) = PgTerrainStore::new(pg("DW_TERRAIN_DATABASE_URL"))
+        .record_dns(&mut miss, &parsed, dns_op)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record_terrain_history(&mut pg("DW_TRAJECTORY_DATABASE_URL"), &ev).unwrap(),
+        HistoryStatus::Completed
+    );
+    let req_val = json!({
+        "version": "m1_https_loop_v1", "run_id": run_id, "run_profile": HTTPS_PUBLIC_RUN_PROFILE,
+        "execution_mode": "live", "inference_profile": PRO_V2_PROFILE, "deadline_at_ms": now + 600_000,
+        "live_binding": {"qualification_ref": qref, "release_sha256": rel, "resolver_ipv4": "1.1.1.1"},
+        "context": {"version": "m1_context_prepare_request_v1", "mission": {"version": "m1_inference_reservation_request_v1", "engagement_id": e, "campaign_id": c, "operator_ref": op, "expected_mission_revision": 1, "permission_id": perm, "goal_ref": goal, "exercise_mode": "blind"}, "candidates": [{"asset_ref": asset, "priority": "high"}]},
+        "seed_names": [{"asset_ref": asset, "name": "probe.example.invalid"}]
+    });
+    let mut runs = PgRunStore::new(pg("DW_INFERENCE_BROKER_DATABASE_URL"));
+    assert!(
+        runs.start(
+            &RunRequest::parse(&serde_json::to_vec(&req_val).unwrap()).unwrap(),
+            &rel
+        )
+        .unwrap()
+    );
+    let rec = runs.inspect(run_id).unwrap();
+    infer_step1(
+        &mut runs,
+        &rec,
+        HTTPS_PUBLIC_RUN_PROFILE,
+        perm,
+        qref,
+        &rel,
+        provider,
+    );
+    runs.protect_next_decision(run_id, 1).unwrap();
+    runs.start_phase(run_id, RunPhase::AcquisitionOne).unwrap();
+    runs.claim_phase(run_id, RunPhase::AcquisitionOne, &rel)
+        .unwrap();
+    (rec, runs)
+}
+
 #[ignore = "requires schema 0041"]
 #[test]
 fn public_mode_refuses_dns_and_refresh_before_callbacks() {
     let mut admin = pg_admin();
     assert_refuses_initial_dns(&mut admin);
     assert_blocks_stale_refresh(&mut admin);
+    assert_public_not_needed_head_refused_before_reserve(&mut admin);
+    super::public_head_failure_tests::run_pg_failure_cases(&mut admin);
 }
