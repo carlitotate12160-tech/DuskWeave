@@ -1,7 +1,7 @@
 //! Fresh and genuinely populated 0039 -> 0040 upgrade preservation and ACL checks.
 use crate::pub_fixture::{
-    PUBLIC_RESOLVER, SQL_0039, SQL_0040, assert_all_nine_functions_0040, broker, db_now_ms,
-    is_at_0039, is_at_0040, public_registration_json, sample_release, seed_qual,
+    PUBLIC_RESOLVER, SQL_0039, SQL_0040, assert_all_nine_functions_0040, assert_db_check, broker,
+    db_now_ms, is_at_0039, is_at_0040, public_registration_json, sample_release, seed_qual,
 };
 use crate::{https_support, native};
 use duskweave::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE;
@@ -222,18 +222,23 @@ fn populated_0039_to_0040_preserves_fixture_history() {
         .unwrap()
         .get(0);
     assert!(!matches_0039, "0039 must reject public HTTPS permission");
-    assert!(
-        seed_qual(
-            &mut a,
-            Uuid::new_v4(),
-            HTTPS_PUBLIC_RUN_PROFILE,
-            "LIVE",
-            PUBLIC_RESOLVER,
-            &rel,
-            (now - 10_000, now + 60_000),
-        )
-        .is_err(),
-        "0039 must reject public LIVE qualification row"
+    let qual_0039_err = seed_qual(
+        &mut a,
+        Uuid::new_v4(),
+        HTTPS_PUBLIC_RUN_PROFILE,
+        "LIVE",
+        PUBLIC_RESOLVER,
+        &rel,
+        (now - 10_000, now + 60_000),
+    )
+    .expect_err("0039 must reject public LIVE qualification row");
+    assert_db_check(
+        qual_0039_err,
+        &[
+            "live_qualifications_run_profile_check",
+            "live_qualifications_purpose_pair_check",
+        ],
+        "0039_public_qual_reject",
     );
 
     // Populate genuine 0039 fixture-lane m1_https_loop_v1 history via real duskweave m1-run.

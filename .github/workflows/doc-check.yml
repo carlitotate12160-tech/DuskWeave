@@ -642,7 +642,7 @@ jobs:
             --report "$UPG_RPT" --session
           for spec in \
             "$MAIN_RPT/fresh-0039-to-0040:1" \
-            "$MAIN_RPT/main-matrix:3" \
+            "$MAIN_RPT/main-matrix:4" \
             "$UPG_RPT/populated-0039-to-0040:1"; do
             base="${spec%:*}"
             want="${spec#*:}"

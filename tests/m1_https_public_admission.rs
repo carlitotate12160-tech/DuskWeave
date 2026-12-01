@@ -22,3 +22,5 @@ mod decision;
 mod pub_fixture;
 #[path = "m1_https_public_admission/upgrade.rs"]
 mod upgrade;
+#[path = "m1_https_public_admission/window.rs"]
+mod window;

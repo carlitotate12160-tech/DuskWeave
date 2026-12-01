@@ -3,6 +3,8 @@
 
 use crate::native;
 use duskweave::Fail;
+use duskweave::m1_autonomous_context::{AutonomousContext, RunContextBinding};
+use duskweave::m1_context::https_loop;
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
 use duskweave::m1_inference_profile::{
     HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE, PRO_V2_TIMING_PROFILE,
@@ -12,9 +14,13 @@ use duskweave::m1_reasoning::inference_intent;
 use duskweave::m1_reasoning::postgres_terrain::TerrainBasis;
 use duskweave::m1_reasoning::proposal::{self, ProposalBasis, RecordingPremises};
 use duskweave::m1_reasoning::request::BoundCall;
-use duskweave::postgres_mission::{PgAllocator, PgMissionStore};
+use duskweave::m1_run::RunRequest;
+use duskweave::mission::{CampaignId, EngagementId, OperationId};
+use duskweave::postgres_m1_run::PgRunStore;
+use duskweave::postgres_mission::{PgAllocator, PgContextReader, PgMissionStore};
 use duskweave::postgres_trajectory::PgTrajectory;
 use postgres::Client;
+use postgres::error::SqlState;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -41,74 +47,91 @@ pub(crate) const NINE_FUNCTIONS: &[(&str, bool, &str, bool)] = &[
     ("execution.run_summary_without_diagnostics", true, "v", true),
 ];
 
-pub(crate) const SPECIAL_RESOLVERS: &[&str] = &[
-    "0.0.0.0",
-    "10.0.0.1",
-    "100.64.0.1",
-    "127.0.0.1",
-    "169.254.1.1",
-    "172.16.0.1",
-    "192.0.0.1",
-    "192.0.2.53",
-    "192.88.99.1",
-    "192.168.1.1",
-    "198.18.0.1",
-    "198.51.100.10",
-    "203.0.113.1",
-    "224.0.0.1",
-    "01.1.1.1",
-    "1.1.1.1/32",
-];
+pub(crate) const SPECIAL_CANONICAL_RESOLVERS: &str = "\
+    0.0.0.0 10.0.0.1 100.64.0.1 127.0.0.1 169.254.1.1 172.16.0.1 \
+    192.0.0.1 192.0.2.53 192.31.196.0 192.31.196.255 192.52.193.0 \
+    192.52.193.255 192.88.99.1 192.168.1.1 192.175.48.0 192.175.48.255 \
+    198.18.0.1 198.51.100.10 203.0.113.1 224.0.0.1";
+pub(crate) const NONCANONICAL_RESOLVERS: &str = "01.1.1.1 1.1.1.1/32";
+pub(crate) const ADJACENT_GLOBAL_RESOLVERS: &str = "\
+    1.1.1.1 8.8.8.8 192.31.195.255 192.31.197.0 \
+    192.52.192.255 192.52.194.0 192.175.47.255 192.175.49.0";
 
-pub(crate) struct PrivateDsnDir(std::path::PathBuf);
-impl Drop for PrivateDsnDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn assert_db_raise(err: postgres::Error, expected_msg: &str, ctx: &str) {
+    let db = err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("{ctx}: expected PostgreSQL error, got non-db error"));
+    let (code, msg) = (db.code(), db.message());
+    assert_eq!(
+        code,
+        &SqlState::RAISE_EXCEPTION,
+        "{ctx}: SQLSTATE {} ({msg})",
+        code.code()
+    );
+    assert_eq!(msg, expected_msg, "{ctx}: unexpected PostgreSQL message");
 }
 
-pub(crate) fn write_private_file_mode_dsns()
--> (PrivateDsnDir, Vec<(&'static str, std::path::PathBuf)>) {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let dir = std::env::temp_dir().join(format!("dw-pub-dsn-{}", Uuid::new_v4()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    let pairs = [
-        ("DW_TEST_DATABASE_URL", "DW_DATABASE_URL_FILE", "core.dsn"),
-        (
-            "DW_INFERENCE_BROKER_DATABASE_URL",
-            "DW_INFERENCE_BROKER_DATABASE_URL_FILE",
-            "broker.dsn",
-        ),
-        (
-            "DW_COGNITION_DATABASE_URL",
-            "DW_COGNITION_DATABASE_URL_FILE",
-            "cognition.dsn",
-        ),
-        (
-            "DW_TRAJECTORY_DATABASE_URL",
-            "DW_TRAJECTORY_DATABASE_URL_FILE",
-            "trajectory.dsn",
-        ),
-        (
-            "DW_TERRAIN_DATABASE_URL",
-            "DW_TERRAIN_DATABASE_URL_FILE",
-            "terrain.dsn",
-        ),
-        (
-            "DW_STOP_WRITER_DATABASE_URL",
-            "DW_STOP_WRITER_DATABASE_URL_FILE",
-            "stop.dsn",
-        ),
-    ];
-    let mut out = Vec::with_capacity(pairs.len());
-    for (src_env, file_env, fname) in pairs {
-        let val = std::env::var(src_env).unwrap_or_else(|_| panic!("missing {src_env}"));
-        let path = dir.join(fname);
-        std::fs::write(&path, val).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        out.push((file_env, path));
-    }
-    (PrivateDsnDir(dir), out)
+pub(crate) fn assert_db_check(err: postgres::Error, allowed: &[&str], ctx: &str) {
+    let db = err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("{ctx}: expected PostgreSQL CHECK error, got non-db error"));
+    let code = db.code();
+    assert_eq!(
+        code,
+        &SqlState::CHECK_VIOLATION,
+        "{ctx}: SQLSTATE {}",
+        code.code()
+    );
+    let constraint = db
+        .constraint()
+        .unwrap_or_else(|| panic!("{ctx}: missing CHECK constraint"));
+    assert!(
+        allowed.contains(&constraint),
+        "{ctx}: unexpected CHECK {constraint}"
+    );
+}
+
+pub(crate) fn bind_public_d1_input(
+    runs: &mut PgRunStore,
+    req: &RunRequest,
+    d1: Uuid,
+) -> (https_loop::PreparedHttpsLoop, String) {
+    let e = req.context.mission.engagement_id.0;
+    let c = req.context.mission.campaign_id.0;
+    let lb = req.live_binding.as_ref().expect("public live_binding");
+    let auto = AutonomousContext {
+        binding: RunContextBinding {
+            engagement_id: EngagementId(e),
+            campaign_id: CampaignId(c),
+            run_profile: HTTPS_PUBLIC_RUN_PROFILE.into(),
+            execution_mode: "live".into(),
+            inference_profile: Some(PRO_V2_PROFILE.into()),
+            release_sha256: lb.release_sha256.clone(),
+            qualification_ref: lb.qualification_ref,
+        },
+        predecessor: None,
+    };
+    let mut reader = PgContextReader::new(broker());
+    let prep = https_loop::prepare(
+        &mut reader,
+        &req.context,
+        OperationId(d1),
+        req.run_id,
+        &auto,
+    )
+    .expect("public https_loop::prepare");
+    let input_hash = sha256_hex(&serde_json::to_vec(&req.context).unwrap());
+    runs.bind_https_input(
+        e,
+        c,
+        d1,
+        req.run_id,
+        &input_hash,
+        &prep.endpoint_map,
+        prep.prepared.utf8().as_bytes(),
+    )
+    .unwrap();
+    (prep, input_hash)
 }
 
 pub(crate) const ALL_ROLES: &[&str] = &[

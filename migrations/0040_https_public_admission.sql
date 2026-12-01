@@ -35,8 +35,11 @@ ALTER TABLE execution.live_qualifications
                 OR resolver_ipv4 <<= '172.16.0.0/12'::inet
                 OR resolver_ipv4 <<= '192.0.0.0/24'::inet
                 OR resolver_ipv4 <<= '192.0.2.0/24'::inet
+                OR resolver_ipv4 <<= '192.31.196.0/24'::inet
+                OR resolver_ipv4 <<= '192.52.193.0/24'::inet
                 OR resolver_ipv4 <<= '192.88.99.0/24'::inet
                 OR resolver_ipv4 <<= '192.168.0.0/16'::inet
+                OR resolver_ipv4 <<= '192.175.48.0/24'::inet
                 OR resolver_ipv4 <<= '198.18.0.0/15'::inet
                 OR resolver_ipv4 <<= '198.51.100.0/24'::inet
                 OR resolver_ipv4 <<= '203.0.113.0/24'::inet
@@ -144,8 +147,9 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
                         AND NOT ((p#>>'{live_binding,resolver_ipv4}')::inet <<= ANY(ARRAY[
                             '0.0.0.0/8'::inet, '10.0.0.0/8'::inet, '100.64.0.0/10'::inet,
                             '127.0.0.0/8'::inet, '169.254.0.0/16'::inet, '172.16.0.0/12'::inet,
-                            '192.0.0.0/24'::inet, '192.0.2.0/24'::inet, '192.88.99.0/24'::inet,
-                            '192.168.0.0/16'::inet, '198.18.0.0/15'::inet, '198.51.100.0/24'::inet,
+                            '192.0.0.0/24'::inet, '192.0.2.0/24'::inet, '192.31.196.0/24'::inet,
+                            '192.52.193.0/24'::inet, '192.88.99.0/24'::inet, '192.168.0.0/16'::inet,
+                            '192.175.48.0/24'::inet, '198.18.0.0/15'::inet, '198.51.100.0/24'::inet,
                             '203.0.113.0/24'::inet, '224.0.0.0/3'::inet
                         ]))
                     ELSE false
@@ -275,6 +279,7 @@ BEGIN
     END IF;
     IF hl_public AND (
         jsonb_array_length(q->'seed_names') <> 1 OR jsonb_array_length(q#>'{context,candidates}') <> 1
+        OR jsonb_typeof(q #> '{seed_names,0,name}') IS DISTINCT FROM 'string'
         OR q#>>'{seed_names,0,name}' IS NULL
         OR octet_length(q#>>'{seed_names,0,name}') > 253
         OR q#>>'{seed_names,0,name}' !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'
@@ -285,8 +290,9 @@ BEGIN
         OR (q#>>'{live_binding,resolver_ipv4}')::inet <<= ANY(ARRAY[
             '0.0.0.0/8'::inet, '10.0.0.0/8'::inet, '100.64.0.0/10'::inet,
             '127.0.0.0/8'::inet, '169.254.0.0/16'::inet, '172.16.0.0/12'::inet,
-            '192.0.0.0/24'::inet, '192.0.2.0/24'::inet, '192.88.99.0/24'::inet,
-            '192.168.0.0/16'::inet, '198.18.0.0/15'::inet, '198.51.100.0/24'::inet,
+            '192.0.0.0/24'::inet, '192.0.2.0/24'::inet, '192.31.196.0/24'::inet,
+            '192.52.193.0/24'::inet, '192.88.99.0/24'::inet, '192.168.0.0/16'::inet,
+            '192.175.48.0/24'::inet, '198.18.0.0/15'::inet, '198.51.100.0/24'::inet,
             '203.0.113.0/24'::inet, '224.0.0.0/3'::inet
         ])
     ) THEN
@@ -477,6 +483,7 @@ BEGIN
             ON CONFLICT DO NOTHING;
             SELECT * INTO w FROM execution.inference_decision_windows a WHERE (a.e, a.c, a.d) = (e, c, d);
         END IF;
+        n := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
         IF w.writer_oid IS DISTINCT FROM (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user) OR n >= w.active_until_ms THEN
             RAISE EXCEPTION 'inference_deadline';
         END IF;

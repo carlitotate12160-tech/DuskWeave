@@ -1,26 +1,25 @@
 //! Complete synthetic D1 defer witness and real-CLI unqualified host-refusal proof.
+#[cfg(target_os = "linux")]
+#[path = "private_dsns.rs"]
+mod private_dsns;
+
 use crate::pub_fixture::{
-    HttpsLoopBasis, SyntheticDeferProvider, broker, db_now_ms, ensure_0039_then_0040,
-    public_registration_json, public_run_request_json, register_campaign, sample_release,
-    seed_public_qual, sha256_hex, write_private_file_mode_dsns,
+    HttpsLoopBasis, SyntheticDeferProvider, bind_public_d1_input, broker, db_now_ms,
+    ensure_0039_then_0040, public_registration_json, public_run_request_json, register_campaign,
+    sample_release, seed_public_qual,
 };
-use crate::{https_support, native, run_support};
-use duskweave::m1_autonomous_context::{AutonomousContext, RunContextBinding};
-use duskweave::m1_context::https_loop;
+use crate::{https_support, native};
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
-use duskweave::m1_inference_profile::{
-    HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE, PRO_V2_TIMING_PROFILE,
-};
+use duskweave::m1_inference_profile::{HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE};
 use duskweave::m1_reasoning::inference::{self, InferenceInput, Reservation, Scope};
 use duskweave::m1_reasoning::inference_intent;
 use duskweave::m1_reasoning::postgres::{Basis, PgBroker, PgDecisionStore};
 use duskweave::m1_reasoning::postgres_terrain::TerrainBasis;
 use duskweave::m1_run::{RunPhase, RunRequest};
-use duskweave::mission::{CampaignId, EngagementId, OperationId};
 use duskweave::postgres_inference_budget::PgInferenceReservationStore;
 use duskweave::postgres_m1_run::PgRunStore;
 use duskweave::postgres_m1_run::https_loop::StepAction;
-use duskweave::postgres_mission::{PgAllocator, PgContextReader, PgMissionStore};
+use duskweave::postgres_mission::{PgAllocator, PgMissionStore};
 use duskweave::postgres_trajectory::PgTrajectory;
 use duskweave::registration::OperationAllocator;
 use postgres::Client;
@@ -233,21 +232,7 @@ fn native_public_d1_defer_publication_and_zero_replay() {
         .unwrap();
     let d1 = runs.https_step(run_id, 1).unwrap().decision_id;
 
-    let auto = AutonomousContext {
-        binding: RunContextBinding {
-            engagement_id: EngagementId(e),
-            campaign_id: CampaignId(c),
-            run_profile: HTTPS_PUBLIC_RUN_PROFILE.into(),
-            execution_mode: "live".into(),
-            inference_profile: Some(PRO_V2_PROFILE.into()),
-            release_sha256: rel.clone(),
-            qualification_ref: qref,
-        },
-        predecessor: None,
-    };
-    let mut reader = PgContextReader::new(broker());
-    let prep = https_loop::prepare(&mut reader, &req.context, OperationId(d1), run_id, &auto)
-        .expect("public https_loop::prepare");
+    let (prep, input_hash) = bind_public_d1_input(&mut runs, &req, d1);
     assert!(prep.endpoint_map.bindings.is_empty() && prep.endpoint_map.assets.len() == 1);
     let pack_bytes = prep.prepared.utf8().as_bytes();
     let pack_val: Value = serde_json::from_slice(pack_bytes).unwrap();
@@ -257,18 +242,6 @@ fn native_public_d1_defer_publication_and_zero_replay() {
     assert_eq!(pack_val["inference_profile"], PRO_V2_PROFILE);
     assert_eq!(pack_val["qualification_purpose"], "LIVE");
     assert!(pack_bytes.len() <= 8192);
-
-    let input_hash = sha256_hex(&serde_json::to_vec(&req.context).unwrap());
-    runs.bind_https_input(
-        e,
-        c,
-        d1,
-        run_id,
-        &input_hash,
-        &prep.endpoint_map,
-        pack_bytes,
-    )
-    .unwrap();
     assert_eq!(
         runs.convert_protected_capacity(e, c, d1).unwrap(),
         "not_applicable"
@@ -418,83 +391,9 @@ fn native_public_d1_defer_publication_and_zero_replay() {
     assert_eq!(immutable_snapshot(&mut a, run_id, e, c, d1), snap_before);
 }
 
+#[cfg(target_os = "linux")]
 #[ignore]
 #[test]
 fn native_public_cli_unqualified_host_zero_effects() {
-    let _guard = native::qualified_existing_db();
-    let mut a = native::admin();
-    ensure_0039_then_0040(&mut a);
-
-    let bin = std::env::var("DW_TEST_RUN_BINARY")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_duskweave").to_owned());
-    let bin_sha = sha256_hex(&std::fs::read(&bin).expect("read duskweave binary"));
-    let (e, c, run_id, qref) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    seed_public_qual(&mut a, qref, &bin_sha);
-    let now_ms = db_now_ms(&mut a);
-    let reg = public_registration_json(e, c, qref, &bin_sha, now_ms / 1000);
-    register_campaign(&reg).unwrap();
-    let req_v = public_run_request_json(&reg, run_id, qref, &bin_sha, now_ms + 600_000);
-    let req_path = run_support::path(&req_v);
-    let (_dsn_dir, file_envs) = write_private_file_mode_dsns();
-
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.args([
-        "m1-run",
-        "--input",
-        req_path.to_str().unwrap(),
-        "--timing-profile",
-        PRO_V2_TIMING_PROFILE,
-    ]);
-    for drop_env in [
-        "DEEPSEEK_API_KEY",
-        "DW_DATABASE_URL",
-        "DW_INFERENCE_BROKER_DATABASE_URL",
-        "DW_COGNITION_DATABASE_URL",
-        "DW_TRAJECTORY_DATABASE_URL",
-        "DW_TERRAIN_DATABASE_URL",
-        "DW_STOP_WRITER_DATABASE_URL",
-    ] {
-        cmd.env_remove(drop_env);
-    }
-    cmd.env("DW_DATABASE_CONFIG_MODE", "file");
-    cmd.env("DW_M1_RUN_CONTROL_ROOT", run_support::control_root());
-    for (k, p) in &file_envs {
-        cmd.env(k, p);
-    }
-    let out = cmd.output().expect("spawn duskweave m1-run");
-    let _ = std::fs::remove_file(&req_path);
-    assert!(!out.status.success(), "unqualified host must refuse m1-run");
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        combined.contains("error=live_host_unavailable")
-            || combined.contains("error=live_host_unqualified"),
-        "expected closed host qualification refusal, got: {combined}"
-    );
-    for (tbl, pred, id) in [
-        ("execution.autonomous_runs", "run_id=$1", run_id),
-        ("execution.live_effect_sessions", "run_id=$1", run_id),
-        ("execution.live_dns_results", "run_id=$1", run_id),
-        ("execution.live_https_results", "run_id=$1", run_id),
-        ("execution.inference_reservations", "campaign_id=$1", c),
-        ("execution.inference_calls", "c=$1", c),
-        ("cognition.reasoning_decisions", "c=$1", c),
-    ] {
-        let count: i64 = a
-            .query_one(&format!("SELECT count(*) FROM {tbl} WHERE {pred}"), &[&id])
-            .unwrap()
-            .get(0);
-        assert_eq!(
-            count, 0,
-            "unqualified refusal must leave zero rows in {tbl}"
-        );
-    }
+    private_dsns::run_unqualified_host_zero_effects();
 }

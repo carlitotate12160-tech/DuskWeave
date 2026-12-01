@@ -454,21 +454,40 @@ fn public_https_manifest_passes_primitive_mappings_but_is_refused_before_image_o
             .qualification_purpose,
         Some("LIVE")
     );
-    assert_eq!(
-        public.manifest.validate().unwrap_err(),
-        Fail::Config("live_host_unqualified")
-    );
-    assert_eq!(
-        acquisition(&public).unwrap_err(),
-        Fail::Config("live_host_unqualified")
-    );
+    let directory = Directory::new();
+    with_test_env(
+        directory.path().join("c.json"),
+        directory.path().to_path_buf(),
+        || {
+            assert_eq!(verify_image_entries(), 0);
+            assert_eq!(
+                public.manifest.validate().unwrap_err(),
+                Fail::Config("live_host_unqualified")
+            );
+            assert_eq!(
+                acquisition(&public).unwrap_err(),
+                Fail::Config("live_host_unqualified")
+            );
+            assert_eq!(
+                verify_image_entries(),
+                0,
+                "public HTTPS manifest must be refused before verify_image"
+            );
 
-    // Retained DNS LIVE control with identical global resolver remains valid at Manifest::validate.
-    let dns_live_json =
-        valid_manifest_json("LIVE", LIVE_RUN_PROFILE).replace("192.0.2.53", "1.1.1.1");
-    parse_manifest(dns_live_json.as_bytes())
-        .unwrap()
-        .manifest
-        .validate()
-        .expect("retained DNS LIVE manifest remains valid");
+            // Positive DNS LIVE control calls acquisition(), passes validate(), enters
+            // verify_image() exactly once, and fails on absent binary before Docker.
+            let dns_live_json =
+                valid_manifest_json("LIVE", LIVE_RUN_PROFILE).replace("192.0.2.53", "1.1.1.1");
+            let dns_live = parse_manifest(dns_live_json.as_bytes()).unwrap();
+            assert_eq!(
+                acquisition(&dns_live).unwrap_err(),
+                Fail::Config("live_host_unqualified")
+            );
+            assert_eq!(
+                verify_image_entries(),
+                1,
+                "DNS LIVE control must reach verify_image exactly once before failing on absent binary"
+            );
+        },
+    );
 }
