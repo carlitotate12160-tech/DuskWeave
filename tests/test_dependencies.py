@@ -35,6 +35,32 @@ class Direction(unittest.TestCase):
             self.assertTrue(check.violations('m1_https_terrain.rs', source), source)
         self.assertTrue(check.violations('m1_reasoning/inference.rs', 'use super::{transport as p};'))
 
+    def test_inference_profile_children_preserve_inward_boundary(self):
+        forbidden = (
+            'use postgres::Client;',
+            'use crate::postgres_mission as reader;',
+            'pub use crate::{mission::AssetRef, postgres_mission::{PgMissionStore as Narrow}};',
+            'fn x() { let _ = crate::postgres_mission::PgMissionStore::new(c); }',
+            'extern crate curl as wire;',
+            'use std::{process::Command as Spawn};',
+            'use crate::m1_reasoning::transport as wire;',
+            'use crate::m1_run::RunRequest;',
+        )
+        allowed = (
+            'use crate::{Fail, Res};\nuse std::net::Ipv4Addr;\n'
+            '// use postgres::Client;\n'
+            'const NOTE: &str = "use std::process::Command;";\n'
+        )
+        for name in ('m1_inference_profile.rs', 'm1_inference_profile/bindings.rs',
+                     'm1_inference_profile/nested/child.rs'):
+            for source in forbidden:
+                with self.subTest(name=name, source=source):
+                    self.assertTrue(check.violations(name, source))
+            with self.subTest(name=name, allowed=True):
+                self.assertEqual(check.violations(name, allowed), [])
+        self.assertEqual(check.violations(
+            'm1_inference_profile_extra/child.rs', 'use postgres::Client;'), [])
+
     def test_comments_strings_and_typed_contracts_are_not_imports(self):
         source = '''
         // use postgres::Client;
@@ -146,3 +172,19 @@ class SdkBoundary(unittest.TestCase):
             bad = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
             self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
             self.assertIn('FAIL dependency direction planning.rs: postgres::Client', bad.stdout)
+
+            (root / 'src' / 'planning.rs').write_text(
+                'use crate::mission::AssetRef;\n', encoding='utf-8')
+            for rel in ('m1_inference_profile/bindings.rs',
+                        'm1_inference_profile/nested/child.rs'):
+                child = root / 'src' / rel
+                child.parent.mkdir(parents=True, exist_ok=True)
+                child.write_text('use std::net::Ipv4Addr;\n', encoding='utf-8')
+                ok = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+                self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+                child.write_text('pub use crate::postgres_mission as hidden;\n', encoding='utf-8')
+                bad = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+                self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+                self.assertIn(
+                    f'FAIL dependency direction {rel}: crate::postgres_mission', bad.stdout)
+                child.write_text('use std::net::Ipv4Addr;\n', encoding='utf-8')

@@ -21,7 +21,8 @@ PROTECTED = (
 )
 PROTECTED_OWNERS = ('planning/', 'registration/', 'withdrawal/', 'trajectory/',
                     'm1_dns/', 'm1_run/', 'm1_context/', 'm1_https/',
-                    'm1_inference_permission/', 'm1_reasoning/inference_intent/',
+                    'm1_inference_permission/', 'm1_inference_profile/',
+                    'm1_reasoning/inference_intent/',
                     'm1_terrain_input/', 'm1_terrain_view/')
 
 
