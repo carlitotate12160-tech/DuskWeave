@@ -26,40 +26,56 @@ pub struct SdkVersions {
     pub qualification_purpose: Option<&'static str>,
 }
 
+const SDK_VERSIONS: &[(&str, &str, &str, &str, Option<&str>)] = &[
+    (
+        RUN_PROFILE,
+        "m1_inference_permission_v5",
+        "m1_autonomous_run_request_v3",
+        "m1_context_pack_autonomous_v3",
+        None,
+    ),
+    (
+        LIVE_RUN_PROFILE,
+        "m1_inference_permission_v6",
+        "m1_autonomous_run_request_v4",
+        "m1_context_pack_autonomous_v4",
+        Some("LIVE"),
+    ),
+    (
+        LAB_RUN_PROFILE,
+        "m1_inference_permission_v6",
+        "m1_autonomous_run_request_v4",
+        "m1_context_pack_autonomous_v4",
+        Some("LAB"),
+    ),
+    (
+        HTTPS_LOOP_RUN_PROFILE,
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        None,
+    ),
+    (
+        HTTPS_LAB_RUN_PROFILE,
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        Some(HTTPS_LAB_PURPOSE),
+    ),
+    (
+        HTTPS_PUBLIC_RUN_PROFILE,
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        Some("LIVE"),
+    ),
+];
+
 pub fn sdk_versions(run_profile: &str) -> Res<SdkVersions> {
-    let (permission, run, pack, qualification_purpose) = match run_profile {
-        RUN_PROFILE => (
-            "m1_inference_permission_v5",
-            "m1_autonomous_run_request_v3",
-            "m1_context_pack_autonomous_v3",
-            None,
-        ),
-        LIVE_RUN_PROFILE => (
-            "m1_inference_permission_v6",
-            "m1_autonomous_run_request_v4",
-            "m1_context_pack_autonomous_v4",
-            Some("LIVE"),
-        ),
-        LAB_RUN_PROFILE => (
-            "m1_inference_permission_v6",
-            "m1_autonomous_run_request_v4",
-            "m1_context_pack_autonomous_v4",
-            Some("LAB"),
-        ),
-        HTTPS_LOOP_RUN_PROFILE => (
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            None,
-        ),
-        HTTPS_LAB_RUN_PROFILE => (
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            Some(HTTPS_LAB_PURPOSE),
-        ),
-        _ => return Err(Fail::Input("inference_unsupported_profile")),
-    };
+    let &(_, permission, run, pack, qualification_purpose) = SDK_VERSIONS
+        .iter()
+        .find(|(profile, ..)| *profile == run_profile)
+        .ok_or(Fail::Input("inference_unsupported_profile"))?;
     Ok(SdkVersions {
         permission,
         run,
@@ -77,7 +93,7 @@ pub fn resolver_binding(run_profile: &str, resolver: &str) -> bool {
     }
     match run_profile {
         LAB_RUN_PROFILE | HTTPS_LAB_RUN_PROFILE => resolver == HTTPS_LAB_RESOLVER,
-        LIVE_RUN_PROFILE => is_global_ipv4(ip),
+        LIVE_RUN_PROFILE | HTTPS_PUBLIC_RUN_PROFILE => is_global_ipv4(ip),
         _ => false,
     }
 }
@@ -92,6 +108,7 @@ pub fn live_binding(run: &str, mode: &str, inference: &str) -> bool {
                 "deepseek-genai-responses-low-v1" | "deepseek-genai-v4-pro-low-v1" | PRO_V2_PROFILE
             ) | (LAB_RUN_PROFILE, "fixture-genai-responses-v1")
                 | (HTTPS_LAB_RUN_PROFILE, FIXTURE_PRO_V2_PROFILE)
+                | (HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE)
         )
 }
 
@@ -107,8 +124,11 @@ pub(crate) fn is_global_ipv4(ip: Ipv4Addr) -> bool {
         (0xac100000, 0xfff00000),
         (0xc0000000, 0xffffff00),
         (0xc0000200, 0xffffff00),
+        (0xc01fc400, 0xffffff00),
+        (0xc034c100, 0xffffff00),
         (0xc0586300, 0xffffff00),
         (0xc0a80000, 0xffff0000),
+        (0xc0af3000, 0xffffff00),
         (0xc6120000, 0xfffe0000),
         (0xc6336400, 0xffffff00),
         (0xcb007100, 0xffffff00),

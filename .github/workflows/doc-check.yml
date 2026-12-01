@@ -593,6 +593,69 @@ jobs:
             --report "$RUNNER_TEMP/dw-evidence/https-lab" --session
           python3 -c 'import json,pathlib,sys; r=pathlib.Path(sys.argv[1]); bad=[l for l in ("https-lab","https-loop-live-unit") if (lambda d: d.get("status")!="completed" or d.get("exit")!=0 or d.get("child_exit")!=0)(json.loads((r/f"{l}.result.json").read_text()))]; assert not bad, f"https-lab failed: {bad}"' "$RUNNER_TEMP/dw-evidence/https-lab"
 
+      - name: Public HTTPS admission PostgreSQL 0040 + upgrade matrix
+        if: >-
+          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2) ||
+          (needs.changes.outputs.rust_workers != '4' && matrix.worker == 0)
+        env:
+          DW_TEST_ADMIN_DATABASE_URL: postgres://postgres:${{ env.ADMIN_PW }}@127.0.0.1:5432/dw_test
+          DW_TEST_FIXTURE_SUPERVISOR: ${{ github.workspace }}/ci-shards/dw-fixture-supervisor
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-cov-target/w${{ matrix.worker }}-%p-%12m.profraw
+        run: |
+          set -euo pipefail
+          DW_BIN="$GITHUB_WORKSPACE/target/llvm-cov-target/debug/duskweave"
+          PUB_REL="$(jq -er '[.targets[] | select(.id == "tests/m1_https_public_admission.rs") | .exe] | if length == 1 then .[0] else error("expected exactly 1 target") end' ci-shards/manifest.json)"
+          PUB_EXE="$GITHUB_WORKSPACE/$PUB_REL"
+          [ -x "$DW_BIN" ] || { echo "missing duskweave binary"; exit 1; }
+          [ -x "$PUB_EXE" ] || { echo "missing m1_https_public_admission binary"; exit 1; }
+          [ -x "$DW_TEST_FIXTURE_SUPERVISOR" ] || { echo "missing supervisor binary"; exit 1; }
+          [ "$(docker inspect --format '{{.State.Running}}' dwpg)" = "true" ] || { echo "dwpg not running"; exit 1; }
+          RID="${GITHUB_RUN_ID}a${GITHUB_RUN_ATTEMPT}"
+          MAIN_DB="dw_native_hp${RID}m"
+          MAIN_PX="dw_hp${RID}m"
+          UPG_DB="dw_native_hp${RID}u"
+          UPG_PX="dw_hp${RID}u"
+          for id in "$MAIN_DB" "$UPG_DB"; do
+            [[ "$id" =~ ^dw_native_[a-z0-9_]+$ && ${#id} -le 63 ]] || { echo "db identifier out of bounds: $id"; exit 1; }
+          done
+          for pfx in "$MAIN_PX" "$UPG_PX"; do
+            full="${pfx}_000000000000_terrainsetonly"
+            [[ "$pfx" =~ ^dw_[a-z0-9_]+$ && ${#full} -le 63 ]] || { echo "prefix identifier out of bounds: $pfx"; exit 1; }
+          done
+          MAIN_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/main"
+          UPG_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/upgrade"
+          mkdir -p "$MAIN_RPT" "$UPG_RPT"
+          {
+            jq -nc --arg exe "$PUB_EXE" '{"label":"fresh-0039-to-0040","args":[$exe,"upgrade::fresh_0039_to_0040_preserves_empty_state","--exact","--ignored","--test-threads=1"]}'
+            jq -nc --arg exe "$PUB_EXE" '{"label":"main-matrix","args":[$exe,"--ignored","--test-threads=1","--skip","upgrade::fresh_0039_to_0040_preserves_empty_state","--skip","upgrade::populated_0039_to_0040_preserves_fixture_history"]}'
+            printf '{"exit":true}\n'
+          } | DW_TEST_RUN_BINARY="$DW_BIN" \
+          python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
+            --schema-revision 0038 --database-name "$MAIN_DB" --role-prefix "$MAIN_PX" \
+            --report "$MAIN_RPT" --session
+          {
+            jq -nc --arg exe "$PUB_EXE" '{"label":"populated-0039-to-0040","args":[$exe,"upgrade::populated_0039_to_0040_preserves_fixture_history","--exact","--ignored","--test-threads=1"]}'
+            printf '{"exit":true}\n'
+          } | DW_TEST_RUN_BINARY="$DW_BIN" \
+          python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
+            --schema-revision 0038 --database-name "$UPG_DB" --role-prefix "$UPG_PX" \
+            --report "$UPG_RPT" --session
+          for spec in \
+            "$MAIN_RPT/fresh-0039-to-0040:1" \
+            "$MAIN_RPT/main-matrix:4" \
+            "$UPG_RPT/populated-0039-to-0040:1"; do
+            base="${spec%:*}"
+            want="${spec#*:}"
+            res="${base}.result.json"
+            log="${base}.log"
+            [ -f "$res" ] || { echo "missing action result: $res"; exit 1; }
+            jq -e '.status == "completed" and .exit == 0 and .child_exit == 0' "$res" >/dev/null \
+              || { echo "failed action result: $res"; cat "$res"; exit 1; }
+            [ -f "$log" ] || { echo "missing action log: $log"; exit 1; }
+            grep -Fq "test result: ok. ${want} passed; 0 failed;" "$log" \
+              || { echo "unexpected test count in $log (expected ${want} passed)"; exit 1; }
+          done
+
       - name: Worker execution receipt (any gap fails the worker)
         if: always()
         run: |

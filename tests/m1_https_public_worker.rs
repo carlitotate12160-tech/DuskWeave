@@ -10,21 +10,14 @@ use duskweave::m1_https::{
     HTTPS_METHOD_HEAD, HTTPS_PORT, HttpsHeadResult, HttpsOutcomeKind, HttpsSourceKind,
     RedirectDisposition, VERSION_HEAD_RESULT, VERSION_HTTPS_IPC,
 };
-use duskweave::m1_inference_permission::LiveBinding;
 use duskweave::m1_inference_profile::{
     HTTPS_HEAD_PROFILE, HTTPS_LAB_HOSTNAME, HTTPS_LAB_IPV4, HTTPS_LAB_RESOLVER,
-    HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE, live_binding,
-    resolver_binding, sdk_versions,
+    HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE,
 };
-use duskweave::m1_reasoning::inference_intent;
-use duskweave::m1_run::RunRequest;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
 
-#[path = "support/m1_https_lab.rs"]
-mod lab_support;
 #[cfg(target_os = "linux")]
 #[path = "m1_https_public_worker/process_pair.rs"]
 mod process_pair;
@@ -253,7 +246,10 @@ fn public_ipc_request_hostname_and_special_ipv4_matrix() {
         100.64.0.0 100.127.255.255 127.0.0.0 127.0.0.1 127.255.255.255 \
         169.254.0.0 169.254.255.255 172.16.0.0 172.31.255.255 \
         192.0.0.0 192.0.0.255 192.0.2.0 192.0.2.53 192.0.2.255 \
+        192.31.196.0 192.31.196.1 192.31.196.255 \
+        192.52.193.0 192.52.193.1 192.52.193.255 \
         192.88.99.0 192.88.99.255 192.168.0.0 192.168.255.255 \
+        192.175.48.0 192.175.48.1 192.175.48.255 \
         198.18.0.0 198.19.255.255 198.51.100.0 198.51.100.10 198.51.100.255 \
         203.0.113.0 203.0.113.255 224.0.0.0 240.0.0.0 255.255.255.255 \
         093.184.216.34 ::1 not-an-ip";
@@ -269,9 +265,12 @@ fn public_ipc_request_hostname_and_special_ipv4_matrix() {
         );
     }
     let ok_ips = "\
-        1.0.0.0 9.255.255.255 11.0.0.0 100.63.255.255 100.128.0.0 \
+        1.0.0.0 1.1.1.1 8.8.8.8 9.255.255.255 11.0.0.0 100.63.255.255 100.128.0.0 \
         126.255.255.255 128.0.0.0 172.15.255.255 172.32.0.0 \
-        192.0.1.0 198.17.255.255 198.20.0.0 223.255.255.255";
+        192.0.1.0 192.31.195.255 192.31.197.0 \
+        192.52.192.255 192.52.194.0 \
+        192.175.47.255 192.175.49.0 \
+        198.17.255.255 198.20.0.0 223.255.255.255";
     for ok_ip in ok_ips.split_whitespace() {
         let mut r = base.clone();
         r.ipv4 = ok_ip.into();
@@ -392,65 +391,6 @@ fn public_safe_result_scope_binding_and_cross_scope_refusal() {
     let mut bad_ver = head.clone();
     bad_ver.version = VERSION_HEAD_RESULT.into();
     bad_ver.validate().unwrap();
-}
-
-#[test]
-fn public_m1_run_and_inference_admission_remains_closed() {
-    assert!(sdk_versions(HTTPS_PUBLIC_RUN_PROFILE).is_err());
-    assert!(!resolver_binding(HTTPS_PUBLIC_RUN_PROFILE, "1.1.1.1"));
-    assert!(!live_binding(
-        HTTPS_PUBLIC_RUN_PROFILE,
-        "live",
-        PRO_V2_PROFILE
-    ));
-    let lb = LiveBinding {
-        qualification_ref: uid(1),
-        release_sha256: "a".repeat(64),
-        resolver_ipv4: "1.1.1.1".into(),
-    };
-    assert!(lb.validate_for(HTTPS_PUBLIC_RUN_PROFILE).is_err());
-
-    let (eng, cmp, qref, rel) = (uid(1), uid(2), uid(9), "a".repeat(64));
-    let mut reg = lab_support::lab_registration_json(eng, cmp, qref, &rel, 1_700_000_060);
-    // Baseline LAB fixture is valid before mutating to public.
-    duskweave::input::parse_register(&serde_json::to_vec(&reg).unwrap()).unwrap();
-    let lab_run: RunRequest = serde_json::from_value(lab_support::lab_run_request_json(
-        &reg,
-        uid(10),
-        qref,
-        &rel,
-        1_700_000_600_000,
-    ))
-    .unwrap();
-    lab_run.validate().unwrap();
-
-    reg["m1_inference_permission"]["run_profile"] = json!(HTTPS_PUBLIC_RUN_PROFILE);
-    reg["m1_inference_permission"]["profile"] = json!(PRO_V2_PROFILE);
-    reg["m1_inference_permission"]["recipient"] = json!("https://api.deepseek.com/responses");
-    reg["m1_inference_permission"]["live_binding"]["resolver_ipv4"] = json!("1.1.1.1");
-    assert!(duskweave::input::parse_register(&serde_json::to_vec(&reg).unwrap()).is_err());
-
-    let mut pub_run_v =
-        lab_support::lab_run_request_json(&reg, uid(11), qref, &rel, 1_700_000_600_000);
-    pub_run_v["run_profile"] = json!(HTTPS_PUBLIC_RUN_PROFILE);
-    pub_run_v["inference_profile"] = json!(PRO_V2_PROFILE);
-    pub_run_v["live_binding"]["resolver_ipv4"] = json!("1.1.1.1");
-    pub_run_v["seed_names"][0]["name"] = json!("probe.example.invalid");
-    let pub_run: RunRequest = serde_json::from_value(pub_run_v).unwrap();
-    assert!(pub_run.validate().is_err());
-
-    let perm_id = Uuid::parse_str(
-        reg["m1_inference_permission"]["permission_id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let mut pack = lab_support::sample_lab_context_pack(eng, cmp, uid(12), perm_id, qref);
-    pack["run_profile"] = json!(HTTPS_PUBLIC_RUN_PROFILE);
-    pack["inference_profile"] = json!(PRO_V2_PROFILE);
-    pack["qualification_purpose"] = json!("LIVE");
-    pack["live_binding"]["resolver_ipv4"] = json!("1.1.1.1");
-    assert!(inference_intent::preflight(&serde_json::to_vec(&pack).unwrap(), 8192, 16384).is_err());
 }
 
 #[test]

@@ -33,6 +33,12 @@ pub(super) struct Manifest {
 thread_local! {
     static TEST_CONFIG: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_BIN_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_VERIFY_IMAGE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn verify_image_entries() -> usize {
+    TEST_VERIFY_IMAGE_ENTRIES.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -47,16 +53,19 @@ where
     struct Restore {
         config: Option<std::path::PathBuf>,
         bin_root: Option<std::path::PathBuf>,
+        verify_image_entries: usize,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
             TEST_CONFIG.with(|c| *c.borrow_mut() = self.config.take());
             TEST_BIN_ROOT.with(|b| *b.borrow_mut() = self.bin_root.take());
+            TEST_VERIFY_IMAGE_ENTRIES.with(|e| e.set(self.verify_image_entries));
         }
     }
     let restore = Restore {
         config: TEST_CONFIG.with(|c| c.borrow_mut().take()),
         bin_root: TEST_BIN_ROOT.with(|b| b.borrow_mut().take()),
+        verify_image_entries: TEST_VERIFY_IMAGE_ENTRIES.with(|e| e.replace(0)),
     };
     TEST_CONFIG.with(|c| *c.borrow_mut() = Some(config));
     TEST_BIN_ROOT.with(|b| *b.borrow_mut() = Some(bin_root));
@@ -137,6 +146,9 @@ fn executable_digest(path: &str) -> Res<String> {
 
 impl Manifest {
     fn validate(&self) -> Res<()> {
+        if self.run_profile == duskweave::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE {
+            return Err(Fail::Config("live_host_unqualified"));
+        }
         let binding = LiveBinding {
             qualification_ref: self.qualification_ref,
             release_sha256: self.release_sha256.clone(),
@@ -291,6 +303,10 @@ impl Manifest {
         Ok(())
     }
     fn verify_image(&self) -> Res<()> {
+        #[cfg(test)]
+        {
+            TEST_VERIFY_IMAGE_ENTRIES.with(|e| e.set(e.get() + 1));
+        }
         for (name, expected) in [
             ("dw-dns-capture", &self.capture_sha256),
             ("dw-dns-exporter", &self.exporter_sha256),
