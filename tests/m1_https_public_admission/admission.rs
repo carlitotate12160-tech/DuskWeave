@@ -176,7 +176,14 @@ fn public_https_rust_rejects_legacy_aliases_substitutions_and_invalid_inputs() {
         mutate(&mut bad);
         assert!(!reg_ok(&bad));
     }
+    assert_resolver_seed_and_purpose_rejections(&base_reg, &base_run, &base_pack);
+}
 
+fn assert_resolver_seed_and_purpose_rejections(
+    base_reg: &Value,
+    base_run: &Value,
+    base_pack: &Value,
+) {
     // 3. Special-use & non-canonical resolvers rejected across bindings, reg, run, pack.
     for ip in SPECIAL_RESOLVERS {
         assert!(!resolver_binding(HTTPS_PUBLIC_RUN_PROFILE, ip), "{ip}");
@@ -216,57 +223,45 @@ fn public_https_rust_rejects_legacy_aliases_substitutions_and_invalid_inputs() {
     let mut bad_profile = base_run.clone();
     bad_profile["inference_profile"] = json!(FIXTURE_PRO_V2_PROFILE);
     assert!(!run_ok(&bad_profile));
-    let mut nil_run = base_run;
+    let mut nil_run = base_run.clone();
     nil_run["run_id"] = json!(Uuid::nil());
     assert!(!run_ok(&nil_run));
 
     // 5. Wrong/missing qualification_purpose on pack rejected.
-    for bad_purp in [
-        Some(json!("HTTPS_LOOP_LAB")),
-        Some(json!("LAB")),
-        Some(Value::Null),
-        None,
-    ] {
+    for bad_purp in [json!("HTTPS_LOOP_LAB"), json!("LAB"), Value::Null] {
         let mut p = base_pack.clone();
-        match bad_purp {
-            Some(v) => p["qualification_purpose"] = v,
-            None => {
-                p.as_object_mut().unwrap().remove("qualification_purpose");
-            }
-        }
+        p["qualification_purpose"] = bad_purp;
         assert!(!pack_ok(&p));
     }
+    let mut missing = base_pack.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("qualification_purpose");
+    assert!(!pack_ok(&missing));
 }
 
 fn assert_qual_table_constraints(a: &mut Client, rel: &str, now: i64) {
     let win = (now - 10_000, now + 60_000);
-    for bad_purpose in ["HTTPS_LOOP_LAB", "LAB"] {
+    for (purpose, ip) in [
+        ("HTTPS_LOOP_LAB", PUBLIC_RESOLVER),
+        ("LAB", PUBLIC_RESOLVER),
+    ] {
         assert!(
             seed_qual(
                 a,
                 Uuid::new_v4(),
                 HTTPS_PUBLIC_RUN_PROFILE,
-                bad_purpose,
-                PUBLIC_RESOLVER,
+                purpose,
+                ip,
                 rel,
                 win
             )
             .is_err(),
-            "reject purpose {bad_purpose}"
+            "reject purpose {purpose}"
         );
     }
-    for bad_ip in [
-        "192.0.2.53",
-        "127.0.0.1",
-        "10.0.0.1",
-        "100.64.0.1",
-        "169.254.1.1",
-        "172.16.0.1",
-        "192.168.1.1",
-        "198.51.100.10",
-        "203.0.113.1",
-        "224.0.0.1",
-    ] {
+    for &bad_ip in &SPECIAL_RESOLVERS[..14] {
         assert!(
             seed_qual(
                 a,

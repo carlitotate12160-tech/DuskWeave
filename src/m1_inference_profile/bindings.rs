@@ -26,46 +26,56 @@ pub struct SdkVersions {
     pub qualification_purpose: Option<&'static str>,
 }
 
+const SDK_VERSIONS: &[(&str, &str, &str, &str, Option<&str>)] = &[
+    (
+        RUN_PROFILE,
+        "m1_inference_permission_v5",
+        "m1_autonomous_run_request_v3",
+        "m1_context_pack_autonomous_v3",
+        None,
+    ),
+    (
+        LIVE_RUN_PROFILE,
+        "m1_inference_permission_v6",
+        "m1_autonomous_run_request_v4",
+        "m1_context_pack_autonomous_v4",
+        Some("LIVE"),
+    ),
+    (
+        LAB_RUN_PROFILE,
+        "m1_inference_permission_v6",
+        "m1_autonomous_run_request_v4",
+        "m1_context_pack_autonomous_v4",
+        Some("LAB"),
+    ),
+    (
+        HTTPS_LOOP_RUN_PROFILE,
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        None,
+    ),
+    (
+        HTTPS_LAB_RUN_PROFILE,
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        Some(HTTPS_LAB_PURPOSE),
+    ),
+    (
+        HTTPS_PUBLIC_RUN_PROFILE,
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        "m1_https_loop_v1",
+        Some("LIVE"),
+    ),
+];
+
 pub fn sdk_versions(run_profile: &str) -> Res<SdkVersions> {
-    let (permission, run, pack, qualification_purpose) = match run_profile {
-        RUN_PROFILE => (
-            "m1_inference_permission_v5",
-            "m1_autonomous_run_request_v3",
-            "m1_context_pack_autonomous_v3",
-            None,
-        ),
-        LIVE_RUN_PROFILE => (
-            "m1_inference_permission_v6",
-            "m1_autonomous_run_request_v4",
-            "m1_context_pack_autonomous_v4",
-            Some("LIVE"),
-        ),
-        LAB_RUN_PROFILE => (
-            "m1_inference_permission_v6",
-            "m1_autonomous_run_request_v4",
-            "m1_context_pack_autonomous_v4",
-            Some("LAB"),
-        ),
-        HTTPS_LOOP_RUN_PROFILE => (
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            None,
-        ),
-        HTTPS_LAB_RUN_PROFILE => (
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            Some(HTTPS_LAB_PURPOSE),
-        ),
-        HTTPS_PUBLIC_RUN_PROFILE => (
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            "m1_https_loop_v1",
-            Some("LIVE"),
-        ),
-        _ => return Err(Fail::Input("inference_unsupported_profile")),
-    };
+    let &(_, permission, run, pack, qualification_purpose) = SDK_VERSIONS
+        .iter()
+        .find(|(profile, ..)| *profile == run_profile)
+        .ok_or(Fail::Input("inference_unsupported_profile"))?;
     Ok(SdkVersions {
         permission,
         run,
