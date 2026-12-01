@@ -58,6 +58,12 @@ pub fn sdk_versions(run_profile: &str) -> Res<SdkVersions> {
             "m1_https_loop_v1",
             Some(HTTPS_LAB_PURPOSE),
         ),
+        HTTPS_PUBLIC_RUN_PROFILE => (
+            "m1_https_loop_v1",
+            "m1_https_loop_v1",
+            "m1_https_loop_v1",
+            Some("LIVE"),
+        ),
         _ => return Err(Fail::Input("inference_unsupported_profile")),
     };
     Ok(SdkVersions {
@@ -77,7 +83,7 @@ pub fn resolver_binding(run_profile: &str, resolver: &str) -> bool {
     }
     match run_profile {
         LAB_RUN_PROFILE | HTTPS_LAB_RUN_PROFILE => resolver == HTTPS_LAB_RESOLVER,
-        LIVE_RUN_PROFILE => is_global_ipv4(ip),
+        LIVE_RUN_PROFILE | HTTPS_PUBLIC_RUN_PROFILE => is_global_ipv4(ip),
         _ => false,
     }
 }
@@ -92,6 +98,7 @@ pub fn live_binding(run: &str, mode: &str, inference: &str) -> bool {
                 "deepseek-genai-responses-low-v1" | "deepseek-genai-v4-pro-low-v1" | PRO_V2_PROFILE
             ) | (LAB_RUN_PROFILE, "fixture-genai-responses-v1")
                 | (HTTPS_LAB_RUN_PROFILE, FIXTURE_PRO_V2_PROFILE)
+                | (HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE)
         )
 }
 

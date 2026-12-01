@@ -68,18 +68,25 @@ pub struct InferencePermission {
 }
 
 impl InferencePermission {
-    fn unexpected_live_binding(&self) -> bool {
-        [
+    fn ineligible_live_binding(&self) -> bool {
+        let non_v6 = [
             self.live_binding.is_some(),
             self.version != "m1_inference_permission_v6",
-            !self.https_lab_binding_allowed(),
+            !self.https_live_binding_allowed(),
         ]
         .into_iter()
-        .all(std::convert::identity)
+        .all(std::convert::identity);
+        let v6_https = self.version == "m1_inference_permission_v6"
+            && [
+                Some(crate::m1_inference_profile::HTTPS_LAB_RUN_PROFILE),
+                Some(crate::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE),
+            ]
+            .contains(&self.run_profile.as_deref());
+        non_v6 || v6_https
     }
 
     fn check_profile(&self) -> Res<()> {
-        if self.unexpected_live_binding() {
+        if self.ineligible_live_binding() {
             return Err(Fail::Input("inference_unsupported_profile"));
         }
         match self.version.as_str() {
@@ -91,12 +98,20 @@ impl InferencePermission {
             _ => self.check_initial_profile(),
         }
     }
-    fn https_lab_binding_allowed(&self) -> bool {
+    pub(super) fn https_live_binding_allowed(&self) -> bool {
         self.version == crate::m1_https::VERSION_HTTPS_LOOP
-            && self.profile == crate::m1_inference_profile::FIXTURE_PRO_V2_PROFILE
-            && self.run_profile.as_deref()
-                == Some(crate::m1_inference_profile::HTTPS_LAB_RUN_PROFILE)
             && self.execution_mode.as_deref() == Some("live")
+            && [
+                (
+                    Some(crate::m1_inference_profile::HTTPS_LAB_RUN_PROFILE),
+                    crate::m1_inference_profile::FIXTURE_PRO_V2_PROFILE,
+                ),
+                (
+                    Some(crate::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE),
+                    crate::m1_inference_profile::PRO_V2_PROFILE,
+                ),
+            ]
+            .contains(&(self.run_profile.as_deref(), self.profile.as_str()))
     }
 
     fn check_v4_or_loop(&self) -> Res<()> {

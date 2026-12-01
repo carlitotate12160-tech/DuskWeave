@@ -430,3 +430,45 @@ fn custody_portable_qualification_file() {
         );
     });
 }
+
+#[test]
+fn public_https_manifest_passes_primitive_mappings_but_is_refused_before_image_or_docker() {
+    use duskweave::m1_inference_profile::{
+        HTTPS_PUBLIC_RUN_PROFILE, LIVE_RUN_PROFILE, sdk_versions,
+    };
+
+    let public_json =
+        valid_manifest_json("LIVE", HTTPS_PUBLIC_RUN_PROFILE).replace("192.0.2.53", "1.1.1.1");
+    let public = parse_manifest(public_json.as_bytes()).expect("parse public LIVE manifest");
+    let binding = LiveBinding {
+        qualification_ref: public.manifest.qualification_ref,
+        release_sha256: public.manifest.release_sha256.clone(),
+        resolver_ipv4: public.manifest.resolver_ipv4.clone(),
+    };
+    binding
+        .validate_for(HTTPS_PUBLIC_RUN_PROFILE)
+        .expect("primitive resolver syntax passes");
+    assert_eq!(
+        sdk_versions(HTTPS_PUBLIC_RUN_PROFILE)
+            .expect("primitive version mapping passes")
+            .qualification_purpose,
+        Some("LIVE")
+    );
+    assert_eq!(
+        public.manifest.validate().unwrap_err(),
+        Fail::Config("live_host_unqualified")
+    );
+    assert_eq!(
+        acquisition(&public).unwrap_err(),
+        Fail::Config("live_host_unqualified")
+    );
+
+    // Retained DNS LIVE control with identical global resolver remains valid at Manifest::validate.
+    let dns_live_json =
+        valid_manifest_json("LIVE", LIVE_RUN_PROFILE).replace("192.0.2.53", "1.1.1.1");
+    parse_manifest(dns_live_json.as_bytes())
+        .unwrap()
+        .manifest
+        .validate()
+        .expect("retained DNS LIVE manifest remains valid");
+}

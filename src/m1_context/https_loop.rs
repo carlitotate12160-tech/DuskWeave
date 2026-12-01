@@ -65,9 +65,13 @@ fn check_loop_request(
     q.validate(op)?;
     let fixture = a.binding.run_profile == VERSION_HTTPS_LOOP
         && a.binding.execution_mode == "controlled_fixture";
-    let lab = a.binding.run_profile == crate::m1_inference_profile::HTTPS_LAB_RUN_PROFILE
+    let live = [
+        crate::m1_inference_profile::HTTPS_LAB_RUN_PROFILE,
+        crate::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE,
+    ]
+    .contains(&a.binding.run_profile.as_str())
         && a.binding.execution_mode == "live";
-    (!run_id.is_nil() && (fixture || lab))
+    (!run_id.is_nil() && (fixture || live))
         .then_some(())
         .ok_or(Fail::State("context_basis_mismatch"))
 }

@@ -137,6 +137,9 @@ fn executable_digest(path: &str) -> Res<String> {
 
 impl Manifest {
     fn validate(&self) -> Res<()> {
+        if self.run_profile == duskweave::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE {
+            return Err(Fail::Config("live_host_unqualified"));
+        }
         let binding = LiveBinding {
             qualification_ref: self.qualification_ref,
             release_sha256: self.release_sha256.clone(),

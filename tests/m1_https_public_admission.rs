@@ -1,0 +1,24 @@
+//! Public HTTPS campaign admission (`DW-M1-PUBLIC-HTTPS-ADMISSION-R1`) integration target.
+#[path = "support/registration_db.rs"]
+mod db_support;
+#[path = "support/m1_genai_fixture.rs"]
+mod fixture;
+#[path = "support/m1_https_loop.rs"]
+mod https_support;
+#[path = "support/m1_https_lab.rs"]
+mod lab_support;
+#[path = "support/m1_run.rs"]
+mod run_support;
+#[path = "support/m1_terrain_context.rs"]
+mod terrain;
+
+use terrain::terrain_support::native;
+
+#[path = "m1_https_public_admission/admission.rs"]
+mod admission;
+#[path = "m1_https_public_admission/decision.rs"]
+mod decision;
+#[path = "m1_https_public_admission/fixture.rs"]
+mod pub_fixture;
+#[path = "m1_https_public_admission/upgrade.rs"]
+mod upgrade;

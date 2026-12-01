@@ -80,7 +80,12 @@ fn parsed_pack(pack: &[u8]) -> Res<Value> {
 }
 fn https_pack_binding(p: &Value) -> bool {
     fixture_https_pack(p)
-        || (p["run_profile"] == profiles::HTTPS_LAB_RUN_PROFILE && live_pack_binding(p))
+        || ([
+            profiles::HTTPS_LAB_RUN_PROFILE,
+            profiles::HTTPS_PUBLIC_RUN_PROFILE,
+        ]
+        .contains(&p["run_profile"].as_str().unwrap_or_default())
+            && live_pack_binding(p))
 }
 fn pack_binding(p: &Value) -> bool {
     match p["version"].as_str() {

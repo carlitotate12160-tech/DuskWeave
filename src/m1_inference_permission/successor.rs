@@ -50,13 +50,13 @@ impl InferencePermission {
             && self.run_profile.as_deref()
                 == Some(crate::m1_inference_profile::HTTPS_LOOP_RUN_PROFILE)
             && self.execution_mode.as_deref() == Some("controlled_fixture");
-        let lab = self.https_lab_binding_allowed()
+        let live = self.https_live_binding_allowed()
             && self.live_binding.as_ref().is_some_and(|binding| {
-                binding
-                    .validate_for(crate::m1_inference_profile::HTTPS_LAB_RUN_PROFILE)
-                    .is_ok()
+                self.run_profile
+                    .as_deref()
+                    .is_some_and(|rp| binding.validate_for(rp).is_ok())
             });
-        fixture || lab
+        fixture || live
     }
 
     pub(super) fn check_https_loop(&self) -> Res<()> {
