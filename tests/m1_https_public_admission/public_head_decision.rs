@@ -141,7 +141,6 @@ fn safe_stage_evidence(
     camp: &PublicCampaign,
     phase: RunPhase,
     decision_id: Uuid,
-    disposition: &str,
 ) -> String {
     let row = a
         .query_one(
@@ -156,7 +155,7 @@ fn safe_stage_evidence(
         )
         .unwrap();
     format!(
-        "stage={} disposition={disposition} run_deadline_at_ms={} lease_until_ms={} db_now_ms={} control_status={} reservation_exists={}",
+        "stage={} run_deadline_at_ms={} lease_until_ms={} db_now_ms={} control_status={} reservation_exists={}",
         phase.name(),
         row.get::<_, i64>(0),
         row.get::<_, i64>(1),
@@ -265,7 +264,7 @@ pub(crate) fn commit_public_decision(
         receipt.proposal_disposition,
         "validated_proposal",
         "{}",
-        safe_stage_evidence(a, camp, phase, decision_id, receipt.proposal_disposition)
+        safe_stage_evidence(a, camp, phase, decision_id)
     );
     assert_eq!(receipt.publication, "committed");
     runs.complete_phase(camp.run_id, phase).unwrap();
@@ -422,13 +421,7 @@ pub(crate) fn assert_missing_lease_expires_at_bound(a: &mut Client) {
         receipt.proposal_disposition,
         "inference_reservation_unknown"
     );
-    let ev = safe_stage_evidence(
-        a,
-        &camp,
-        RunPhase::DecisionOne,
-        d1,
-        receipt.proposal_disposition,
-    );
+    let ev = safe_stage_evidence(a, &camp, RunPhase::DecisionOne, d1);
     assert!(
         ev.contains("reservation_exists=false") && !ev.contains("postgres://"),
         "{ev}"
