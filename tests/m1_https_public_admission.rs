@@ -20,6 +20,16 @@ mod admission;
 mod decision;
 #[path = "m1_https_public_admission/fixture.rs"]
 mod pub_fixture;
+#[path = "m1_https_public_admission/public_head.rs"]
+mod public_head;
+#[path = "m1_https_public_admission/public_head_fixture.rs"]
+mod public_head_fixture;
+#[path = "m1_https_public_admission/public_head_protocol.rs"]
+mod public_head_protocol;
+#[path = "m1_https_public_admission/public_head_source.rs"]
+mod public_head_source;
+#[path = "m1_https_public_admission/public_head_upgrade.rs"]
+mod public_head_upgrade;
 #[path = "m1_https_public_admission/upgrade.rs"]
 mod upgrade;
 #[path = "m1_https_public_admission/window.rs"]

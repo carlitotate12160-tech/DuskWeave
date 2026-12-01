@@ -1,8 +1,8 @@
-//! Closed HTTPS LAB live effect acquisition through Broker controllers and launcher boundaries.
+//! Closed HTTPS LAB and public HEAD live effect acquisition through Broker controllers.
 use super::delivery::{deliver_dns, deliver_https_step};
 use crate::m1_reasoning_cli;
 use duskweave::m1_effect_control::{LiveBoundary, LiveHttpsBoundary};
-use duskweave::m1_inference_profile::HTTPS_LAB_RUN_PROFILE;
+use duskweave::m1_inference_profile::{HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE};
 use duskweave::m1_run::{RunPhase, RunRecord};
 use duskweave::postgres_m1_effect::https_loop::{PgAttemptDnsStore, PgHttpsAttemptStore};
 use duskweave::postgres_m1_run::PgRunStore;
@@ -43,17 +43,25 @@ pub(super) struct LiveOps<'a> {
     pub deliver_head: &'a mut dyn FnMut(&mut PgRunStore, &RunRecord, usize) -> Res<()>,
 }
 
-pub(super) fn acquire(run: &RunRecord, phase: RunPhase) -> Res<()> {
-    let valid_mode = [
-        run.request.https_loop(),
-        run.request.execution_mode == "live",
-        run.request.run_profile == HTTPS_LAB_RUN_PROFILE,
-    ]
-    .into_iter()
-    .all(std::convert::identity);
-    if !valid_mode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveLoopMode {
+    Lab,
+    Public,
+}
+
+fn live_loop_mode(run: &RunRecord) -> Res<LiveLoopMode> {
+    if !run.request.https_loop() || run.request.execution_mode != "live" {
         return Err(Fail::State("live_effect_refused"));
     }
+    match run.request.run_profile.as_str() {
+        HTTPS_LAB_RUN_PROFILE => Ok(LiveLoopMode::Lab),
+        HTTPS_PUBLIC_RUN_PROFILE => Ok(LiveLoopMode::Public),
+        _ => Err(Fail::State("live_effect_refused")),
+    }
+}
+
+pub(super) fn acquire(run: &RunRecord, phase: RunPhase) -> Res<()> {
+    let _ = live_loop_mode(run)?;
     let mut broker = PgRunStore::new(m1_reasoning_cli::broker_connection()?);
     let (mut dns, mut head, mut d_dns, mut d_head) = (
         run_dns_controller,
@@ -76,10 +84,11 @@ pub(super) fn acquire_with(
     phase: RunPhase,
     ops: &mut LiveOps<'_>,
 ) -> Res<()> {
+    let mode = live_loop_mode(run)?;
     let (idx, intent) = step_intent(broker, run.request.run_id, phase)?;
-    match intent.as_deref() {
-        Some("dns_udp") => acquire_initial_dns(broker, run, idx, ops),
-        Some("https-head-v1") => acquire_head_chain(broker, run, idx, ops),
+    match (mode, intent.as_deref()) {
+        (LiveLoopMode::Lab, Some("dns_udp")) => acquire_initial_dns(broker, run, idx, ops),
+        (_, Some("https-head-v1")) => acquire_head_chain(broker, run, mode, idx, ops),
         _ => Err(Fail::State("live_effect_refused")),
     }
 }
@@ -106,10 +115,11 @@ fn acquire_initial_dns(
 fn acquire_head_chain(
     broker: &mut PgRunStore,
     run: &RunRecord,
+    mode: LiveLoopMode,
     step_idx: usize,
     ops: &mut LiveOps<'_>,
 ) -> Res<()> {
-    if !prepare_head_refresh(broker, run, step_idx, ops)? {
+    if !prepare_head_refresh(broker, run, mode, step_idx, ops)? {
         return Ok(());
     }
     acquire_head_only(broker, run, step_idx, ops)
@@ -118,6 +128,7 @@ fn acquire_head_chain(
 fn prepare_head_refresh(
     broker: &mut PgRunStore,
     run: &RunRecord,
+    mode: LiveLoopMode,
     step_idx: usize,
     ops: &mut LiveOps<'_>,
 ) -> Res<bool> {
@@ -127,7 +138,9 @@ fn prepare_head_refresh(
         Ok(RefreshDecision::Blocked(reason)) => broker
             .block_https_head(id, step_idx, &reason)
             .map(|()| false),
-        Ok(RefreshDecision::NeedRefresh { .. }) => run_refresh(broker, run, step_idx, ops),
+        Ok(RefreshDecision::NeedRefresh { .. }) => {
+            refresh_or_refuse(broker, run, mode, step_idx, ops)
+        }
         Err(Fail::State(reason)) => broker
             .block_https_head(id, step_idx, reason)
             .map(|()| false),
@@ -136,6 +149,21 @@ fn prepare_head_refresh(
             Err(other)
         }
     }
+}
+
+fn refresh_or_refuse(
+    broker: &mut PgRunStore,
+    run: &RunRecord,
+    mode: LiveLoopMode,
+    step_idx: usize,
+    ops: &mut LiveOps<'_>,
+) -> Res<bool> {
+    if mode == LiveLoopMode::Public {
+        return broker
+            .block_https_head(run.request.run_id, step_idx, "live_effect_refused")
+            .map(|()| false);
+    }
+    run_refresh(broker, run, step_idx, ops)
 }
 
 fn handle_refresh_error(
@@ -225,6 +253,9 @@ fn failure_tag(err: &Fail) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/support/m1_public_head_dispatch.rs"]
+mod public_head_tests;
 #[cfg(test)]
 #[path = "../../../tests/support/m1_https_loop_live_effects.rs"]
 mod tests;

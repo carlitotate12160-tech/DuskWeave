@@ -104,7 +104,7 @@ impl Provider for LiveSynthProvider {
     }
 }
 
-fn sample_run_record() -> RunRecord {
+pub(super) fn sample_run_record() -> RunRecord {
     let id = Uuid::new_v4();
     let req_json = json!({
         "version": "m1_https_loop_v1", "run_id": id, "run_profile": HTTPS_LAB_RUN_PROFILE,
@@ -140,7 +140,7 @@ fn seed_qual(qref: Uuid, rel: &str, now: i64) {
     ).unwrap();
 }
 
-fn seed_run(qref: Uuid) -> (RunRecord, Value, PgRunStore) {
+pub(super) fn seed_run(qref: Uuid) -> (RunRecord, Value, PgRunStore) {
     let (rel, now) = ("a".repeat(64), now_ms());
     seed_qual(qref, &rel, now);
     let [e, c, run_id, op, auth, perm, goal, asset] = [(); 8].map(|_| Uuid::new_v4());
@@ -332,7 +332,7 @@ fn complete_dns_sql(b: &mut Client, run_id: Uuid, step: i32, kind: &str, ttl: i6
     .unwrap();
 }
 
-fn prepare_step2(ttl: i64, refresh: &str) -> (RunRecord, PgRunStore) {
+pub(super) fn prepare_step2(ttl: i64, refresh: &str) -> (RunRecord, PgRunStore) {
     let (rec, reg, mut runs) = seed_run(Uuid::new_v4());
     let run_id = rec.request.run_id;
     let mut b = pg_client("DW_INFERENCE_BROKER_DATABASE_URL");

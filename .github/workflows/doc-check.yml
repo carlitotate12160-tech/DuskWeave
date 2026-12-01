@@ -593,7 +593,7 @@ jobs:
             --report "$RUNNER_TEMP/dw-evidence/https-lab" --session
           python3 -c 'import json,pathlib,sys; r=pathlib.Path(sys.argv[1]); bad=[l for l in ("https-lab","https-loop-live-unit") if (lambda d: d.get("status")!="completed" or d.get("exit")!=0 or d.get("child_exit")!=0)(json.loads((r/f"{l}.result.json").read_text()))]; assert not bad, f"https-lab failed: {bad}"' "$RUNNER_TEMP/dw-evidence/https-lab"
 
-      - name: Public HTTPS admission PostgreSQL 0040 + upgrade matrix
+      - name: Public HTTPS admission PostgreSQL 0040/0041 + upgrade matrix
         if: >-
           (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2) ||
           (needs.changes.outputs.rust_workers != '4' && matrix.worker == 0)
@@ -606,8 +606,11 @@ jobs:
           DW_BIN="$GITHUB_WORKSPACE/target/llvm-cov-target/debug/duskweave"
           PUB_REL="$(jq -er '[.targets[] | select(.id == "tests/m1_https_public_admission.rs") | .exe] | if length == 1 then .[0] else error("expected exactly 1 target") end' ci-shards/manifest.json)"
           PUB_EXE="$GITHUB_WORKSPACE/$PUB_REL"
+          MAIN_REL="$(jq -er '[.targets[] | select(.id == "src/main.rs") | .exe] | if length == 1 then .[0] else error("expected exactly 1 target") end' ci-shards/manifest.json)"
+          MAIN_EXE="$GITHUB_WORKSPACE/$MAIN_REL"
           [ -x "$DW_BIN" ] || { echo "missing duskweave binary"; exit 1; }
           [ -x "$PUB_EXE" ] || { echo "missing m1_https_public_admission binary"; exit 1; }
+          [ -x "$MAIN_EXE" ] || { echo "missing duskweave test binary"; exit 1; }
           [ -x "$DW_TEST_FIXTURE_SUPERVISOR" ] || { echo "missing supervisor binary"; exit 1; }
           [ "$(docker inspect --format '{{.State.Running}}' dwpg)" = "true" ] || { echo "dwpg not running"; exit 1; }
           RID="${GITHUB_RUN_ID}a${GITHUB_RUN_ATTEMPT}"
@@ -615,19 +618,25 @@ jobs:
           MAIN_PX="dw_hp${RID}m"
           UPG_DB="dw_native_hp${RID}u"
           UPG_PX="dw_hp${RID}u"
-          for id in "$MAIN_DB" "$UPG_DB"; do
+          HEAD_DB="dw_native_hq${RID}m"
+          HEAD_PX="dw_hq${RID}m"
+          HUPG_DB="dw_native_hq${RID}u"
+          HUPG_PX="dw_hq${RID}u"
+          for id in "$MAIN_DB" "$UPG_DB" "$HEAD_DB" "$HUPG_DB"; do
             [[ "$id" =~ ^dw_native_[a-z0-9_]+$ && ${#id} -le 63 ]] || { echo "db identifier out of bounds: $id"; exit 1; }
           done
-          for pfx in "$MAIN_PX" "$UPG_PX"; do
+          for pfx in "$MAIN_PX" "$UPG_PX" "$HEAD_PX" "$HUPG_PX"; do
             full="${pfx}_000000000000_terrainsetonly"
             [[ "$pfx" =~ ^dw_[a-z0-9_]+$ && ${#full} -le 63 ]] || { echo "prefix identifier out of bounds: $pfx"; exit 1; }
           done
           MAIN_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/main"
           UPG_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/upgrade"
-          mkdir -p "$MAIN_RPT" "$UPG_RPT"
+          HEAD_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/head-main"
+          HUPG_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/head-upgrade"
+          mkdir -p "$MAIN_RPT" "$UPG_RPT" "$HEAD_RPT" "$HUPG_RPT"
           {
             jq -nc --arg exe "$PUB_EXE" '{"label":"fresh-0039-to-0040","args":[$exe,"upgrade::fresh_0039_to_0040_preserves_empty_state","--exact","--ignored","--test-threads=1"]}'
-            jq -nc --arg exe "$PUB_EXE" '{"label":"main-matrix","args":[$exe,"--ignored","--test-threads=1","--skip","upgrade::fresh_0039_to_0040_preserves_empty_state","--skip","upgrade::populated_0039_to_0040_preserves_fixture_history"]}'
+            jq -nc --arg exe "$PUB_EXE" '{"label":"main-matrix","args":[$exe,"--ignored","--test-threads=1","--skip","upgrade::fresh_0039_to_0040_preserves_empty_state","--skip","upgrade::populated_0039_to_0040_preserves_fixture_history","--skip","public_head::","--skip","public_head_upgrade::"]}'
             printf '{"exit":true}\n'
           } | DW_TEST_RUN_BINARY="$DW_BIN" \
           python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
@@ -640,10 +649,30 @@ jobs:
           python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
             --schema-revision 0038 --database-name "$UPG_DB" --role-prefix "$UPG_PX" \
             --report "$UPG_RPT" --session
+          {
+            jq -nc --arg exe "$PUB_EXE" '{"label":"fresh-0040-to-0041","args":[$exe,"public_head_upgrade::fresh_0040_to_0041_preserves_empty_state","--exact","--ignored","--test-threads=1"]}'
+            jq -nc --arg exe "$PUB_EXE" '{"label":"public-head-matrix","args":[$exe,"public_head::","--ignored","--test-threads=1"]}'
+            jq -nc --arg exe "$MAIN_EXE" '{"label":"public-head-live-unit","args":[$exe,"m1_run_effect::https_loop::live::public_head_tests::public_mode_refuses_dns_and_refresh_before_callbacks","--exact","--ignored","--test-threads=1"]}'
+            printf '{"exit":true}\n'
+          } | DW_TEST_RUN_BINARY="$DW_BIN" \
+          python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
+            --schema-revision 0038 --database-name "$HEAD_DB" --role-prefix "$HEAD_PX" \
+            --report "$HEAD_RPT" --session
+          {
+            jq -nc --arg exe "$PUB_EXE" '{"label":"populated-0040-to-0041","args":[$exe,"public_head_upgrade::populated_0040_to_0041_preserves_history","--exact","--ignored","--test-threads=1"]}'
+            printf '{"exit":true}\n'
+          } | DW_TEST_RUN_BINARY="$DW_BIN" \
+          python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
+            --schema-revision 0038 --database-name "$HUPG_DB" --role-prefix "$HUPG_PX" \
+            --report "$HUPG_RPT" --session
           for spec in \
             "$MAIN_RPT/fresh-0039-to-0040:1" \
             "$MAIN_RPT/main-matrix:4" \
-            "$UPG_RPT/populated-0039-to-0040:1"; do
+            "$UPG_RPT/populated-0039-to-0040:1" \
+            "$HEAD_RPT/fresh-0040-to-0041:1" \
+            "$HEAD_RPT/public-head-matrix:2" \
+            "$HEAD_RPT/public-head-live-unit:1" \
+            "$HUPG_RPT/populated-0040-to-0041:1"; do
             base="${spec%:*}"
             want="${spec#*:}"
             res="${base}.result.json"
