@@ -46,7 +46,9 @@ impl HttpsAttemptSession {
             EffectPhase::Reserved => !self.possibly_started && !self.disposal_confirmed,
             EffectPhase::Stopped => true,
             EffectPhase::Closed => self.disposal_confirmed,
-            EffectPhase::MayStart | EffectPhase::ResultRecorded => self.possibly_started,
+            EffectPhase::MayStart | EffectPhase::ResultRecorded => {
+                self.possibly_started && self.granted_phase.is_some()
+            }
         }
     }
 
@@ -72,8 +74,7 @@ impl HttpsAttemptSession {
             self.attempt_deadline_at_ms <= self.request.episode_deadline_at_ms,
             self.phase_start_ok(),
             self.phase_result_ok(),
-            self.possibly_started == self.granted_phase.is_some(),
-            self.possibly_started || self.result.is_none(),
+            self.possibly_started || (self.granted_phase.is_none() && self.result.is_none()),
         ];
         if !valid.into_iter().all(|v| v) {
             return Err(Fail::Store("live_effect_decode"));
@@ -247,6 +248,7 @@ mod tests {
 
         let mut may_start = sample_session(EffectPhase::MayStart);
         may_start.possibly_started = true;
+        assert!(may_start.validate_history().is_err());
         may_start.granted_phase = Some(HttpsPhase::Connect);
         assert!(may_start.validate_history().is_ok() && !may_start.launchable());
 
