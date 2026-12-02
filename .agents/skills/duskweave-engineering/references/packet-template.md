@@ -41,6 +41,11 @@ Execute the assigned packet directly. Do not return another architecture plan.
 - Reused owners/mechanisms, minimum necessary changes, first complete path to prove,
   and explicitly deferred work. Expose substantial platform prerequisites and resolve
   their scope before assignment; retain controls required for the current effect.
+- Apply QUALITY_BAR.md's capability delivery outcomes here: complete increment,
+  qualification delta with the applicability of retained evidence, and the path to
+  a bounded pilot if assigned. Name concrete remaining dependencies and justify
+  any separate prerequisite. These outcomes do not mandate three PRs or prompts;
+  use N/A with a reason for supporting work that does not deliver a capability.
 - Concrete architectural and implementation decisions captured by accepted PRDs/ADRs and packet.
 - Maintenance per QUALITY_BAR.md: one inspected/no-trigger line for routine changes; when triggered, four brief facts (mechanism/alternative/reason, estimated additions/removals by category, new responsibilities or none, retirement/replacement evidence or retained consumer). Reuse existing decisions; no separate artifact.
 - Fix the mechanism, consumer scope and permitted operational steps before handoff. Estimates do not authorize scope expansion; routine local choices remain with the executor.
