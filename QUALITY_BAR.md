@@ -58,6 +58,14 @@ not by language, layer, file count or a fixed number of prompts. Each increment
 retains the authority, containment, sanitization, STOP/UNKNOWN and recovery controls
 required for its actual effects; a thin slice cannot defer those controls.
 
+For capability delivery, use three outcomes: a complete increment on existing
+foundations, qualification of the changed boundaries, and a bounded pilot when
+separately assigned and authorized. These are outcomes, not three mandatory PRs,
+prompts or additional approval stages. Keep implementation, integration and
+relevant failure behavior together where feasible. Do not repeat foundation
+construction or turn general audit debt into a prerequisite for every capability.
+Separate preparatory work only for a concrete dependency of the assigned outcome.
+
 Before issuing every runtime IMPLEMENT/FIX packet, apply these six checks even
 without a user reminder. Record the answers in the existing outcome, decisions,
 file map, checks and completion fields; add no separate artifact or approval tier.
@@ -70,7 +78,9 @@ file map, checks and completion fields; add no separate artifact or approval tie
    against the current outcome and the simpler existing path. Expose substantial
    platform prerequisites and their cost before assignment; resolve their scope
    rather than silently absorbing them into a capability. Use the maintenance
-   estimates below, including runtime, tests, provisioning and tooling.
+   estimates below, including runtime, tests, provisioning and tooling. Name the
+   path from the first proof to authorized real execution, the remaining platform
+   dependencies, and why any separate prerequisite cannot fit the complete increment.
 4. For new or extracted modules, name responsibility, owning types/state, real
    caller, narrow visibility, dependency direction and replaced code. Authorize
    necessary cohesive paths up front; do not widen access merely to make a split compile.
@@ -78,7 +88,13 @@ file map, checks and completion fields; add no separate artifact or approval tie
 5. After the first complete entrypoint-to-consumer path, run focused compile/
    contract and local LOC checks before multiplying scenarios. Preserve assertions,
    integration-target identity and fixture/resource custody; reuse actual fixture owners.
-   Reuse unchanged valid evidence and run final-candidate gates as required.
+   State the qualification delta and why retained evidence still applies: relevant
+   code, release identity, host/configuration, privilege, egress, control/recovery
+   behavior and finite validity. Recheck changed bindings and affected claims;
+   expired or mismatched evidence cannot qualify the new release. Reuse unchanged
+   valid evidence only within its scope, run required current-candidate SQL/scenario
+   checks and CI, and obtain current operation authority. Prior PASS is not a new
+   candidate PASS, reusable consent or permission to skip a required gate.
 6. Compare the proposed and actual scope with the one outcome. Challenge unrelated-owner
    fan-out, forwarding chains and oversized fixtures. Return a missing material
    decision or out-of-map requirement before expanding; routine in-scope fixes continue.
