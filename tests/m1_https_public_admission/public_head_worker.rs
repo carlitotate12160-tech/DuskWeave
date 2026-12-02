@@ -287,6 +287,8 @@ fn assert_actual_worker_connection_failed_episode(a: &mut Client, built: &BuiltP
     );
 }
 
+/// Port-level effect-controller refusal witness with actual Go pair; direct `runs.block_https_head`
+/// records step fixture state after controller refusal (not `handle_head_error` proof).
 fn assert_actual_pair_no_start_after_may_start_refusal(a: &mut Client, built: &BuiltPairImage) {
     let pair = built.spawn_pair("refuse");
     let (mut camp, mut runs) = setup_public_run(a, 120);
@@ -335,6 +337,87 @@ fn assert_actual_pair_no_start_after_may_start_refusal(a: &mut Client, built: &B
     let _ = runs.stop(camp.run_id);
 }
 
+#[derive(Debug, PartialEq)]
+struct LossRecoverySnapshot {
+    attempt: Uuid,
+    result_id: Uuid,
+    request: Value,
+    session_generation: i64,
+    control_state: (String, bool, bool, Option<String>),
+    event_phases: Vec<String>,
+    step_state: (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<Uuid>,
+        Option<Uuid>,
+    ),
+    charged: Value,
+    /// `[sessions, controls, events, results, held_calls, reservations, decisions, dec_hist, https_obs, terrain_hist]`
+    counts: [i64; 10],
+}
+
+fn capture_loss_recovery_snapshot(
+    a: &mut Client,
+    runs: &mut PgRunStore,
+    camp: &PublicCampaign,
+) -> LossRecoverySnapshot {
+    let st = runs.https_step(camp.run_id, 1).unwrap();
+    let r = a
+        .query_one(
+            "SELECT s.attempt, (s.request->>'result_id')::uuid, s.request, s.generation, \
+                    c.phase, c.disposal_confirmed, c.possibly_started, c.granted_phase, \
+                    execution.inference_capacity_snapshot($2,$3)->'charged', \
+                    (SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1), \
+                    (SELECT count(*) FROM execution.live_effect_control x JOIN execution.live_effect_sessions y USING (attempt) WHERE y.run_id=$1), \
+                    (SELECT count(*) FROM execution.live_effect_events x JOIN execution.live_effect_sessions y USING (attempt) WHERE y.run_id=$1), \
+                    (SELECT count(*) FROM execution.live_https_results WHERE run_id=$1), \
+                    (execution.https_loop_protected_held($2,$3)->>'calls')::bigint, \
+                    (SELECT count(*) FROM execution.inference_reservations WHERE engagement_id=$2 AND campaign_id=$3), \
+                    (SELECT count(*) FROM cognition.reasoning_decisions WHERE e=$2 AND c=$3), \
+                    (SELECT count(*) FROM trajectory.reasoning_history WHERE engagement_id=$2 AND campaign_id=$3), \
+                    (SELECT count(*) FROM terrain.https_observations WHERE engagement_id=$2 AND campaign_id=$3), \
+                    (SELECT count(*) FROM trajectory.terrain_history WHERE engagement_id=$2 AND campaign_id=$3) \
+             FROM execution.live_effect_sessions s \
+             JOIN execution.live_effect_control c ON c.attempt=s.attempt \
+             WHERE s.run_id=$1 AND s.step_index=1",
+            &[&camp.run_id, &camp.e, &camp.c],
+        )
+        .unwrap();
+    let attempt: Uuid = r.get(0);
+    LossRecoverySnapshot {
+        attempt,
+        result_id: r.get(1),
+        request: r.get(2),
+        session_generation: r.get(3),
+        control_state: (r.get(4), r.get(5), r.get(6), r.get(7)),
+        event_phases: attempt_event_phases(a, attempt),
+        step_state: (
+            st.status,
+            st.head_outcome,
+            st.disposition,
+            st.head_attempt_id,
+            st.head_result_id,
+        ),
+        charged: r.get(8),
+        counts: [
+            r.get(9),
+            r.get(10),
+            r.get(11),
+            r.get(12),
+            r.get(13),
+            r.get(14),
+            r.get(15),
+            r.get(16),
+            r.get(17),
+            r.get(18),
+        ],
+    }
+}
+
+/// Port-level effect-controller witness with actual Go pair: direct `runs.mark_https_effect_unknown`
+/// and `runs.unknown` below are application/parent-state fixture setup to exercise `m1-run-inspect`
+/// and `m1-run-recover` recovery; they do not prove `handle_head_error` or `drive_phase`.
 fn assert_actual_pair_loss_after_committed_may_start(a: &mut Client, built: &BuiltPairImage) {
     let pair = built.spawn_pair("loss");
     let (mut camp, mut runs) = setup_public_run(a, 120);
@@ -352,43 +435,39 @@ fn assert_actual_pair_loss_after_committed_may_start(a: &mut Client, built: &Bui
         ),
         (1, 1, 1)
     );
+    // Manual application/parent-state fixture setup for recovery (port-level witness only).
     runs.mark_https_effect_unknown(camp.run_id, 1, "head", "https_ipc_failure")
         .unwrap();
     camp.finish_lease();
     runs.unknown(camp.run_id, RunPhase::AcquisitionOne).unwrap();
-    let st1 = runs.https_step(camp.run_id, 1).unwrap();
-    let att = st1.head_attempt_id.unwrap();
-    assert_eq!(st1.status, "unknown");
-    assert_eq!(st1.head_outcome.as_deref(), Some("unknown"));
-    assert_control_row(
-        a,
-        att,
-        ("closed", true, true, Some("connect")),
-        &["reserved", "may_start", "closed"],
+
+    let before = capture_loss_recovery_snapshot(a, &mut runs, &camp);
+    assert_eq!(
+        before.control_state,
+        ("closed".into(), true, true, Some("connect".into()))
     );
-    let held: Value = a
-        .query_one(
-            "SELECT execution.https_loop_protected_held($1,$2)",
-            &[&camp.e, &camp.c],
+    assert_eq!(before.event_phases, ["reserved", "may_start", "closed"]);
+    assert_eq!(before.counts, [1, 1, 3, 0, 2, 1, 1, 1, 0, 1]);
+    assert_eq!(
+        before.step_state,
+        (
+            "unknown".into(),
+            Some("unknown".into()),
+            Some("https_ipc_failure".into()),
+            Some(before.attempt),
+            None,
         )
-        .unwrap()
-        .get(0);
-    assert_eq!(held["calls"], 2);
+    );
+
     let run_s = camp.run_id.to_string();
     let (ok_i, insp) = https_support::cli(&["m1-run-inspect", "--run", &run_s]);
-    let (ok_r1, rec1) = https_support::cli(&["m1-run-recover", "--run", &run_s]);
-    let (ok_r2, rec2) = https_support::cli(&["m1-run-recover", "--run", &run_s]);
-    assert!(ok_i && ok_r1 && ok_r2);
-    assert_eq!((&rec1, &rec2), (&insp, &insp));
-    assert_eq!(insp["status"], "unknown");
-    let sess_cnt: i64 = a
-        .query_one(
-            "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1",
-            &[&camp.run_id],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(sess_cnt, 1);
+    assert!(ok_i && insp["status"] == "unknown");
+    assert_eq!(capture_loss_recovery_snapshot(a, &mut runs, &camp), before);
+    for _ in 0..2 {
+        let (ok_r, rec) = https_support::cli(&["m1-run-recover", "--run", &run_s]);
+        assert!(ok_r && rec == insp);
+        assert_eq!(capture_loss_recovery_snapshot(a, &mut runs, &camp), before);
+    }
 }
 
 pub(crate) fn assert_actual_worker_lineage_and_failure_controls(a: &mut Client) {

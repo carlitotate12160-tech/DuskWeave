@@ -3,15 +3,18 @@
 
 #[path = "m1_public_https_pair/boundary.rs"]
 pub(crate) mod boundary;
+#[path = "m1_public_https_pair/disposal.rs"]
+pub(crate) mod disposal;
 
-use crate::public_process::{kill_and_reap, run_bounded, wait_child};
+use crate::public_process::{kill_and_reap, run_bounded};
 #[allow(unused_imports)]
 pub(crate) use boundary::{dec_res, read_eof_res, read_frame_raw_res, write_frame_res};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 pub(crate) const LABEL_PKT: &str = "org.duskweave.packet=DW-M1-PUBLIC-HTTPS-WORKER-INTEGRATION-R1";
 pub(crate) const ROOT_SHA: &str =
@@ -67,9 +70,10 @@ fn clean_cmd(bin: &str, extra_bin_dir: Option<&Path>) -> Command {
     cmd
 }
 
-fn go_cmd(dir: &Path, go_bin: &Path, work_root: &Path) -> Command {
+pub(crate) fn go_cmd(dir: &Path, go_bin: &Path, work_root: &Path) -> Command {
     let mut cmd = clean_cmd(&go_bin.to_string_lossy(), go_bin.parent());
     cmd.current_dir(dir)
+        .env("GOENV", "off")
         .env("CGO_ENABLED", "0")
         .env("GOOS", "linux")
         .env("GOARCH", "amd64")
@@ -79,6 +83,37 @@ fn go_cmd(dir: &Path, go_bin: &Path, work_root: &Path) -> Command {
         .env("GOCACHE", work_root.join("gocache"))
         .env("GOMODCACHE", work_root.join("gomodcache"));
     cmd
+}
+
+pub(crate) struct InvocationIdentity {
+    pub run_tag: String,
+    pub run_label: String,
+    pub temp_dir: PathBuf,
+    pub image_tag: String,
+    pub capture_name: String,
+    pub exporter_name: String,
+}
+
+pub(crate) fn invocation_identity(
+    tag_prefix: &str,
+    timestamp_ms: i64,
+    work_root: &Path,
+    suffix: &str,
+) -> InvocationIdentity {
+    let run_tag = format!("{tag_prefix}-{timestamp_ms}-{}", Uuid::new_v4().simple());
+    let run_label = format!("org.duskweave.run={run_tag}");
+    let temp_dir = work_root.join(format!("pair-{run_tag}"));
+    let image_tag = format!("dw-public-https-pair:{run_tag}");
+    let capture_name = format!("dwpubcap-{run_tag}-{suffix}");
+    let exporter_name = format!("dwpubexp-{run_tag}-{suffix}");
+    InvocationIdentity {
+        run_tag,
+        run_label,
+        temp_dir,
+        image_tag,
+        capture_name,
+        exporter_name,
+    }
 }
 
 fn docker_run(args: &[&str], stdin: Option<&[u8]>, lbl: &str) -> Result<String, String> {
@@ -223,7 +258,10 @@ pub(crate) struct PairContainer {
     pub child: Option<Child>,
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
+    observed_exit: Option<ExitStatus>,
     cleaned: bool,
+    wait_timeout: Duration,
+    remove_hook: Option<disposal::RemoveHook>,
 }
 
 impl PairContainer {
@@ -269,49 +307,10 @@ impl PairContainer {
             child: Some(child),
             stdin,
             stdout,
+            observed_exit: None,
             cleaned: false,
-        }
-    }
-
-    pub(crate) fn is_running(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-    }
-
-    fn remove_container(&self) -> bool {
-        let _ = docker_run(&["rm", "-f", &self.name], None, &self.name);
-        let f = format!("name=^{}$", self.name);
-        docker_run(&["ps", "-aq", "--filter", &f], None, "check-rm")
-            .is_ok_and(|out| out.trim().is_empty())
-    }
-
-    pub(crate) fn finish_and_remove(&mut self) -> Result<bool, String> {
-        drop(self.stdin.take());
-        let ok = self.child.take().map_or(Ok(false), |mut c| {
-            wait_child(&mut c, &self.name, CLEAN_WAIT).map(|s| s.success())
-        })?;
-        let removed = self.remove_container();
-        self.cleaned = removed;
-        Ok(ok && removed)
-    }
-
-    pub(crate) fn kill_and_remove(&mut self) -> bool {
-        drop(self.stdin.take());
-        drop(self.stdout.take());
-        if let Some(mut c) = self.child.take() {
-            kill_and_reap(&mut c);
-        }
-        let removed = self.remove_container();
-        self.cleaned = removed;
-        removed
-    }
-}
-
-impl Drop for PairContainer {
-    fn drop(&mut self) {
-        if !self.cleaned {
-            let _ = self.kill_and_remove();
+            wait_timeout: CLEAN_WAIT,
+            remove_hook: None,
         }
     }
 }
@@ -346,10 +345,16 @@ pub(crate) struct BuiltPairImage {
     pub exporter_sha256: String,
     pub pem: Vec<u8>,
     pub df_pub: Vec<u8>,
+    pub go_bin: PathBuf,
+    pub work_root: PathBuf,
     resources: OwnedResources,
 }
 
 impl BuiltPairImage {
+    pub(crate) fn temp_dir(&self) -> &Path {
+        &self.resources.temp_dir
+    }
+
     pub(crate) fn prepare_public(tag_prefix: &str) -> Self {
         assert_eq!(
             (std::env::consts::OS, std::env::consts::ARCH),
@@ -378,9 +383,9 @@ impl BuiltPairImage {
         assert_eq!((pem.len(), sha256_hex(&pem).as_str()), (200_116, ROOT_SHA));
         let df_pub = std::fs::read(root.join("boundary/Dockerfile.https-public")).unwrap();
 
-        let run_tag = format!("{tag_prefix}-{}", now_ms());
-        let run_label = format!("org.duskweave.run={run_tag}");
-        let temp_dir = work_root.join(format!("pair-{run_tag}"));
+        let id = invocation_identity(tag_prefix, now_ms(), &work_root, "init");
+        let (run_tag, run_label, temp_dir, image_tag) =
+            (id.run_tag, id.run_label, id.temp_dir, id.image_tag);
         for d in [
             work_root.join("gocache"),
             work_root.join("gomodcache"),
@@ -404,7 +409,6 @@ impl BuiltPairImage {
         });
         let (capture_sha256, exporter_sha256) =
             (sha256_hex(&capture_bin), sha256_hex(&exporter_bin));
-        let image_tag = format!("dw-public-https-pair:{run_tag}");
         let image_id = build_tar_image(
             &run_label,
             &image_tag,
@@ -423,6 +427,8 @@ impl BuiltPairImage {
             exporter_sha256,
             pem,
             df_pub,
+            go_bin,
+            work_root,
             resources,
         }
     }

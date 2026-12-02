@@ -1,3 +1,6 @@
+#[path = "m1_public_head_failure/started.rs"]
+mod started;
+
 use super::public_head_tests::{now_ms, pg};
 use super::tests::{prepare_step2, seed_run};
 use super::{LiveOps, acquire_with, is_head_blockable_refusal};
@@ -29,6 +32,7 @@ struct StubHeadBoundary {
     on_ready: Option<ReadyHook>,
     ready_calls: usize,
     start_calls: usize,
+    poll_calls: usize,
     stop_calls: usize,
 }
 
@@ -40,6 +44,7 @@ impl StubHeadBoundary {
             on_ready: None,
             ready_calls: 0,
             start_calls: 0,
+            poll_calls: 0,
             stop_calls: 0,
         }
     }
@@ -68,6 +73,7 @@ impl HttpsBoundary for StubHeadBoundary {
     }
 
     fn poll(&mut self) -> Res<Option<HttpsEvent>> {
+        self.poll_calls += 1;
         Err(Fail::State("https_ipc_failure"))
     }
 
@@ -181,7 +187,7 @@ impl Provider for PublicD1HeadProvider {
     }
 }
 
-fn seed_public_head_ready(admin: &mut Client) -> (RunRecord, PgRunStore) {
+pub(super) fn seed_public_head_ready(admin: &mut Client) -> (RunRecord, PgRunStore) {
     super::public_head_tests::seed_public_head_ready(admin, &mut PublicD1HeadProvider)
 }
 
@@ -323,46 +329,6 @@ fn assert_may_start_rejected_blocks(
     let _ = runs.stop(run_id);
 }
 
-fn assert_committed_may_start_lost_ack_unknown(
-    admin: &mut Client,
-    rec: &RunRecord,
-    runs: &mut PgRunStore,
-    phase: RunPhase,
-    step_idx: usize,
-) {
-    let mut store = FaultStore {
-        inner: PgHttpsAttemptStore::new(pg("DW_INFERENCE_BROKER_DATABASE_URL")),
-        fault: StoreFault::MayStartLostAck,
-    };
-    let mut boundary = StubHeadBoundary::new(None, true);
-    let err = run_head_with_store(runs, rec, phase, &mut store, &mut boundary)
-        .expect_err("committed may_start with lost ack must stay UNKNOWN");
-    assert_eq!(err, Fail::State("live_effect_release_refused"));
-    assert_eq!(
-        (
-            boundary.ready_calls,
-            boundary.start_calls,
-            boundary.stop_calls
-        ),
-        (1, 0, 1)
-    );
-    let st = runs.https_step(rec.request.run_id, step_idx).unwrap();
-    let att = st.head_attempt_id.unwrap();
-    assert_eq!(st.status, "unknown");
-    assert_eq!(st.head_outcome.as_deref(), Some("unknown"));
-    assert_eq!(
-        st.disposition.as_deref(),
-        Some("live_effect_release_refused")
-    );
-    assert_ctrl_state(
-        admin,
-        att,
-        ("closed", true, true, Some("connect")),
-        &["reserved", "may_start", "closed"],
-    );
-    let _ = runs.stop(rec.request.run_id);
-}
-
 fn assert_disposal_and_close_uncertainty(admin: &mut Client) {
     // 1. Unconfirmed disposal (stop() -> false) refuses blocked transition and records UNKNOWN.
     let (rec1, mut r1) = seed_public_head_ready(admin);
@@ -453,7 +419,7 @@ pub(super) fn run_pg_failure_cases(admin: &mut Client) {
 
     // Shared LAB & Public: committed may_start then lost ack -> UNKNOWN (never blocked).
     let (lab_r3, mut lab_s3) = prepare_step2(120, "none");
-    assert_committed_may_start_lost_ack_unknown(
+    started::assert_committed_may_start_lost_ack_unknown(
         admin,
         &lab_r3,
         &mut lab_s3,
@@ -461,13 +427,16 @@ pub(super) fn run_pg_failure_cases(admin: &mut Client) {
         2,
     );
     let (pub_r3, mut pub_s3) = seed_public_head_ready(admin);
-    assert_committed_may_start_lost_ack_unknown(
+    started::assert_committed_may_start_lost_ack_unknown(
         admin,
         &pub_r3,
         &mut pub_s3,
         RunPhase::AcquisitionOne,
         1,
     );
+
+    // Public post-START transport loss through application owner (handle_head_error).
+    started::assert_public_post_start_transport_loss_unknown(admin);
 
     // Unconfirmed disposal and close_disposed SQL failure -> conservative UNKNOWN.
     assert_disposal_and_close_uncertainty(admin);

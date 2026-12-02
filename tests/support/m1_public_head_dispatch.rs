@@ -267,37 +267,48 @@ fn public_head_mode_predicate_and_router_accept_or_reject_expected_tuples() {
     );
 }
 
+fn call_acquire_counting(
+    runs: &mut PgRunStore,
+    rec: &RunRecord,
+    phase: RunPhase,
+) -> (Res<()>, [u32; 4]) {
+    let (mut c0, mut c1, mut c2, mut c3) = (0u32, 0u32, 0u32, 0u32);
+    let res = acquire_with(
+        runs,
+        rec,
+        phase,
+        &mut LiveOps {
+            run_dns: &mut |_, _, _| {
+                c0 += 1;
+                Ok(())
+            },
+            run_head: &mut |_, _| {
+                c1 += 1;
+                Ok(())
+            },
+            deliver_dns: &mut |_, _| {
+                c2 += 1;
+                Ok(())
+            },
+            deliver_head: &mut |_, _, _| {
+                c3 += 1;
+                Ok(())
+            },
+        },
+    );
+    (res, [c0, c1, c2, c3])
+}
+
 fn assert_refuses_initial_dns(admin: &mut Client) {
     let (mut pub_dns, reg_dns, mut runs_dns) = seed_run(Uuid::new_v4());
     prepare_step1_dns(&mut runs_dns, &pub_dns, &reg_dns);
     pub_dns.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
-    let (mut dns_cb, mut head_cb, mut d_dns_cb, mut d_head_cb) = (0u32, 0u32, 0u32, 0u32);
-    let err = acquire_with(
-        &mut runs_dns,
-        &pub_dns,
-        RunPhase::AcquisitionOne,
-        &mut LiveOps {
-            run_dns: &mut |_, _, _| {
-                dns_cb += 1;
-                Ok(())
-            },
-            run_head: &mut |_, _| {
-                head_cb += 1;
-                Ok(())
-            },
-            deliver_dns: &mut |_, _| {
-                d_dns_cb += 1;
-                Ok(())
-            },
-            deliver_head: &mut |_, _, _| {
-                d_head_cb += 1;
-                Ok(())
-            },
-        },
-    )
-    .expect_err("public mode must refuse initial dns_udp");
-    assert_eq!(err, Fail::State("live_effect_refused"));
-    assert_eq!((dns_cb, head_cb, d_dns_cb, d_head_cb), (0, 0, 0, 0));
+    let (res, counts) = call_acquire_counting(&mut runs_dns, &pub_dns, RunPhase::AcquisitionOne);
+    assert_eq!(
+        res.expect_err("public mode must refuse initial dns_udp"),
+        Fail::State("live_effect_refused")
+    );
+    assert_eq!(counts, [0, 0, 0, 0]);
     let dns_sessions: i64 = admin
         .query_one(
             "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1",
@@ -319,32 +330,9 @@ fn assert_blocks_stale_refresh(admin: &mut Client) {
         Ok(RefreshDecision::NeedRefresh { .. })
     ));
     pub_ref.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
-    let (mut dns_cb, mut head_cb, mut d_dns_cb, mut d_head_cb) = (0u32, 0u32, 0u32, 0u32);
-    acquire_with(
-        &mut runs_ref,
-        &pub_ref,
-        RunPhase::AcquisitionTwo,
-        &mut LiveOps {
-            run_dns: &mut |_, _, _| {
-                dns_cb += 1;
-                Ok(())
-            },
-            run_head: &mut |_, _| {
-                head_cb += 1;
-                Ok(())
-            },
-            deliver_dns: &mut |_, _| {
-                d_dns_cb += 1;
-                Ok(())
-            },
-            deliver_head: &mut |_, _, _| {
-                d_head_cb += 1;
-                Ok(())
-            },
-        },
-    )
-    .expect("public mode must block stale HEAD refresh cleanly");
-    assert_eq!((dns_cb, head_cb, d_dns_cb, d_head_cb), (0, 0, 0, 0));
+    let (res, counts) = call_acquire_counting(&mut runs_ref, &pub_ref, RunPhase::AcquisitionTwo);
+    res.expect("public mode must block stale HEAD refresh cleanly");
+    assert_eq!(counts, [0, 0, 0, 0]);
     let step2_sessions: i64 = admin
         .query_one(
             "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1 AND step_index=2",
@@ -362,13 +350,28 @@ fn assert_blocks_stale_refresh(admin: &mut Client) {
 }
 
 fn assert_public_not_needed_head_routes_to_real_controller(admin: &mut Client) {
-    let (mut pub_head, mut runs_head) = prepare_step2(120, "none");
+    let (pub_head, mut runs_head) = super::public_head_failure_tests::seed_public_head_ready(admin);
+    let persisted = admin
+        .query_one(
+            "SELECT r.request->>'run_profile', q.run_profile, q.purpose \
+             FROM execution.autonomous_runs r \
+             JOIN execution.live_qualifications q USING (qualification_ref) WHERE r.run_id=$1",
+            &[&pub_head.request.run_id],
+        )
+        .expect("persisted public run and qualification");
+    assert_eq!(
+        (
+            persisted.get::<_, String>(0).as_str(),
+            persisted.get::<_, String>(1).as_str(),
+            persisted.get::<_, String>(2).as_str(),
+        ),
+        (HTTPS_PUBLIC_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE, "LIVE")
+    );
     assert!(matches!(
-        runs_head.https_refresh_decision(pub_head.request.run_id, 2),
+        runs_head.https_refresh_decision(pub_head.request.run_id, 1),
         Ok(RefreshDecision::NotNeeded)
     ));
-    pub_head.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
-    let err = acquire(&pub_head, RunPhase::AcquisitionTwo).expect_err(
+    let err = acquire(&pub_head, RunPhase::AcquisitionOne).expect_err(
         "public NotNeeded HEAD must enter real controller and fail closed without host root",
     );
     assert!(
@@ -381,22 +384,25 @@ fn assert_public_not_needed_head_routes_to_real_controller(admin: &mut Client) {
     );
     let row = admin
         .query_one(
-            "SELECT s.attempt, c.possibly_started \
-             FROM execution.live_effect_sessions s \
-             JOIN execution.live_effect_control c USING (attempt) \
-             WHERE s.run_id=$1 AND s.step_index=2",
+            "SELECT s.attempt, c.possibly_started FROM execution.live_effect_sessions s \
+             JOIN execution.live_effect_control c USING (attempt) WHERE s.run_id=$1 AND s.step_index=1",
             &[&pub_head.request.run_id],
         )
-        .expect("real controller must reserve step 2 session");
+        .expect("real controller must reserve step 1 session");
     let att: Uuid = row.get(0);
     assert!(
         !row.get::<_, bool>(1),
         "host boundary failure must precede may_start"
     );
-    let st2 = runs_head.https_step(pub_head.request.run_id, 2).unwrap();
-    assert_eq!(st2.head_attempt_id, Some(att));
-    assert_eq!(st2.status, "unknown");
-    assert_eq!(st2.head_outcome.as_deref(), Some("unknown"));
+    let st1 = runs_head.https_step(pub_head.request.run_id, 1).unwrap();
+    assert_eq!(
+        (
+            st1.head_attempt_id,
+            st1.status.as_str(),
+            st1.head_outcome.as_deref()
+        ),
+        (Some(att), "unknown", Some("unknown"))
+    );
     let _ = runs_head.stop(pub_head.request.run_id);
 }
 

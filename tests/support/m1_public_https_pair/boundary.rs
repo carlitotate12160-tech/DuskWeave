@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::process::ChildStdout;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub(crate) fn dec_res<T: DeserializeOwned>(raw: &[u8], limit: usize) -> Result<T, String> {
     decode_payload(raw, limit).map_err(|e| format!("{e:?}"))
@@ -87,7 +88,7 @@ pub(crate) struct PairBoundary {
     pair: Option<SingleUsePair>,
     request: Option<HttpsIpcRequest>,
     granted_phase: Option<HttpsPhase>,
-    reader: Option<JoinHandle<()>>,
+    reader: Option<(JoinHandle<()>, Receiver<()>)>,
     rx: Option<Receiver<CapEvt>>,
     closed: bool,
     on_after_ready: Option<AfterReadyHook>,
@@ -146,6 +147,19 @@ impl PairBoundary {
     pub(crate) fn with_loss_after_start(mut self, tag: &'static str) -> Self {
         self.fail_after_start = Some(tag);
         self
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn owned_pair_ids(&self) -> Option<(&str, &str)> {
+        self.pair.as_ref().map(|p| {
+            (
+                p.capture.container_id.as_str(),
+                p.exporter.container_id.as_str(),
+            )
+        })
     }
 
     fn pair_mut(&mut self) -> Res<&mut SingleUsePair> {
@@ -214,10 +228,26 @@ impl PairBoundary {
             .take()
             .ok_or(Fail::State("https_ipc_failure"))?;
         let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || read_capture_loop(cap_out, tx));
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            read_capture_loop(cap_out, tx);
+            let _ = done_tx.send(());
+        });
         self.rx = Some(rx);
-        self.reader = Some(handle);
+        self.reader = Some((handle, done_rx));
         Ok(())
+    }
+
+    fn join_reader_bounded(&mut self, wait: Duration) {
+        self.rx = None;
+        let Some((handle, done_rx)) = self.reader.take() else {
+            return;
+        };
+        if done_rx.recv_timeout(wait).is_ok() || handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            self.reader = Some((handle, done_rx));
+        }
     }
 
     fn forward_and_read_safe(&mut self, prefix: [u8; 4], payload: Vec<u8>) -> Res<HttpsSafeResult> {
@@ -326,16 +356,23 @@ impl PairBoundary {
     }
 }
 
-fn finish_pair_containers(mut pair: SingleUsePair) -> Res<bool> {
-    let cap_ok = pair
-        .capture
-        .finish_and_remove()
-        .map_err(|_| Fail::State("https_ipc_failure"))?;
-    let exp_ok = pair
-        .exporter
-        .finish_and_remove()
-        .map_err(|_| Fail::State("https_ipc_failure"))?;
-    Ok(cap_ok && exp_ok)
+struct PairFinish {
+    disposed: bool,
+    protocol_ok: Res<()>,
+}
+
+fn finish_pair_containers(pair: &mut SingleUsePair) -> PairFinish {
+    let cap = pair.capture.finish_and_remove();
+    let exp = pair.exporter.finish_and_remove();
+    let disposed = pair.capture.is_cleaned() && pair.exporter.is_cleaned();
+    let protocol_ok = match (cap, exp) {
+        (Ok(c), Ok(e)) if c.exit.success() && e.exit.success() => Ok(()),
+        _ => Err(Fail::State("https_ipc_failure")),
+    };
+    PairFinish {
+        disposed,
+        protocol_ok,
+    }
 }
 
 impl HttpsBoundary for PairBoundary {
@@ -401,24 +438,34 @@ impl HttpsBoundary for PairBoundary {
         self.ack_calls += 1;
         let ack_len = self.write_ack(q)?;
         self.record_ctrl(ack_len);
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
+        self.rx = None;
+        let pair = self.pair_mut()?;
+        let outcome = finish_pair_containers(pair);
+        if outcome.disposed {
+            self.pair = None;
+            self.closed = true;
+            self.join_reader_bounded(super::CLEAN_WAIT);
+        } else {
+            self.join_reader_bounded(Duration::ZERO);
         }
-        let pair = self.pair.take().ok_or(Fail::State("https_ipc_failure"))?;
-        self.closed = finish_pair_containers(pair)?;
-        Ok(self.closed)
+        outcome.protocol_ok?;
+        Ok(outcome.disposed)
     }
 
     fn stop(&mut self) -> Res<bool> {
         self.stop_calls += 1;
-        let disposed = match self.pair.take() {
-            Some(mut pair) => stop_pair(&mut pair),
-            None => true,
+        self.rx = None;
+        let disposed = match self.pair.as_mut() {
+            Some(pair) => stop_pair(pair),
+            None => self.closed,
         };
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
+        if disposed {
+            self.pair = None;
+            self.closed = true;
+            self.join_reader_bounded(super::CLEAN_WAIT);
+        } else {
+            self.join_reader_bounded(Duration::ZERO);
         }
-        self.closed = disposed;
         Ok(disposed)
     }
 }
@@ -434,5 +481,6 @@ impl Drop for PairBoundary {
         if !self.closed {
             let _ = self.stop();
         }
+        self.join_reader_bounded(Duration::from_millis(50));
     }
 }

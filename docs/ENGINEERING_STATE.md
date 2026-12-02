@@ -142,7 +142,7 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Complete `DW-M1-PUBLIC-HTTPS-WORKER-INTEGRATION-R1` review/CI, followed by native host/root/network qualification on the public release and same-run public DNS acquisition/refresh under accepted authority before any separately authorized target pilot with actual Pro-v2, fresh consent, disclosure and finite budget. Same-run public DNS acquisition/refresh, native host/root/network release qualification, historical evidence gaps, and M1 seal remain closed/unclaimed.
+**Next product action:** Complete `DW-M1-PUBLIC-HTTPS-WORKER-INTEGRATION-R1` review and merge, then prepare the public release and resolve its bounded release-tooling prerequisites (including provider-key file loading where required by the selected release), followed by native host/root/network qualification on the public release before any separately authorized first target/provider pilot using fresh owner-admitted DNS, actual Pro-v2, consent, disclosure, and finite budget. Same-run public DNS acquisition/refresh remains deferred; native host/root/network release qualification, historical evidence gaps, and M1 seal remain closed/unclaimed.
 
 ## 7. Unresolved constraints
 

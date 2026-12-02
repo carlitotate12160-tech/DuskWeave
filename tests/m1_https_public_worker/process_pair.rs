@@ -1,8 +1,10 @@
 //! Resource-dependent Linux Docker executable-pair qualification for public HTTPS worker boundary.
 use super::{sample_public_request, uid};
 use crate::public_pair::{
-    BuiltPairImage, ROOT_SHA, dec_res, now_ms, read_eof_res, read_frame_raw_res, write_frame_res,
+    BuiltPairImage, ROOT_SHA, dec_res, go_cmd, now_ms, read_eof_res, read_frame_raw_res,
+    write_frame_res,
 };
+use crate::public_process::run_bounded;
 use duskweave::m1_https::ipc::{
     HTTPS_IPC_MAX_CONTROL, HTTPS_IPC_MAX_FRAME, HttpsAck, HttpsIpcRequest, HttpsOutcome,
     HttpsPhase, HttpsPhaseReady, HttpsPhaseStart, HttpsSafeResult,
@@ -55,10 +57,15 @@ fn run_full_pair(
 
     write_frame_res(&mut exp_in, &HttpsAck::new(&req), HTTPS_IPC_MAX_CONTROL).unwrap();
     drop((cap_in, exp_in));
-    assert!(pair.capture.finish_and_remove().unwrap(), "capture failed");
+    let cap_fin = pair.capture.finish_and_remove().expect("capture wait");
     assert!(
-        pair.exporter.finish_and_remove().unwrap(),
-        "exporter failed"
+        cap_fin.succeeded_and_removed(),
+        "capture failed: {cap_fin:?}"
+    );
+    let exp_fin = pair.exporter.finish_and_remove().expect("exporter wait");
+    assert!(
+        exp_fin.succeeded_and_removed(),
+        "exporter failed: {exp_fin:?}"
     );
     (req, safe)
 }
@@ -79,7 +86,53 @@ fn assert_capture_control_fails(built: &BuiltPairImage, suffix: &str, wrong_atte
     }
     drop(cap_in);
     assert!(read_eof_res(cap_out, "neg eof").unwrap().is_empty());
-    assert!(!cap.finish_and_remove().unwrap_or(false));
+    let cap_fin = cap
+        .finish_and_remove()
+        .expect("capture rejection must observe exit without wait error");
+    assert!(
+        cap_fin.rejected_and_removed(),
+        "capture rejection requires nonzero exit and confirmed removal: {cap_fin:?}"
+    );
+}
+
+fn assert_go_cmd_ignores_saved_user_goenv(built: &BuiltPairImage) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let iso_home = built.temp_dir().join("isolated-go-home");
+    let go_env_dir = iso_home.join(".config/go");
+    std::fs::create_dir_all(&go_env_dir).unwrap();
+    std::fs::write(
+        go_env_dir.join("env"),
+        "GOFLAGS=-tags=dw_poison_goenv_ignored\n",
+    )
+    .unwrap();
+
+    let mut isolated = go_cmd(&root.join("boundary"), &built.go_bin, &built.work_root);
+    isolated
+        .env("HOME", &iso_home)
+        .args(["env", "GOENV", "GOFLAGS"]);
+    let out = run_bounded(&mut isolated, None, "go-env-off").unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines.get(1).copied(),
+        Some(""),
+        "GOENV=off must ignore saved GOFLAGS (got {lines:?})"
+    );
+    assert!(
+        matches!(lines.first().copied(), Some("" | "off")),
+        "GOENV=off must not point at saved user env file (got {lines:?})"
+    );
+
+    // Negative control: removing GOENV from the exact same isolated HOME loads the saved GOFLAGS.
+    let mut control = go_cmd(&root.join("boundary"), &built.go_bin, &built.work_root);
+    control
+        .env_remove("GOENV")
+        .env("HOME", &iso_home)
+        .args(["env", "GOENV", "GOFLAGS"]);
+    let ctrl_out = run_bounded(&mut control, None, "go-env-ctrl").unwrap();
+    let ctrl_lines: Vec<&str> = ctrl_out.lines().collect();
+    assert_eq!(ctrl_lines.len(), 2);
+    assert!(ctrl_lines[0].ends_with("/.config/go/env"));
+    assert_eq!(ctrl_lines[1], "-tags=dw_poison_goenv_ignored");
 }
 
 fn run_neg_root(built: &BuiltPairImage, lab_pem: &[u8]) {
@@ -116,6 +169,7 @@ fn run_neg_root(built: &BuiltPairImage, lab_pem: &[u8]) {
 #[test]
 fn public_https_worker_pair_uses_pinned_roots_and_safe_projection() {
     let built = BuiltPairImage::prepare_public("dwpub");
+    assert_go_cmd_ignores_saved_user_goenv(&built);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lab_pem = std::fs::read(root.join("boundary/fixtures/https-lab-root-v1.pem")).unwrap();
 

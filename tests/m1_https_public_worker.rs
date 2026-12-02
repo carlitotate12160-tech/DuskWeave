@@ -33,6 +33,10 @@ mod process_pair;
 #[path = "m1_https_public_worker/process_pair/subprocess/tests.rs"]
 mod subprocess_tests;
 
+#[cfg(target_os = "linux")]
+#[path = "m1_https_public_worker/process_pair/lifecycle.rs"]
+mod lifecycle;
+
 pub(crate) fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
