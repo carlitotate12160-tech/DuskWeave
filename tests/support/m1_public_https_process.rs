@@ -1,4 +1,6 @@
 //! Supervised tool-subprocess execution for the Linux Docker executable-pair harness.
+#![allow(dead_code)]
+
 use std::io::{ErrorKind, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -6,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_STREAM_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STREAM_BYTES: usize = 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 8192;
 
 struct ChildPipes {
@@ -21,12 +23,12 @@ struct IoWorkers {
     stderr: JoinHandle<Result<Vec<u8>, String>>,
 }
 
-fn kill_and_reap(child: &mut Child) {
+pub(crate) fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
-pub(super) fn wait_child(
+pub(crate) fn wait_child(
     child: &mut Child,
     lbl: &str,
     lim: Duration,
@@ -319,7 +321,7 @@ fn decode_captured_output(
     Ok((out, err))
 }
 
-fn run_captured(
+pub(crate) fn run_captured(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     lbl: &str,
@@ -337,7 +339,7 @@ fn run_captured(
     Ok((status, out, err))
 }
 
-fn run_bounded_with_timeout(
+pub(crate) fn run_bounded_with_timeout(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     lbl: &str,
@@ -350,14 +352,10 @@ fn run_bounded_with_timeout(
         .ok_or_else(|| format!("{lbl} ({status:?}): {err}"))
 }
 
-pub(super) fn run_bounded(
+pub(crate) fn run_bounded(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     lbl: &str,
 ) -> Result<String, String> {
     run_bounded_with_timeout(cmd, stdin, lbl, DEFAULT_TIMEOUT)
 }
-
-#[cfg(test)]
-#[path = "subprocess/tests.rs"]
-mod tests;

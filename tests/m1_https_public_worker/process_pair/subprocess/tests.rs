@@ -1,4 +1,6 @@
-use super::{MAX_STREAM_BYTES, run_bounded, run_bounded_with_timeout, run_captured, wait_child};
+use crate::public_process::{
+    MAX_STREAM_BYTES, run_bounded, run_bounded_with_timeout, run_captured, wait_child,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
