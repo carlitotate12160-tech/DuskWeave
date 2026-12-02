@@ -190,7 +190,7 @@ class PurePlannerAndIsolationTest(unittest.TestCase):
     def test_planner_constants_and_eight_refreshed_heavy_hints(self):
         plan_mod = load_module("ci_rust_shard_plan_test", PLAN_SCRIPT)
         self.assertEqual(plan_mod.DEFAULT_WEIGHT, 30.0)
-        self.assertEqual(plan_mod.WORKER0_DESIGNATED_SECONDS, 380.0)
+        self.assertEqual(tuple(plan_mod.FIXED_PLANNING_SECONDS[n] for n in (1, 2, 4)), ((841.0,), (450.0, 391.0), (450.0, 0.0, 178.0, 213.0)))
         for target_id, seconds in EXPECTED_HEAVY_HINTS.items():
             self.assertEqual(plan_mod.WEIGHTS.get(target_id), seconds)
         self.assertEqual(plan_mod.WEIGHTS.get("src/main.rs"), 20.6)
@@ -265,19 +265,19 @@ class PurePlannerAndIsolationTest(unittest.TestCase):
                 self.assertEqual(shards.read_json(ws2.root / f"ci-shards/partition-{count}.json"),
                                  shards.read_json(ws2b.root / f"ci-shards/partition-{count}.json"))
 
-    def test_380s_allowance_shifts_load_only_and_tiny_empty_worker0_requires_evidence(self):
+    def test_fixed_planning_loads_shift_ordinary_assignment_and_empty_worker_requires_evidence(self):
         plan_mod = load_module("ci_rust_shard_plan_test", PLAN_SCRIPT)
         synthetic = {"targets": [{"id": f"tests/{x}.rs"} for x in ("a", "b", "c", "d")]}
         a4, l4 = plan_mod.partition_targets(synthetic, 4)
-        self.assertEqual((l4[0], a4), (380.0, {"0": [], "1": ["tests/a.rs", "tests/d.rs"], "2": ["tests/b.rs"], "3": ["tests/c.rs"]}))
-        self.assertEqual(plan_mod.partition_targets(synthetic, 1)[1], [500.0])
+        self.assertEqual((list(l4), a4), ([450.0, 120.0, 178.0, 213.0], {"0": [], "1": ["tests/a.rs", "tests/b.rs", "tests/c.rs", "tests/d.rs"], "2": [], "3": []}))
+        self.assertEqual(plan_mod.partition_targets(synthetic, 1)[1], [961.0])
 
         with tempfile.TemporaryDirectory() as tmp:
             ws = shards.Workspace(tmp)
             ws.plan(counts=("1", "2", "4"))
             p4 = shards.read_json(ws.root / "ci-shards" / "partition-4.json")
-            self.assertEqual((p4["assignments"]["0"], p4["est_seconds"]["0"]), ([], 380.0))
-            self.assertEqual(shards.read_json(ws.root / "ci-shards" / "partition-1.json")["est_seconds"]["0"], 743.5)
+            self.assertEqual((p4["assignments"]["0"], p4["est_seconds"]["0"]), ([], 450.0))
+            self.assertEqual(shards.read_json(ws.root / "ci-shards" / "partition-1.json")["est_seconds"]["0"], 1204.5)
             self.assertEqual(shards.session_actions(ws.root / "ci-shards" / "session-4-0.jsonl"), [{"exit": True}])
             ws.evidence(0, [], prelude=False)
             self.assertNotEqual(ws.run("receipt", "--manifest", str(ws.root / "ci-shards/manifest.json"),

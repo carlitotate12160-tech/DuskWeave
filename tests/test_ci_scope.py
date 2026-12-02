@@ -279,6 +279,22 @@ class WorkflowWiring(unittest.TestCase):
         self.assertIn("if: matrix.worker == 0", section)
         self.assertIn("LLVM_PROFILE_FILE", section)
 
+    def test_designated_steps_run_once_on_the_fixed_load_owner(self):
+        tests = self.jobs["rust-tests"]
+        for name in ("Reservation-stall qualification prelude (designated worker)", "Candidate real-PG qualification witness (designated worker)", "HTTPS-loop PostgreSQL end-to-end matrix (designated worker)"):
+            section = re.search(rf"- name: {re.escape(name)}\n(.*?)- name:", tests, re.S).group(1)
+            self.assertEqual(section.count("if: matrix.worker == 0\n"), 1)
+        owned = {
+            "HTTPS LAB PostgreSQL 0038 + upgrade matrix (designated worker)": [(1, 0), (2, 1), (4, 3)],
+            "Setup pinned Go 1.27.3 for public HTTPS worker pair": [(1, 0), (2, 1), (4, 2)],
+            "Public HTTPS admission PostgreSQL 0040/0041 + upgrade matrix": [(1, 0), (2, 1), (4, 2)],
+        }
+        for name, table in owned.items():
+            section = re.search(rf"- name: {re.escape(name)}\n(.*?)- name:", tests, re.S).group(1)
+            text = " ".join(line.strip() for line in m.group(1).splitlines()) if (m := re.search(r"if:\s*>-\s*\n((?:[ ]{10,}.*\n)+)", section)) else ""
+            self.assertEqual(("!=" in text, sorted((int(c), int(w)) for c, w in re.findall(r"rust_workers == '(\d+)' && matrix\.worker == (\d+)", text))), (False, table))
+        self.assertIn('[ "${{ matrix.worker }}" = "0" ]', step_body(tests, "Worker execution receipt (any gap fails the worker)"))
+
     def test_helper_and_gate_wiring(self):
         for name in ("rust-build", "rust-tests", "rust"):
             self.assertIn("scripts/ci_rust_shards.py", self.jobs[name])

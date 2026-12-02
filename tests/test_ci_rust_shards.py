@@ -214,20 +214,32 @@ class PlanTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.ws = Workspace(self.tmp.name)
 
-    def test_partition_is_complete_disjoint_and_deterministic(self):
-        self.ws.plan()
-        p = read_json(self.ws.root / "ci-shards" / "partition-2.json")
-        a, b = p["assignments"]["0"], p["assignments"]["1"]
-        self.assertEqual(set(a) | set(b), set(self.ws.TARGET_TESTS))
-        self.assertEqual(set(a) & set(b), set())
-        p1 = read_json(self.ws.root / "ci-shards" / "partition-1.json")
-        self.assertEqual(set(p1["assignments"]["0"]), set(self.ws.TARGET_TESTS))
-        self.assertEqual(p["workers"], 2)
-        self.assertTrue(p["manifest_sha256"])
-
+    def test_partitions_are_exact_deterministic_and_carry_fixed_loads(self):
+        fixed = {1: [841.0], 2: [450.0, 391.0], 4: [450.0, 0.0, 178.0, 213.0]}
+        weights = __import__("runpy").run_path(str(ROOT / "scripts/ci_rust_shard_plan.py"))
+        self.ws.plan(counts=("1", "2", "4"))
+        exe = {t["id"]: t["exe"] for t in read_json(self.ws.root / "ci-shards" / "manifest.json")["targets"]}
+        for count, allowance in fixed.items():
+            part = read_json(self.ws.root / "ci-shards" / f"partition-{count}.json")
+            chunks = [part["assignments"][str(i)] for i in range(count)]
+            assigned = [tid for chunk in chunks for tid in chunk]
+            self.assertEqual((sorted(assigned), len(assigned), part["workers"], bool(part["manifest_sha256"])),
+                             (sorted(self.ws.TARGET_TESTS), len(set(assigned)), count, True))
+            observed = []
+            for index, ids in enumerate(chunks):
+                ordinary = sum(weights["WEIGHTS"].get(i, weights["DEFAULT_WEIGHT"]) for i in ids)
+                observed.append(round(part["est_seconds"][str(index)] - ordinary, 1))
+                actions = session_actions(self.ws.root / "ci-shards" / f"session-{count}-{index}.jsonl")
+                labels = [a["label"] for a in actions[:-1]]
+                self.assertEqual((actions[-1], [a["args"][1:] for a in actions[:-1]], [a["args"][0] for a in actions[:-1]], len(labels)),
+                                 ({"exit": True}, [["--test-threads=1"]] * len(ids), [str(self.ws.root / exe[i]) for i in ids], len(set(labels))))
+                self.assertTrue(all(re.fullmatch(r"[a-z0-9_-]+", lab) for lab in labels))
+            self.assertEqual(observed, allowance)
         ws2 = Workspace(tempfile.mkdtemp(dir=self.tmp.name))
-        ws2.plan()
-        self.assertEqual(p, read_json(ws2.root / "ci-shards" / "partition-2.json"))
+        ws2.plan(counts=("1", "2", "4"))
+        for count in fixed:
+            self.assertEqual(read_json(self.ws.root / "ci-shards" / f"partition-{count}.json"),
+                             read_json(ws2.root / "ci-shards" / f"partition-{count}.json"))
 
     def test_new_target_is_included_automatically(self):
         ws = self.ws
@@ -242,23 +254,11 @@ class PlanTest(unittest.TestCase):
         (ws.root / "artifacts.jsonl").write_text("\n".join(lines))
         ws.plan()
         part = read_json(ws.root / "ci-shards" / "partition-2.json")
-        union = set().union(*part["assignments"].values())
-        self.assertIn("tests/gamma.rs", union)
+        assigned = [tid for ids in part["assignments"].values() for tid in ids]
+        self.assertEqual(sorted(assigned), sorted({*ws.TARGET_TESTS, "tests/gamma.rs"}))
 
-    def test_session_files_supervised_actions_and_prelude(self):
+    def test_prelude_session_targets_the_reservation_stall(self):
         self.ws.plan()
-        part = read_json(self.ws.root / "ci-shards" / "partition-2.json")
-        for idx, assignment in part["assignments"].items():
-            actions = session_actions(
-                self.ws.root / "ci-shards" / f"session-2-{idx}.jsonl")
-            self.assertEqual(actions[-1], {"exit": True})
-            labels = [a["label"] for a in actions[:-1]]
-            self.assertEqual(len(labels), len(set(labels)))
-            for a in actions[:-1]:
-                self.assertRegex(a["label"], r"^[a-z0-9_-]+$")
-                exe = a["args"][0]
-                self.assertTrue(exe.startswith(str(self.ws.root)))
-                self.assertEqual(a["args"][1:], ["--test-threads=1"])
         prelude = session_actions(self.ws.root / "ci-shards" / "prelude.jsonl")
         self.assertEqual(prelude[-1], {"exit": True})
         self.assertEqual(len(prelude), 2)

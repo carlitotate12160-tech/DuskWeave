@@ -8,10 +8,17 @@ acceptance criteria.
 # enter automatically and stay visible, so the estimate is deliberately
 # conservative rather than fitted.
 DEFAULT_WEIGHT = 30.0
-# Fixed planning allowance (seconds) on worker 0 for its designated prelude,
-# real-PG candidate witness, and HTTPS-loop 0037 matrix steps (median of three
-# completed baselines: 382s, 380s, 241s).
-WORKER0_DESIGNATED_SECONDS = 380.0
+# Fixed planning loads (seconds) for designated steps, keyed by worker count.
+# Actions run 46842101046 observed prelude 62, candidate witness 16 and
+# HTTPS-loop 372 on worker 0 (450), HTTPS LAB 213, and public Go setup 2
+# plus the 0040/0041 matrix 176 (178). One worker carries 841; two workers
+# keep 450 on worker 0 and 391 on worker 1; four workers keep 450 / 0 / 178 /
+# 213. Scheduling estimates only: they never change a deadline or acceptance.
+FIXED_PLANNING_SECONDS = {
+    1: (841.0,),
+    2: (450.0, 391.0),
+    4: (450.0, 0.0, 178.0, 213.0),
+}
 # Measured per-target wall seconds: eight heavy hints refreshed from run
 # 44438585841; remaining estimates retained from serial baseline job
 # 122251064388 (2026-10-27, instrumented). Scheduling hints only.
@@ -78,12 +85,10 @@ WEIGHTS = {
 
 
 def partition_targets(manifest, workers):
-    """Longest-weight-first greedy assignment with worker0 designated allowance."""
+    """Longest-weight-first greedy assignment seeded with designated loads."""
     order = sorted(manifest["targets"],
                    key=lambda t: (-WEIGHTS.get(t["id"], DEFAULT_WEIGHT), t["id"]))
-    loads = [0.0] * workers
-    if workers > 0:
-        loads[0] = WORKER0_DESIGNATED_SECONDS
+    loads = [float(v) for v in FIXED_PLANNING_SECONDS[workers]]
     assignments = {str(i): [] for i in range(workers)}
     for target in order:
         index = min(range(workers), key=lambda i: (loads[i], i))
