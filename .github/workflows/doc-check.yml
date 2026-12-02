@@ -561,7 +561,10 @@ jobs:
             -- "$HTTPS_EXE" --ignored --test-threads=1
 
       - name: HTTPS LAB PostgreSQL 0038 + upgrade matrix (designated worker)
-        if: matrix.worker == 0
+        if: >-
+          (needs.changes.outputs.rust_workers == '1' && matrix.worker == 0) ||
+          (needs.changes.outputs.rust_workers == '2' && matrix.worker == 1) ||
+          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 3)
         env:
           DW_TEST_ADMIN_DATABASE_URL: postgres://postgres:${{ env.ADMIN_PW }}@127.0.0.1:5432/dw_test
           DW_TEST_FIXTURE_SUPERVISOR: ${{ github.workspace }}/ci-shards/dw-fixture-supervisor
@@ -595,8 +598,9 @@ jobs:
 
       - name: Setup pinned Go 1.27.3 for public HTTPS worker pair
         if: >-
-          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2) ||
-          (needs.changes.outputs.rust_workers != '4' && matrix.worker == 0)
+          (needs.changes.outputs.rust_workers == '1' && matrix.worker == 0) ||
+          (needs.changes.outputs.rust_workers == '2' && matrix.worker == 1) ||
+          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2)
         run: |
           set -euo pipefail
           if [ ! -x "$RUNNER_TEMP/dw-go-1.27.3/bin/go" ]; then
@@ -611,8 +615,9 @@ jobs:
 
       - name: Public HTTPS admission PostgreSQL 0040/0041 + upgrade matrix
         if: >-
-          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2) ||
-          (needs.changes.outputs.rust_workers != '4' && matrix.worker == 0)
+          (needs.changes.outputs.rust_workers == '1' && matrix.worker == 0) ||
+          (needs.changes.outputs.rust_workers == '2' && matrix.worker == 1) ||
+          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2)
         env:
           DW_TEST_ADMIN_DATABASE_URL: postgres://postgres:${{ env.ADMIN_PW }}@127.0.0.1:5432/dw_test
           DW_TEST_FIXTURE_SUPERVISOR: ${{ github.workspace }}/ci-shards/dw-fixture-supervisor
