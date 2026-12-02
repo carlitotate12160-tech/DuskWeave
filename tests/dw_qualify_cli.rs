@@ -1,21 +1,44 @@
 #![cfg(feature = "operator-tooling")]
 //! Real Cargo-built operator binary integration tests exercising `dw-qualify` CLI branches.
 
+#[cfg(target_os = "linux")]
+#[path = "dw_qualify/public_release_cli.rs"]
+mod public_release_cli;
+
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct TempRoot(PathBuf);
 
+fn create_exclusive_numbered(base: &Path, prefix: &str, seq: &AtomicUsize) -> PathBuf {
+    for _ in 0..64 {
+        let id = seq.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}-{id}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("exclusive create_dir {} failed: {e}", dir.display()),
+        }
+    }
+    panic!("exhausted exclusive temp root attempts");
+}
+
 impl TempRoot {
     fn new() -> Self {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("dw-qualify-cli-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let prefix = format!("dw-qualify-cli-{}-{nanos}", std::process::id());
+        Self(create_exclusive_numbered(
+            &std::env::temp_dir(),
+            &prefix,
+            &NEXT,
+        ))
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -98,4 +121,29 @@ fn cli_nonexistent_root_reports_io_failure_and_exit_two() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("link_check_io_failed"), "{stderr}");
+}
+
+#[test]
+fn cli_temp_root_preserves_stale_collision() {
+    let parent = TempRoot::new();
+    let stale = parent.0.join("collide-0");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("keep.txt"), b"keep").unwrap();
+    let seq = AtomicUsize::new(0);
+    let created = create_exclusive_numbered(&parent.0, "collide", &seq);
+    assert_eq!(created, parent.0.join("collide-1"));
+    assert_eq!(fs::read(stale.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn cli_non_linux_public_release_refuses_unsupported_platform() {
+    let out = run_dw_qualify(&["public-release", "verify"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"status\":\"REFUSED\""), "{stdout}");
+    assert!(
+        stdout.contains("\"reason\":\"unsupported_platform\""),
+        "{stdout}"
+    );
 }
