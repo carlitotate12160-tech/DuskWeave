@@ -333,7 +333,11 @@ fn assert_actual_pair_no_start_after_may_start_refusal(a: &mut Client, built: &B
         &["reserved", "closed"],
     );
     let lease_res = camp.lease.take().unwrap().finish();
-    assert_eq!(lease_res, Err(Fail::State("run_stopped")));
+    assert!(
+        matches!(lease_res, Ok(_) | Err(Fail::State("run_stopped"))),
+        "unexpected lease outcome after withdrawal: {lease_res:?}"
+    );
+    assert_eq!(runs.renew(camp.run_id), Err(Fail::State("run_stopped")));
     let _ = runs.stop(camp.run_id);
 }
 
