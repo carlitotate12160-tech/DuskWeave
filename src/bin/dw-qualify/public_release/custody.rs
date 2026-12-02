@@ -1,6 +1,8 @@
 //! Safe no-symlink descriptor-relative filesystem custody and exclusive durable writes.
 
-use super::descriptor::{ErrorStatus, ReleaseError, Res, format_hex, sha256_hex};
+mod read;
+
+use super::descriptor::{ErrorStatus, ReleaseError, Res, format_hex};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
     AtFlags, CWD, Dir, DirEntry, FileType, Mode, OFlags, ResolveFlags, Stat, fchmod, fstat, fsync,
@@ -9,10 +11,14 @@ use rustix::fs::{
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path};
 
-const CHUNK_BYTES: usize = 65_536;
+pub(super) use read::{
+    FileSnapshot, ProtectedFile, ReadSeamStage, confirm_unchanged, open_protected_file_in,
+    read_protected_file_bytes, read_seam_hit, require_snapshot_match, stream_hash_file,
+};
+
 const NO_SYM: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
 
 #[derive(Clone, Copy)]
@@ -145,8 +151,8 @@ pub(super) fn open_dir_nofollow(p: &Path, uids: &[u32], stop: &Path) -> Res<Owne
     walk_dir_rel(root, rel, ctx)
 }
 
-pub(super) fn open_sub_dir_in(p: &OwnedFd, name: &[u8], uids: &[u32]) -> Res<OwnedFd> {
-    open_dir_fd(p, name, NO_SYM, CustodyCtx::new(uids, ErrorStatus::Refused))
+pub(super) fn open_sub_dir_in(p: &OwnedFd, name: &[u8], ctx: CustodyCtx<'_>) -> Res<OwnedFd> {
+    open_dir_fd(p, name, NO_SYM, ctx)
 }
 
 fn open_beneath(
@@ -156,107 +162,6 @@ fn open_beneath(
     mode: u32,
 ) -> rustix::io::Result<OwnedFd> {
     openat2(dir, name, flags, Mode::from_bits_truncate(mode), NO_SYM)
-}
-
-pub(super) fn open_protected_file_in(
-    base: &OwnedFd,
-    rel: &str,
-    ctx: CustodyCtx<'_>,
-    modes: Option<&[u32]>,
-    max: u64,
-) -> Res<(File, u64)> {
-    let (parent_rel, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
-    let mut dir: Option<OwnedFd> = None;
-    if !parent_rel.is_empty() {
-        for seg in parent_rel.split('/') {
-            let parent = dir.as_ref().unwrap_or(base);
-            dir = Some(open_sub_dir_in(parent, seg.as_bytes(), ctx.uids)?);
-        }
-    }
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let fd = open_beneath(dir.as_ref().unwrap_or(base), leaf.as_bytes(), flags, 0)
-        .map_err(|_| ctx.tag("protected_open_failed", leaf))?;
-    let st = fstat(&fd).map_err(|_| ctx.tag("protected_stat_failed", leaf))?;
-    Ok((
-        File::from(fd),
-        validate_file_stat(&st, leaf, ctx, modes, max)?,
-    ))
-}
-
-fn confirm_unchanged(f: &File, exp_len: u64, name: &str, ctx: CustodyCtx<'_>) -> Res<()> {
-    let st = fstat(f.as_fd()).map_err(|_| ctx.tag("protected_stat_failed", name))?;
-    let len = u64::try_from(st.st_size).unwrap_or(u64::MAX);
-    let ok_type = FileType::from_raw_mode(st.st_mode) == FileType::RegularFile;
-    if !ok_type || st.st_nlink != 1 || len != exp_len {
-        return Err(ctx.tag("file_changed_during_read", name));
-    }
-    Ok(())
-}
-
-fn read_chunk_retry(f: &mut File, buf: &mut [u8], name: &str, ctx: CustodyCtx<'_>) -> Res<usize> {
-    loop {
-        match f.read(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(ctx.tag("protected_read_failed", name)),
-        }
-    }
-}
-
-fn read_chunks(
-    f: &mut File,
-    exp_len: u64,
-    name: &str,
-    ctx: CustodyCtx<'_>,
-    mut on_chunk: impl FnMut(&[u8]) -> Res<()>,
-) -> Res<()> {
-    let mut buf = [0u8; CHUNK_BYTES];
-    let mut total: u64 = 0;
-    loop {
-        let n = read_chunk_retry(f, &mut buf, name, ctx)?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > exp_len {
-            return Err(ctx.tag("file_grew_or_exceeds_limit", name));
-        }
-        on_chunk(&buf[..n])?;
-    }
-    if total != exp_len {
-        return Err(ctx.tag("protected_short_read", name));
-    }
-    confirm_unchanged(f, exp_len, name, ctx)
-}
-
-pub(super) fn stream_hash_file(
-    f: &mut File,
-    len: u64,
-    name: &str,
-    ctx: CustodyCtx<'_>,
-) -> Res<String> {
-    let mut h = Sha256::new();
-    read_chunks(f, len, name, ctx, |c| {
-        h.update(c);
-        Ok(())
-    })?;
-    Ok(format_hex(h.finalize().as_slice()))
-}
-
-pub(super) fn read_protected_file_bytes(
-    base: &OwnedFd,
-    rel: &str,
-    ctx: CustodyCtx<'_>,
-    modes: Option<&[u32]>,
-    max: usize,
-) -> Res<Vec<u8>> {
-    let (mut file, len) = open_protected_file_in(base, rel, ctx, modes, max as u64)?;
-    let mut out = Vec::with_capacity(len as usize);
-    read_chunks(&mut file, len, rel, ctx, |chunk| {
-        out.extend_from_slice(chunk);
-        Ok(())
-    })?;
-    Ok(out)
 }
 
 fn excl_tag(err: Errno, collision: &'static str, failed: &'static str) -> &'static str {
@@ -326,46 +231,86 @@ fn sync_fd<Fd: AsFd>(fd: Fd, st: FaultStage, leaf: &str) -> Res<()> {
     fsync(fd).map_err(|_| inc_err(reason))
 }
 
-fn verify_readback_digest(tgt: WriteTarget<'_>, len: u64, sha: &str, c: CustodyCtx<'_>) -> Res<()> {
-    let (mut f, rb_len) = open_protected_file_in(tgt.dir, tgt.leaf, c, Some(&[tgt.mode]), len)?;
-    let rb_sha = stream_hash_file(&mut f, len, tgt.leaf, c)?;
-    if rb_len != len || rb_sha != sha {
+fn verify_readback_digest(
+    tgt: WriteTarget<'_>,
+    len: u64,
+    sha: &str,
+    modes: &'static [u32],
+    expect_elf: bool,
+    c: CustodyCtx<'_>,
+) -> Res<()> {
+    let mut pf = open_protected_file_in(tgt.dir, tgt.leaf, c, Some(modes), len)?;
+    let rb_sha = stream_hash_file(&mut pf, tgt.leaf, c, expect_elf)?;
+    if pf.len != len || rb_sha != sha {
         return Err(c.tag("written_digest_mismatch", tgt.leaf));
     }
     Ok(())
 }
 
-fn finalize_dest(tgt: WriteTarget<'_>, dest: File, len: u64, sha: String) -> Res<String> {
+fn finalize_dest(
+    tgt: WriteTarget<'_>,
+    dest: File,
+    len: u64,
+    sha: String,
+    modes: &'static [u32],
+    expect_elf: bool,
+) -> Res<String> {
     let inc = CustodyCtx::inc(tgt.uids);
     fchmod(dest.as_fd(), Mode::from_bits_truncate(tgt.mode))
         .map_err(|_| inc.tag("custody_chmod_failed", tgt.leaf))?;
     sync_fd(&dest, FaultStage::Fsync, tgt.leaf)?;
     drop(dest);
-    verify_readback_digest(tgt, len, &sha, inc)?;
+    verify_readback_digest(tgt, len, &sha, modes, expect_elf, inc)?;
     sync_fd(tgt.dir, FaultStage::DirFsync, tgt.leaf)?;
     Ok(sha)
 }
 
 pub(super) fn write_exclusive_stream_in(
     tgt: WriteTarget<'_>,
-    src: &mut File,
-    len: u64,
+    pf: &mut ProtectedFile,
+    modes: &'static [u32],
+    expect_elf: bool,
 ) -> Res<String> {
     let mut dest = open_exclusive_dest(tgt.dir, tgt.leaf)?;
     let mut h = Sha256::new();
     let inc = CustodyCtx::inc(tgt.uids);
-    read_chunks(src, len, tgt.leaf, inc, |c| {
+    read::read_chunks(pf, tgt.leaf, inc, expect_elf, |c| {
         write_chunk_checked(&mut dest, c, tgt.leaf)?;
         h.update(c);
         Ok(())
     })?;
-    finalize_dest(tgt, dest, len, format_hex(h.finalize().as_slice()))
+    finalize_dest(
+        tgt,
+        dest,
+        pf.len,
+        format_hex(h.finalize().as_slice()),
+        modes,
+        expect_elf,
+    )
 }
 
-pub(super) fn write_exclusive_bytes_in(tgt: WriteTarget<'_>, data: &[u8]) -> Res<String> {
+pub(super) fn write_exclusive_bytes_in(
+    tgt: WriteTarget<'_>,
+    data: &[u8],
+    modes: &'static [u32],
+) -> Res<String> {
     let mut dest = open_exclusive_dest(tgt.dir, tgt.leaf)?;
     write_chunk_checked(&mut dest, data, tgt.leaf)?;
-    finalize_dest(tgt, dest, data.len() as u64, sha256_hex(data))
+    finalize_dest(
+        tgt,
+        dest,
+        data.len() as u64,
+        super::descriptor::sha256_hex(data),
+        modes,
+        false,
+    )
+}
+
+pub(super) fn fsync_dirs(dirs: &[&OwnedFd]) -> Res<()> {
+    for fd in dirs {
+        fsync(fd).map_err(|_| inc_err("custody_dir_fsync_failed"))?;
+    }
+    Ok(())
 }
 
 fn read_one_dir_entry(

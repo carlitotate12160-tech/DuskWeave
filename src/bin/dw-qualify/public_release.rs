@@ -1,11 +1,8 @@
 //! Opt-in public HTTPS release packaging and verification CLI orchestration.
 
-#[cfg(target_os = "linux")]
 mod custody;
 mod descriptor;
-#[cfg(target_os = "linux")]
 mod package;
-#[cfg(target_os = "linux")]
 mod source;
 
 use descriptor::{
@@ -15,9 +12,7 @@ use descriptor::{
     SCHEMA_VERSION,
 };
 use serde::Serialize;
-#[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(target_os = "linux")]
 use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -38,13 +33,11 @@ struct PackageOptions<'a> {
     pub synthetic_fixture: bool,
 }
 
-#[cfg(target_os = "linux")]
 fn allowed_uids() -> Vec<u32> {
     let euid = rustix::process::geteuid().as_raw();
     if euid == 0 { vec![0] } else { vec![0, euid] }
 }
 
-#[cfg(target_os = "linux")]
 fn check_elf_header(hdr: &[u8; 64], name: &str, status: ErrorStatus) -> Result<(), ReleaseError> {
     if hdr[..4] != *b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 {
         return Err(ReleaseError::at(
@@ -63,7 +56,6 @@ fn check_elf_header(hdr: &[u8; 64], name: &str, status: ErrorStatus) -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn verify_elf64_aarch64(
     file: &mut File,
     name: &str,
@@ -77,13 +69,8 @@ fn verify_elf64_aarch64(
         .map_err(|_| ReleaseError::at(status, format!("elf_rewind_failed:{name}")))
 }
 
-#[cfg(target_os = "linux")]
-fn default_stop_at(fallback: &Path) -> PathBuf {
-    if rustix::process::geteuid().as_raw() == 0 {
-        PathBuf::from("/")
-    } else {
-        fallback.to_path_buf()
-    }
+fn resolve_stop_at(stop_at: Option<&Path>) -> &Path {
+    stop_at.unwrap_or_else(|| Path::new("/"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,7 +272,6 @@ fn check_non_overlapping(src: &Path, art: &Path, pkg: &Path) -> Result<(), Relea
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn run_package(args: &[&str]) -> Result<ReleaseSummary, ReleaseError> {
     const FLAGS: [&str; 9] = [
         "--source-root",
@@ -327,7 +313,6 @@ fn run_package(args: &[&str]) -> Result<ReleaseSummary, ReleaseError> {
     package::package_release(&req, &opts)
 }
 
-#[cfg(target_os = "linux")]
 fn run_verify(args: &[&str]) -> Result<ReleaseSummary, ReleaseError> {
     const FLAGS: [&str; 7] = [
         "--package-dir",
@@ -352,7 +337,6 @@ fn run_verify(args: &[&str]) -> Result<ReleaseSummary, ReleaseError> {
     package::verify_release(&pkg, &pins, None, None, false)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn run(args: &[&str]) -> ExitCode {
     let result = match args.split_first() {
         Some((&"package", rest)) => run_package(rest),
@@ -372,11 +356,6 @@ pub(super) fn run(args: &[&str]) -> ExitCode {
         }
         Err(err) => emit_error(&err),
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn run(_args: &[&str]) -> ExitCode {
-    emit_error(&ReleaseError::refused("unsupported_platform"))
 }
 
 #[cfg(test)]

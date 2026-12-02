@@ -1,5 +1,7 @@
 //! Closed schema-4 public HTTPS release descriptor, pins, and strict validation.
 
+mod object;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -314,13 +316,7 @@ pub(super) fn parse_and_validate(
     raw: &[u8],
     allow_synthetic: bool,
 ) -> Res<PublicReleaseDescriptor> {
-    if raw.len() > MAX_DESCRIPTOR_BYTES {
-        return Err(ReleaseError::refused("descriptor_exceeds_size_limit"));
-    }
-    let text =
-        std::str::from_utf8(raw).map_err(|_| ReleaseError::refused("descriptor_json_malformed"))?;
-    let desc: PublicReleaseDescriptor = serde_json::from_str(text)
-        .map_err(|_| ReleaseError::refused("descriptor_json_malformed"))?;
+    let desc = object::parse_descriptor_bytes(raw)?;
     validate_fixed_header(&desc)?;
     validate_descriptor_identities(&desc, allow_synthetic)?;
     validate_members(&desc.members)?;

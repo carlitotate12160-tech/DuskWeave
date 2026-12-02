@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 mod links;
 mod markdown;
-#[cfg(feature = "operator-tooling")]
+#[cfg(all(feature = "operator-tooling", target_os = "linux"))]
 mod public_release;
 
 use std::path::Path;
@@ -37,9 +37,14 @@ fn main() -> ExitCode {
     if let ["check-links", "--root", root] = parts.as_slice() {
         return run_check_links(Path::new(root));
     }
-    #[cfg(feature = "operator-tooling")]
+    #[cfg(all(feature = "operator-tooling", target_os = "linux"))]
     if let Some((&"public-release", rest)) = parts.split_first() {
         return public_release::run(rest);
+    }
+    #[cfg(all(feature = "operator-tooling", not(target_os = "linux")))]
+    if let Some((&"public-release", _)) = parts.split_first() {
+        println!("{{\"status\":\"REFUSED\",\"reason\":\"unsupported_platform\"}}");
+        return ExitCode::from(1);
     }
     eprintln!("usage: dw-qualify check-links --root DIRECTORY");
     #[cfg(feature = "operator-tooling")]

@@ -1,22 +1,22 @@
 //! Bounded Git provenance, unchanged-baseline enforcement, and narrow `.cargo` custody.
 
+mod process;
+
 use super::custody::{CustodyCtx, open_dir_nofollow, open_sub_dir_in, read_protected_file_bytes};
 use super::descriptor::{
     ErrorStatus, IdentityPins, RELEASE_BASELINE_COMMIT, RELEASE_BASELINE_TREE, ReleaseError,
     is_hex_lower, validate_identity_pins,
 };
+use process::{GIT_TIMEOUT, run_git_bytes, run_git_status_with_timeout, run_git_text};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, Dir, DirEntry, statat};
 use rustix::io::Errno;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::Duration;
 
-const GIT_BIN: &str = "/usr/bin/git";
-const GIT_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_GIT_OUTPUT_BYTES: usize = 1_048_576;
+#[cfg(test)]
+pub(in super::super) use process::{MAX_GIT_OUTPUT_BYTES, run_command_with_timeout};
+
 const MAX_MUTANTS_TOML_BYTES: u64 = 1_048_576;
 
 const IGNORED_PROD_PATHS: [&str; 15] = [
@@ -37,14 +37,20 @@ const IGNORED_PROD_PATHS: [&str; 15] = [
     ".cargo",
 ];
 
-const ALLOWED_CANDIDATE_DIFF_PATHS: [&str; 9] = [
+const ALLOWED_CANDIDATE_DIFF_PATHS: [&str; 15] = [
     "src/bin/dw-qualify/main.rs",
     "src/bin/dw-qualify/public_release.rs",
     "src/bin/dw-qualify/public_release/descriptor.rs",
+    "src/bin/dw-qualify/public_release/descriptor/object.rs",
     "src/bin/dw-qualify/public_release/custody.rs",
+    "src/bin/dw-qualify/public_release/custody/read.rs",
     "src/bin/dw-qualify/public_release/source.rs",
+    "src/bin/dw-qualify/public_release/source/process.rs",
     "src/bin/dw-qualify/public_release/package.rs",
     "tests/dw_qualify/public_release.rs",
+    "tests/dw_qualify/public_release_fixture.rs",
+    "tests/dw_qualify/public_release_source.rs",
+    "tests/dw_qualify/public_release_cli.rs",
     "tests/dw_qualify_cli.rs",
     "docs/ENGINEERING_STATE.md",
 ];
@@ -64,88 +70,13 @@ impl Default for SourceBaseline<'static> {
     }
 }
 
-fn read_bounded_stdout(pipe: std::process::ChildStdout) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
-    pipe.take((MAX_GIT_OUTPUT_BYTES + 1) as u64)
-        .read_to_end(&mut out)
-        .map_err(|_| ())?;
-    if out.len() > MAX_GIT_OUTPUT_BYTES {
-        return Err(());
+fn after_head_pinned_hook(source_root: &Path) {
+    #[cfg(test)]
+    {
+        super::tests::after_head_pinned_hit(source_root);
     }
-    Ok(out)
-}
-
-fn wait_git_output(
-    mut child: Child,
-    rx: mpsc::Receiver<Result<Vec<u8>, ()>>,
-    handle: std::thread::JoinHandle<()>,
-    timeout: Duration,
-) -> Result<Vec<u8>, ReleaseError> {
-    let bytes = match rx.recv_timeout(timeout) {
-        Ok(Ok(data)) => data,
-        res => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = handle.join();
-            let reason = if matches!(res, Ok(Err(()))) {
-                "git_provenance_output_exceeded"
-            } else {
-                "git_provenance_timeout"
-            };
-            return Err(ReleaseError::refused(reason));
-        }
-    };
-    let _ = handle.join();
-    let status = child
-        .wait()
-        .map_err(|_| ReleaseError::refused("git_provenance_invocation_failed"))?;
-    if !status.success() {
-        return Err(ReleaseError::refused("git_provenance_command_failed"));
-    }
-    Ok(bytes)
-}
-
-fn run_git_bytes_with_timeout(
-    source_root: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Vec<u8>, ReleaseError> {
-    let mut cmd = Command::new(GIT_BIN);
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .arg("-C")
-        .arg(source_root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| ReleaseError::refused("git_provenance_invocation_failed"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ReleaseError::refused("git_provenance_invocation_failed"))?;
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let _ = tx.send(read_bounded_stdout(stdout));
-    });
-    wait_git_output(child, rx, handle, timeout)
-}
-
-fn run_git_text(source_root: &Path, args: &[&str]) -> Result<String, ReleaseError> {
-    let raw = run_git_bytes_with_timeout(source_root, args, GIT_TIMEOUT)?;
-    String::from_utf8(raw).map_err(|_| ReleaseError::refused("git_provenance_non_utf8"))
+    #[cfg(not(test))]
+    let _ = source_root;
 }
 
 fn check_no_root_build_rs(src_fd: &OwnedFd) -> Result<(), ReleaseError> {
@@ -221,8 +152,7 @@ fn verify_mutants_toml_bytes(
         MAX_MUTANTS_TOML_BYTES as usize,
     )
     .map_err(|_| ReleaseError::refused("candidate_cargo_config_present"))?;
-    let tracked =
-        run_git_bytes_with_timeout(source_root, &["cat-file", "blob", blob_oid], GIT_TIMEOUT)?;
+    let tracked = run_git_bytes(source_root, &["cat-file", "blob", blob_oid])?;
     if on_disk != tracked {
         return Err(ReleaseError::refused("candidate_cargo_config_present"));
     }
@@ -235,11 +165,7 @@ fn check_cargo_dir_policy(
     head: &str,
     expected_uids: &[u32],
 ) -> Result<(), ReleaseError> {
-    let ls_out = run_git_bytes_with_timeout(
-        source_root,
-        &["ls-tree", "-r", "-z", head, "--", ".cargo"],
-        GIT_TIMEOUT,
-    )?;
+    let ls_out = run_git_bytes(source_root, &["ls-tree", "-r", "-z", head, "--", ".cargo"])?;
     if matches!(
         statat(src_fd, ".cargo", AtFlags::SYMLINK_NOFOLLOW),
         Err(Errno::NOENT)
@@ -250,7 +176,8 @@ fn check_cargo_dir_policy(
             Err(ReleaseError::refused("candidate_cargo_config_present"))
         };
     }
-    let cargo_fd = open_sub_dir_in(src_fd, b".cargo", expected_uids)
+    let ctx = CustodyCtx::new(expected_uids, ErrorStatus::Refused);
+    let cargo_fd = open_sub_dir_in(src_fd, b".cargo", ctx)
         .map_err(|_| ReleaseError::refused("candidate_cargo_config_present"))?;
     list_only_mutants_toml(&cargo_fd)?;
     let blob_oid = parse_permitted_cargo_blob(&ls_out)?;
@@ -282,7 +209,8 @@ fn read_git_head_and_tree(
         return Err(ReleaseError::refused("source_not_git_worktree"));
     }
     let head = rev_parse_hex40(source_root, "HEAD")?;
-    let tree = rev_parse_hex40(source_root, "HEAD^{tree}")?;
+    let tree_rev = format!("{head}^{{tree}}");
+    let tree = rev_parse_hex40(source_root, &tree_rev)?;
     for (actual, expected, reason) in [
         (
             head.as_str(),
@@ -302,18 +230,52 @@ fn read_git_head_and_tree(
     Ok(head)
 }
 
+fn check_index_record(rec: &[u8]) -> Result<(), ReleaseError> {
+    let Some((&tag, rest)) = rec.split_first() else {
+        return Err(ReleaseError::refused("unverified_git_index_state"));
+    };
+    let Some(path_bytes) = rest.strip_prefix(b" ") else {
+        return Err(ReleaseError::refused("unverified_git_index_state"));
+    };
+    let path = std::str::from_utf8(path_bytes)
+        .map_err(|_| ReleaseError::refused("unverified_git_index_state"))?;
+    if path.is_empty() || tag != b'H' {
+        return Err(ReleaseError::refused("unverified_git_index_state"));
+    }
+    Ok(())
+}
+
+fn check_tracked_index_flags(ls_out: &[u8]) -> Result<(), ReleaseError> {
+    let Some(body) = ls_out.strip_suffix(b"\0") else {
+        return Err(ReleaseError::refused("unverified_git_index_state"));
+    };
+    for rec in body.split(|&b| b == 0) {
+        check_index_record(rec)?;
+    }
+    Ok(())
+}
+
 fn check_clean_git_worktree(source_root: &Path) -> Result<(), ReleaseError> {
-    let status = run_git_text(
+    let status = run_git_bytes(
         source_root,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
     )?;
-    if !status.trim().is_empty() {
+    if !status.is_empty() {
         return Err(ReleaseError::refused("dirty_source_worktree"));
     }
-    let mut ignored_args = vec!["ls-files", "--others", "-i", "--exclude-standard", "--"];
+    let tracked = run_git_bytes(source_root, &["ls-files", "--sparse", "-v", "-z"])?;
+    check_tracked_index_flags(&tracked)?;
+    let mut ignored_args = vec![
+        "ls-files",
+        "--others",
+        "-i",
+        "--exclude-standard",
+        "-z",
+        "--",
+    ];
     ignored_args.extend(IGNORED_PROD_PATHS);
-    let ignored = run_git_text(source_root, &ignored_args)?;
-    if !ignored.trim().is_empty() {
+    let ignored = run_git_bytes(source_root, &ignored_args)?;
+    if !ignored.is_empty() {
         return Err(ReleaseError::refused("ignored_production_input_present"));
     }
     Ok(())
@@ -342,29 +304,65 @@ fn check_diff_path(path: &str) -> Result<(), ReleaseError> {
     Err(ReleaseError::refused(format!("{tag}:{path}")))
 }
 
+fn check_nul_diff_paths(diff_out: &[u8]) -> Result<(), ReleaseError> {
+    if diff_out.is_empty() {
+        return Ok(());
+    }
+    let Some(body) = diff_out.strip_suffix(b"\0") else {
+        return Err(ReleaseError::refused("git_diff_malformed_path"));
+    };
+    for rec in body.split(|&b| b == 0) {
+        let path = std::str::from_utf8(rec)
+            .map_err(|_| ReleaseError::refused("git_diff_malformed_path"))?;
+        if path.is_empty() {
+            return Err(ReleaseError::refused("git_diff_malformed_path"));
+        }
+        check_diff_path(path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_ancestry_exit(
+    source_root: &Path,
+    baseline_commit: &str,
+    head: &str,
+    timeout: Duration,
+) -> Result<(), ReleaseError> {
+    let out = run_git_status_with_timeout(
+        source_root,
+        &["merge-base", "--is-ancestor", baseline_commit, head],
+        timeout,
+    )?;
+    match out.status_code {
+        Some(0) => Ok(()),
+        Some(1) => Err(ReleaseError::refused("release_baseline_not_ancestor")),
+        _ => Err(ReleaseError::refused("git_provenance_command_failed")),
+    }
+}
+
 fn check_baseline_diff(
     source_root: &Path,
     baseline: SourceBaseline<'_>,
+    head: &str,
 ) -> Result<(), ReleaseError> {
     let base_tree_arg = format!("{}^{{tree}}", baseline.commit);
     let base_tree = run_git_text(source_root, &["rev-parse", &base_tree_arg])?;
     if base_tree.trim() != baseline.tree {
         return Err(ReleaseError::refused("release_baseline_tree_mismatch"));
     }
-    run_git_bytes_with_timeout(
+    check_ancestry_exit(source_root, baseline.commit, head, GIT_TIMEOUT)?;
+    let diff = run_git_bytes(
         source_root,
-        &["merge-base", "--is-ancestor", baseline.commit, "HEAD"],
-        GIT_TIMEOUT,
-    )
-    .map_err(|_| ReleaseError::refused("release_baseline_not_ancestor"))?;
-    let diff = run_git_text(
-        source_root,
-        &["diff", "--name-only", baseline.commit, "HEAD"],
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            baseline.commit,
+            head,
+        ],
     )?;
-    for line in diff.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        check_diff_path(line)?;
-    }
-    Ok(())
+    check_nul_diff_paths(&diff)
 }
 
 fn verify_git_and_cargo(
@@ -372,11 +370,13 @@ fn verify_git_and_cargo(
     src_fd: &OwnedFd,
     pins: &IdentityPins<'_>,
     expected_uids: &[u32],
-) -> Result<(), ReleaseError> {
+) -> Result<String, ReleaseError> {
     check_no_root_build_rs(src_fd)?;
     let head = read_git_head_and_tree(source_root, pins)?;
+    after_head_pinned_hook(source_root);
     check_cargo_dir_policy(source_root, src_fd, &head, expected_uids)?;
-    check_clean_git_worktree(source_root)
+    check_clean_git_worktree(source_root)?;
+    Ok(head)
 }
 
 pub(super) fn verify_public_release_source(
@@ -388,7 +388,7 @@ pub(super) fn verify_public_release_source(
 ) -> Result<OwnedFd, ReleaseError> {
     validate_identity_pins(pins)?;
     let src_fd = open_dir_nofollow(source_root, expected_uids, stop_at)?;
-    verify_git_and_cargo(source_root, &src_fd, pins, expected_uids)?;
-    check_baseline_diff(source_root, baseline)?;
+    let head = verify_git_and_cargo(source_root, &src_fd, pins, expected_uids)?;
+    check_baseline_diff(source_root, baseline, &head)?;
     Ok(src_fd)
 }

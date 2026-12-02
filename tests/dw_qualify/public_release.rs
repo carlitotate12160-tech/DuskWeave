@@ -1,29 +1,60 @@
 //! Owner-local deterministic regressions for public HTTPS release packaging and verification.
 
-use super::custody::FaultStage;
+#[path = "public_release_fixture.rs"]
+mod fixture;
+#[path = "public_release_source.rs"]
+mod source_tests;
+
+use super::custody::{FaultStage, ReadSeamStage};
 use super::descriptor::{
     ExpectedVerifyPins, IdentityPins, MAX_DESCRIPTOR_BYTES, PUBLIC_ROOT_SHA256, PUBLIC_ROOT_SIZE,
-    PUBLIC_ROOT_SOURCE_REL, RELEASE_BASELINE_COMMIT, RELEASE_BASELINE_TREE, parse_and_validate,
-    sha256_hex,
+    RELEASE_BASELINE_COMMIT, RELEASE_BASELINE_TREE, parse_and_validate, validate_identity_pins,
 };
 use super::package::{package_release, verify_release};
-use super::source::SourceBaseline;
 use super::{
-    PackageOptions, PackageRequest, allowed_uids, check_non_overlapping, is_forbidden_env_key,
-    parse_flags, validate_abs_path,
+    PackageOptions, allowed_uids, check_non_overlapping, is_forbidden_env_key, parse_flags,
+    validate_abs_path,
 };
+use fixture::{
+    RepoFixture, TempWorkspace, base_opts, check_real_pem_constants, exclusive_create_numbered,
+    make_req, pkg_err, setup_repo_and_artifacts, synthetic_elf_aarch64, ver_err,
+};
+use std::cell::RefCell;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, SystemTime};
 
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 type FaultSlot = Option<(FaultStage, &'static str)>;
-thread_local! { static FAULT_SLOT: std::cell::RefCell<FaultSlot> = const { std::cell::RefCell::new(None) }; }
+type ReadSeamHook = Option<Box<dyn FnMut(ReadSeamStage, &str)>>;
+type HeadHook = Option<Box<dyn FnMut(&Path)>>;
+
+thread_local! {
+    static FAULT_SLOT: RefCell<FaultSlot> = const { RefCell::new(None) };
+    static READ_SEAM: RefCell<ReadSeamHook> = RefCell::new(None);
+    static HEAD_HOOK: RefCell<HeadHook> = RefCell::new(None);
+}
 
 pub(super) fn fault_hit(stage: FaultStage, leaf: &str) -> bool {
     FAULT_SLOT.with(|c| *c.borrow() == Some((stage, leaf)))
+}
+
+pub(super) fn read_seam_hit(stage: ReadSeamStage, leaf: &str) {
+    READ_SEAM.with(|c| {
+        if let Some(cb) = c.borrow_mut().as_mut() {
+            cb(stage, leaf);
+        }
+    });
+}
+
+pub(super) fn after_head_pinned_hit(source_root: &Path) {
+    HEAD_HOOK.with(|c| {
+        if let Some(cb) = c.borrow_mut().as_mut() {
+            cb(source_root);
+        }
+    });
 }
 
 fn with_fault<R>(stage: FaultStage, leaf: &'static str, f: impl FnOnce() -> R) -> R {
@@ -37,188 +68,54 @@ fn with_fault<R>(stage: FaultStage, leaf: &'static str, f: impl FnOnce() -> R) -
     f()
 }
 
-struct TempWorkspace(PathBuf);
-
-impl TempWorkspace {
-    fn new(label: &str) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("dw-pubrel-{label}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        Self(dir)
-    }
-}
-
-fn make_writable_tree(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for p in entries.flatten().map(|e| e.path()) {
-        if let Ok(md) = fs::symlink_metadata(&p) {
-            let mode = if md.is_dir() { 0o755 } else { 0o644 };
-            if !md.file_type().is_symlink() {
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
-            }
-            if md.is_dir() {
-                make_writable_tree(&p);
-            }
+fn with_read_seam<R>(cb: impl FnMut(ReadSeamStage, &str) + 'static, f: impl FnOnce() -> R) -> R {
+    struct Reset(ReadSeamHook);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            READ_SEAM.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
+    let _guard = Reset(READ_SEAM.with(|c| c.borrow_mut().replace(Box::new(cb))));
+    f()
 }
 
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-        make_writable_tree(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
+pub(super) fn with_head_hook<R>(cb: impl FnMut(&Path) + 'static, f: impl FnOnce() -> R) -> R {
+    struct Reset(HeadHook);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HEAD_HOOK.with(|c| *c.borrow_mut() = self.0.take());
+        }
     }
+    let _guard = Reset(HEAD_HOOK.with(|c| c.borrow_mut().replace(Box::new(cb))));
+    f()
 }
 
-fn synthetic_elf_aarch64(payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 64];
-    out[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    out[16..24].copy_from_slice(&[2, 0, 183, 0, 1, 0, 0, 0]);
-    out[40..42].copy_from_slice(&64u16.to_le_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-fn real_pinned_pem() -> Vec<u8> {
-    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(PUBLIC_ROOT_SOURCE_REL)).unwrap()
-}
-
-const GIT_ENV: [(&str, &str); 4] = [
-    ("PATH", "/usr/bin:/bin"),
-    ("LC_ALL", "C"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-];
-
-fn git_run(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git")
-        .env_clear()
-        .envs(GIT_ENV)
-        .args(["-C", repo.to_str().unwrap()])
-        .args(args)
-        .output()
+fn overwrite_same_len_bump_mtime(path: &Path, byte: u8) {
+    let mut data = fs::read(path).unwrap();
+    data[0] = byte;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all(&data).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(5))
         .unwrap();
-    assert!(out.status.success(), "git {args:?} failed");
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-struct RepoFixture {
-    src: PathBuf,
-    art: PathBuf,
-    base_commit: String,
-    base_tree: String,
-    head_commit: String,
-    head_tree: String,
-}
-
-fn setup_repo_and_artifacts(root: &Path) -> RepoFixture {
-    let src = root.join("src");
-    let art = root.join("art");
-    fs::create_dir_all(&src).unwrap();
-    fs::create_dir_all(&art).unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&art, fs::Permissions::from_mode(0o755)).unwrap();
-
-    for bin in [
-        "duskweave",
-        "dw-boundary-launcher",
-        "dw-dns-capture",
-        "dw-dns-exporter",
-    ] {
-        let p = art.join(bin);
-        fs::write(&p, synthetic_elf_aarch64(bin.as_bytes())).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o555)).unwrap();
-    }
-
-    for rel_dir in [
-        "boundary",
-        "boundary/trust",
-        "third_party",
-        "third_party/genai",
-    ] {
-        let d = src.join(rel_dir);
-        fs::create_dir_all(&d).unwrap();
-        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let pem_path = src.join(PUBLIC_ROOT_SOURCE_REL);
-    fs::write(&pem_path, real_pinned_pem()).unwrap();
-    fs::set_permissions(&pem_path, fs::Permissions::from_mode(0o644)).unwrap();
-
-    let genai_dir = src.join("third_party/genai");
-    for notice in ["LICENSE-APACHE", "LICENSE-MIT", "source-manifest.json"] {
-        let np = genai_dir.join(notice);
-        fs::write(&np, format!("notice:{notice}\n")).unwrap();
-        fs::set_permissions(&np, fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    fs::write(src.join("Cargo.toml"), "[package]\nname = \"dw\"\n").unwrap();
-
-    git_run(&src, &["init", "-q"]);
-    git_run(
-        &src,
-        &["config", "user.email", "release-test@duskweave.invalid"],
-    );
-    git_run(&src, &["config", "user.name", "Release Test"]);
-    git_run(&src, &["add", "."]);
-    git_run(&src, &["commit", "-q", "-m", "baseline"]);
-    let base_commit = git_run(&src, &["rev-parse", "HEAD"]);
-    let base_tree = git_run(&src, &["rev-parse", "HEAD^{tree}"]);
-
-    let allowed_file = src.join("src/bin/dw-qualify/public_release.rs");
-    fs::create_dir_all(allowed_file.parent().unwrap()).unwrap();
-    fs::write(&allowed_file, "// candidate tooling\n").unwrap();
-    git_run(&src, &["add", "."]);
-    git_run(&src, &["commit", "-q", "-m", "candidate"]);
-    let head_commit = git_run(&src, &["rev-parse", "HEAD"]);
-    let head_tree = git_run(&src, &["rev-parse", "HEAD^{tree}"]);
-
-    RepoFixture {
-        src,
-        art,
-        base_commit,
-        base_tree,
-        head_commit,
-        head_tree,
-    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
 }
 
 #[test]
 fn real_pinned_pem_matches_constants() {
-    let pem = real_pinned_pem();
-    assert_eq!(pem.len() as u64, PUBLIC_ROOT_SIZE);
-    assert_eq!(sha256_hex(&pem), PUBLIC_ROOT_SHA256);
+    assert!(check_real_pem_constants());
 }
 
-fn make_req<'a>(f: &'a RepoFixture, pkg: &'a Path) -> PackageRequest<'a> {
-    PackageRequest {
-        source_root: &f.src,
-        artifact_dir: &f.art,
-        package_dir: pkg,
-        image_ref: "dw-public:r1",
-        image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        pins: IdentityPins {
-            build_source_commit: &f.head_commit,
-            build_source_tree: &f.head_tree,
-            driver_commit: &f.head_commit,
-            driver_tree: &f.head_tree,
-        },
-    }
-}
-
-fn base_opts<'a>(f: &'a RepoFixture, stop: &'a Path) -> PackageOptions<'a> {
-    PackageOptions {
-        expected_uids: None,
-        stop_at: Some(stop),
-        baseline: SourceBaseline {
-            commit: &f.base_commit,
-            tree: &f.base_tree,
-        },
-        synthetic_fixture: false,
-    }
+#[test]
+fn exclusive_fixture_creation_preserves_stale_collisions() {
+    let parent = TempWorkspace::new("excl-parent");
+    let stale = parent.0.join("stale-0");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("keep.txt"), b"stale").unwrap();
+    let seq = AtomicUsize::new(0);
+    let created = exclusive_create_numbered(&parent.0, "stale", &seq);
+    assert_eq!(created, parent.0.join("stale-1"));
+    assert_eq!(fs::read(stale.join("keep.txt")).unwrap(), b"stale");
 }
 
 #[test]
@@ -244,7 +141,6 @@ fn package_then_verify_round_trip_and_tamper_refusal() {
     let verified = verify_release(&pkg, &pins, None, Some(&ws.0), false).expect("verify");
     assert_eq!(verified.status, "BUNDLE_VERIFIED");
     assert_eq!(verified.descriptor_sha256, prep.descriptor_sha256);
-    assert!(!verified.image_host_qualification_established);
 
     let target_bin = pkg.join("duskweave");
     fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o644)).unwrap();
@@ -253,14 +149,10 @@ fn package_then_verify_round_trip_and_tamper_refusal() {
     let r = verify_release(&pkg, &pins, None, Some(&ws.0), false)
         .unwrap_err()
         .reason;
-    assert!(
-        r.starts_with("member_size_mismatch:") || r.starts_with("member_digest_mismatch:"),
-        "{r}"
-    );
+    assert!(r.starts_with("member_size_mismatch:") || r.starts_with("member_digest_mismatch:"));
 }
 
-#[test]
-fn descriptor_rejects_duplicate_keys_unknown_fields_bad_pins_and_synthetic_default() {
+fn sample_descriptor_value() -> serde_json::Value {
     let h = "b".repeat(64);
     let c1 = "1111111111111111111111111111111111111111";
     let c2 = "2222222222222222222222222222222222222222";
@@ -276,8 +168,11 @@ fn descriptor_rejects_duplicate_keys_unknown_fields_bad_pins_and_synthetic_defau
     .into_iter()
     .map(|p| serde_json::json!({"path": p, "size": 10, "sha256": h}))
     .collect();
-    members.insert(4, serde_json::json!({"path": "cacert-2026-11-05.pem", "size": PUBLIC_ROOT_SIZE, "sha256": PUBLIC_ROOT_SHA256}));
-    let text = serde_json::json!({
+    members.insert(
+        4,
+        serde_json::json!({"path": "cacert-2026-11-05.pem", "size": PUBLIC_ROOT_SIZE, "sha256": PUBLIC_ROOT_SHA256}),
+    );
+    serde_json::json!({
         "schema_version": 4, "schema_revision": "0041", "purpose": "LIVE",
         "run_profile": "autonomous-https-genai-live-v1", "platform": "linux/arm64",
         "release_baseline_commit": RELEASE_BASELINE_COMMIT, "release_baseline_tree": RELEASE_BASELINE_TREE,
@@ -286,9 +181,13 @@ fn descriptor_rejects_duplicate_keys_unknown_fields_bad_pins_and_synthetic_defau
         "public_root_version": "curl-cacert-2026-11-05", "public_root_sha256": PUBLIC_ROOT_SHA256,
         "public_root_size": PUBLIC_ROOT_SIZE, "public_root_cert_count": 118,
         "synthetic_fixture": false, "members": members
-    }).to_string();
-    assert!(parse_and_validate(text.as_bytes(), false).is_ok());
+    })
+}
 
+#[test]
+fn descriptor_rejects_duplicate_keys_unknown_fields_bad_pins_and_synthetic_default() {
+    let text = sample_descriptor_value().to_string();
+    assert!(parse_and_validate(text.as_bytes(), false).is_ok());
     for (from, to) in [
         (
             "\"purpose\":\"LIVE\"",
@@ -305,10 +204,7 @@ fn descriptor_rejects_duplicate_keys_unknown_fields_bad_pins_and_synthetic_defau
             "\"driver_commit\":\"2222222222222222222222222222222222222222\"",
         ),
     ] {
-        assert!(
-            parse_and_validate(text.replacen(from, to, 1).as_bytes(), false).is_err(),
-            "{to}"
-        );
+        assert!(parse_and_validate(text.replacen(from, to, 1).as_bytes(), false).is_err());
     }
     let syn = text.replacen(
         "\"synthetic_fixture\":false",
@@ -317,6 +213,139 @@ fn descriptor_rejects_duplicate_keys_unknown_fields_bad_pins_and_synthetic_defau
     );
     assert!(parse_and_validate(syn.as_bytes(), false).is_err());
     assert!(parse_and_validate(syn.as_bytes(), true).is_ok());
+
+    let bad_hex = IdentityPins {
+        build_source_commit: "xyz",
+        build_source_tree: "2222222222222222222222222222222222222222",
+        driver_commit: "1111111111111111111111111111111111111111",
+        driver_tree: "2222222222222222222222222222222222222222",
+    };
+    assert!(validate_identity_pins(&bad_hex).is_err());
+    let base_reuse = IdentityPins {
+        build_source_commit: RELEASE_BASELINE_COMMIT,
+        ..bad_hex
+    };
+    assert!(validate_identity_pins(&base_reuse).is_err());
+}
+
+#[test]
+fn descriptor_rejects_positional_arrays_at_top_level_and_member_records() {
+    let base = sample_descriptor_value();
+    let h = "b".repeat(64);
+    let c1 = "1111111111111111111111111111111111111111";
+    let c2 = "2222222222222222222222222222222222222222";
+    let mut member_arr = base.clone();
+    member_arr["members"][0] = serde_json::json!(["duskweave", 10, h]);
+    assert!(parse_and_validate(member_arr.to_string().as_bytes(), false).is_err());
+
+    let top_array = serde_json::json!([
+        4,
+        "0041",
+        "LIVE",
+        "autonomous-https-genai-live-v1",
+        "linux/arm64",
+        RELEASE_BASELINE_COMMIT,
+        RELEASE_BASELINE_TREE,
+        c1,
+        c2,
+        c1,
+        c2,
+        "dw-public:r1",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "curl-cacert-2026-11-05",
+        PUBLIC_ROOT_SHA256,
+        PUBLIC_ROOT_SIZE,
+        118,
+        false,
+        base["members"]
+    ]);
+    assert!(parse_and_validate(top_array.to_string().as_bytes(), false).is_err());
+}
+
+#[test]
+fn package_returns_incomplete_when_genai_dir_lost_after_preflight() {
+    let ws = TempWorkspace::new("genai-loss");
+    let f = setup_repo_and_artifacts(&ws.0);
+    let pkg = ws.0.join("b-genai-loss");
+    let genai_src = f.src.join("third_party/genai");
+    let err = with_read_seam(
+        move |stage, _| {
+            if stage == ReadSeamStage::OutputDirsCreated {
+                let _ = fs::remove_dir_all(&genai_src);
+            }
+        },
+        || package_release(&make_req(&f, &pkg), &base_opts(&f, &ws.0)).unwrap_err(),
+    );
+    assert_eq!(err.status.as_str(), "INCOMPLETE");
+    assert_eq!(err.reason, "protected_dir_open_failed");
+    assert!(pkg.exists() && !pkg.join("release-descriptor.json").exists());
+}
+
+#[test]
+fn custody_read_seams_reject_mode_and_same_length_mutations_by_phase() {
+    let ws = TempWorkspace::new("read-seams");
+    let f = setup_repo_and_artifacts(&ws.0);
+    let opts = base_opts(&f, &ws.0);
+
+    // 1. Preflight mode change on cacert -> REFUSED, no output dir created.
+    let pem = f.src.join("boundary/trust/cacert-2026-11-05.pem");
+    let pem_c = pem.clone();
+    let p_pre = ws.0.join("b-pre-mode");
+    let err = with_read_seam(
+        move |stage, leaf| {
+            if stage == ReadSeamStage::FirstChunkRead && leaf == "cacert-2026-11-05.pem" {
+                let _ = fs::set_permissions(&pem_c, fs::Permissions::from_mode(0o666));
+            }
+        },
+        || package_release(&make_req(&f, &p_pre), &opts).unwrap_err(),
+    );
+    assert_eq!(err.status.as_str(), "REFUSED");
+    assert!(!p_pre.exists());
+    fs::set_permissions(&pem, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 2. Write-phase ELF header same-length mutation after ELF check -> INCOMPLETE.
+    let bin = f.art.join("duskweave");
+    let bin_c = bin.clone();
+    let p_hdr = ws.0.join("b-elf-mut");
+    let mut created_once = false;
+    let err = with_read_seam(
+        move |stage, leaf| {
+            if stage == ReadSeamStage::OutputDirsCreated {
+                created_once = true;
+            } else if created_once && stage == ReadSeamStage::ElfChecked && leaf == "duskweave" {
+                overwrite_same_len_bump_mtime(&bin_c, b'X');
+            }
+        },
+        || package_release(&make_req(&f, &p_hdr), &opts).unwrap_err(),
+    );
+    assert_eq!(err.status.as_str(), "INCOMPLETE");
+    assert!(!p_hdr.join("release-descriptor.json").exists());
+
+    // 3. Verify-phase same-length byte change after first chunk -> REFUSED.
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&bin, synthetic_elf_aarch64(b"duskweave")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let p_ok = ws.0.join("b-ok-verify");
+    let prep = package_release(&make_req(&f, &p_ok), &opts).unwrap();
+    let pins = ExpectedVerifyPins {
+        expected_descriptor_sha256: &prep.descriptor_sha256,
+        expected_commit: &f.head_commit,
+        expected_tree: &f.head_tree,
+        expected_driver_commit: &f.head_commit,
+        expected_driver_tree: &f.head_tree,
+        expected_image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    let pkg_pem = p_ok.join("cacert-2026-11-05.pem");
+    let err = with_read_seam(
+        move |stage, leaf| {
+            if stage == ReadSeamStage::FirstChunkRead && leaf == "cacert-2026-11-05.pem" {
+                overwrite_same_len_bump_mtime(&pkg_pem, b'Z');
+                let _ = fs::set_permissions(&pkg_pem, fs::Permissions::from_mode(0o444));
+            }
+        },
+        || verify_release(&p_ok, &pins, None, Some(&ws.0), false).unwrap_err(),
+    );
+    assert_eq!(err.status.as_str(), "REFUSED");
 }
 
 #[test]
@@ -348,15 +377,25 @@ fn custody_faults_and_symlink_or_cargo_rejections() {
     assert!(pkg_err(&f, &ws.0, "bundle-sym", &opts).starts_with("protected_open_failed:"));
 }
 
-fn pkg_err(f: &RepoFixture, ws: &Path, leaf: &str, opts: &PackageOptions<'_>) -> String {
-    let p = ws.join(leaf);
-    package_release(&make_req(f, &p), opts).unwrap_err().reason
-}
+fn verify_bad_elf_and_links(f: &RepoFixture, ws: &Path, opts: &PackageOptions<'_>) {
+    let mut bad_elf = synthetic_elf_aarch64(b"x");
+    bad_elf[18] = 62;
+    let dpath = f.art.join("duskweave");
+    fs::set_permissions(&dpath, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&dpath, &bad_elf).unwrap();
+    fs::set_permissions(&dpath, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(pkg_err(f, ws, "b-arch", opts).starts_with("elf_arch_not_aarch64:"));
 
-fn ver_err(p: &Path, pins: &ExpectedVerifyPins<'_>, uids: Option<&[u32]>, stop: &Path) -> String {
-    verify_release(p, pins, uids, Some(stop), true)
-        .unwrap_err()
-        .reason
+    let link_target = ws.join("hl-src");
+    fs::write(&link_target, synthetic_elf_aarch64(b"hl")).unwrap();
+    fs::remove_file(&dpath).unwrap();
+    fs::hard_link(&link_target, &dpath).unwrap();
+    assert!(pkg_err(f, ws, "b-hl", opts).starts_with("unsafe_regular_file:"));
+
+    fs::remove_file(&dpath).unwrap();
+    fs::write(&dpath, synthetic_elf_aarch64(b"ok")).unwrap();
+    fs::set_permissions(&dpath, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(pkg_err(f, ws, "b-mode", opts).starts_with("unprotected_file_owner_or_mode:"));
 }
 
 #[test]
@@ -422,60 +461,7 @@ fn custody_short_write_dir_fsync_wrong_uid_mode_hardlink_elf_and_inventory_refus
     );
     fs::remove_file(p_ok.join("extra")).unwrap();
 
-    let mut bad_elf = synthetic_elf_aarch64(b"x");
-    bad_elf[18] = 62;
-    let dpath = f.art.join("duskweave");
-    fs::set_permissions(&dpath, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::write(&dpath, &bad_elf).unwrap();
-    fs::set_permissions(&dpath, fs::Permissions::from_mode(0o555)).unwrap();
-    assert!(pkg_err(&f, &ws.0, "b-arch", &opts).starts_with("elf_arch_not_aarch64:"));
-
-    let link_target = ws.0.join("hl-src");
-    fs::write(&link_target, synthetic_elf_aarch64(b"hl")).unwrap();
-    fs::remove_file(&dpath).unwrap();
-    fs::hard_link(&link_target, &dpath).unwrap();
-    assert!(pkg_err(&f, &ws.0, "b-hl", &opts).starts_with("unsafe_regular_file:"));
-
-    fs::remove_file(&dpath).unwrap();
-    fs::write(&dpath, synthetic_elf_aarch64(b"ok")).unwrap();
-    fs::set_permissions(&dpath, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(pkg_err(&f, &ws.0, "b-mode", &opts).starts_with("unprotected_file_owner_or_mode:"));
-}
-
-#[test]
-fn source_gate_rejects_dirty_untracked_drift_root_build_and_mutants_edit() {
-    let ws = TempWorkspace::new("source");
-    let mut f = setup_repo_and_artifacts(&ws.0);
-    fs::write(
-        f.src.join("src/bin/dw-qualify/public_release.rs"),
-        "// dirty\n",
-    )
-    .unwrap();
-    assert_eq!(
-        pkg_err(&f, &ws.0, "b1", &base_opts(&f, &ws.0)),
-        "dirty_source_worktree"
-    );
-    git_run(
-        &f.src,
-        &["checkout", "--", "src/bin/dw-qualify/public_release.rs"],
-    );
-
-    fs::write(f.src.join("src/untracked.rs"), "// u\n").unwrap();
-    assert_eq!(
-        pkg_err(&f, &ws.0, "b2", &base_opts(&f, &ws.0)),
-        "dirty_source_worktree"
-    );
-    fs::remove_file(f.src.join("src/untracked.rs")).unwrap();
-
-    fs::write(f.src.join("build.rs"), "fn main() {}\n").unwrap();
-    git_run(&f.src, &["add", "build.rs"]);
-    git_run(&f.src, &["commit", "-q", "-m", "root build"]);
-    f.head_commit = git_run(&f.src, &["rev-parse", "HEAD"]);
-    f.head_tree = git_run(&f.src, &["rev-parse", "HEAD^{tree}"]);
-    assert_eq!(
-        pkg_err(&f, &ws.0, "b3", &base_opts(&f, &ws.0)),
-        "unexpected_root_build_rs"
-    );
+    verify_bad_elf_and_links(&f, &ws.0, &opts);
 }
 
 #[test]
