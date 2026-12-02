@@ -1,5 +1,7 @@
 use super::*;
-use duskweave::m1_inference_profile::LIVE_RUN_PROFILE;
+use duskweave::m1_inference_profile::{
+    HTTPS_LAB_RUN_PROFILE, HTTPS_PUBLIC_RUN_PROFILE, LIVE_RUN_PROFILE,
+};
 use std::process::Command;
 
 fn clean_render_command(root: &str) -> Command {
@@ -250,4 +252,114 @@ fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("dw-cand-bind-{prefix}-{}", id.trim()));
     std::fs::create_dir_all(&path).unwrap();
     path
+}
+
+fn public_manifest_json(purpose: &str, profile: &str, resolver: &str) -> String {
+    format!(
+        r#"{{
+            "qualification_ref": "00000000-0000-0000-0000-000000000051",
+            "purpose": "{purpose}",
+            "run_profile": "{profile}",
+            "release_sha256": "{h}",
+            "launcher_sha256": "{h}",
+            "capture_sha256": "{h}",
+            "exporter_sha256": "{h}",
+            "image_digest": "sha256:{h}",
+            "boot_id": "00000000-0000-0000-0000-000000000061",
+            "resolver_ipv4": "{resolver}",
+            "valid_from_ms": 1000,
+            "valid_until_ms": 2000000000000,
+            "core_uid": 1001
+        }}"#,
+        h = "a".repeat(64)
+    )
+}
+
+#[test]
+fn public_https_manifest_validates_and_enforces_custody_and_mismatch_controls() {
+    let ok_json = public_manifest_json("LIVE", HTTPS_PUBLIC_RUN_PROFILE, "1.1.1.1");
+    let ok_q = parse_manifest(ok_json.as_bytes()).expect("parse public LIVE manifest");
+    ok_q.manifest
+        .validate()
+        .expect("closed public LIVE manifest must validate");
+
+    let dir = tempfile_dir("pub-custody");
+    with_test_env(dir.join("deployment.json"), dir.clone(), || {
+        assert_eq!(verify_image_entries(), 0);
+        // Valid public manifest advances past validate() into verify_image() and fails on absent artifacts.
+        assert_eq!(
+            acquisition(&ok_q).unwrap_err(),
+            Fail::Config("live_host_unqualified")
+        );
+        assert_eq!(
+            verify_image_entries(),
+            1,
+            "valid public manifest must reach verify_image before failing on absent binaries"
+        );
+
+        // Simulated root binaries with untrusted/mismatched digest fail before Docker.
+        let cap = dir.join("dw-dns-capture");
+        let exp = dir.join("dw-dns-exporter");
+        std::fs::write(&cap, b"cap").unwrap();
+        std::fs::write(&exp, b"exp").unwrap();
+        let _map = crate::custody::tests::install_fixture_map();
+        crate::custody::tests::simulate_root_file(&cap);
+        crate::custody::tests::simulate_root_file(&exp);
+        assert_eq!(
+            acquisition(&ok_q).unwrap_err(),
+            Fail::Config("live_host_unqualified")
+        );
+        assert_eq!(verify_image_entries(), 2);
+
+        // Non-root custody fails even if file digests match manifest.
+        let cap_sha = digest(File::open(&cap).unwrap()).unwrap();
+        let exp_sha = digest(File::open(&exp).unwrap()).unwrap();
+        let mut matched = parse_manifest(ok_json.as_bytes()).unwrap();
+        matched.manifest.capture_sha256 = cap_sha;
+        matched.manifest.exporter_sha256 = exp_sha;
+        let untrusted = dir.join("untrusted-exp");
+        std::fs::write(&untrusted, b"exp").unwrap();
+        std::fs::rename(&untrusted, &exp).unwrap();
+        assert_eq!(
+            acquisition(&matched).unwrap_err(),
+            Fail::Config("live_host_unqualified")
+        );
+        assert_eq!(verify_image_entries(), 3);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Mismatched purpose, LAB resolver, wrong profile, expired window, unknown field stay refused.
+    for (bad, expected) in [
+        (
+            public_manifest_json("HTTPS_LOOP_LAB", HTTPS_PUBLIC_RUN_PROFILE, "1.1.1.1"),
+            Fail::Config("live_host_unqualified"),
+        ),
+        (
+            public_manifest_json("LIVE", HTTPS_PUBLIC_RUN_PROFILE, "192.0.2.53"),
+            Fail::Input("inference_live_binding_refused"),
+        ),
+        (
+            public_manifest_json("LIVE", HTTPS_LAB_RUN_PROFILE, "1.1.1.1"),
+            Fail::Input("inference_live_binding_refused"),
+        ),
+    ] {
+        if let Ok(q) = parse_manifest(bad.as_bytes()) {
+            assert_eq!(q.manifest.validate().unwrap_err(), expected);
+        }
+    }
+    let mut expired = parse_manifest(ok_json.as_bytes()).unwrap().manifest;
+    expired.valid_until_ms = 100;
+    assert_eq!(
+        expired.validate().unwrap_err(),
+        Fail::Config("live_host_unqualified")
+    );
+    let mut extra: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+    extra
+        .as_object_mut()
+        .unwrap()
+        .insert("ca_override".into(), serde_json::json!("/tmp/evil.pem"));
+    assert_eq!(
+        parse_manifest(&serde_json::to_vec(&extra).unwrap()).err(),
+        Some(Fail::Config("live_host_unqualified"))
+    );
 }

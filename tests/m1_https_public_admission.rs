@@ -7,6 +7,11 @@ mod fixture;
 mod https_support;
 #[path = "support/m1_https_lab.rs"]
 mod lab_support;
+#[cfg(target_os = "linux")]
+#[path = "support/m1_public_https_pair.rs"]
+mod public_pair;
+#[path = "support/m1_public_https_process.rs"]
+mod public_process;
 #[path = "support/m1_run.rs"]
 mod run_support;
 #[path = "support/m1_terrain_context.rs"]
@@ -34,6 +39,9 @@ mod public_head_protocol;
 mod public_head_source;
 #[path = "m1_https_public_admission/public_head_upgrade.rs"]
 mod public_head_upgrade;
+#[cfg(target_os = "linux")]
+#[path = "m1_https_public_admission/public_head_worker.rs"]
+mod public_head_worker;
 #[path = "m1_https_public_admission/upgrade.rs"]
 mod upgrade;
 #[path = "m1_https_public_admission/window.rs"]

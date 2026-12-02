@@ -18,9 +18,20 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
 
+#[path = "support/m1_public_https_process.rs"]
+mod public_process;
+
+#[cfg(target_os = "linux")]
+#[path = "support/m1_public_https_pair.rs"]
+mod public_pair;
+
 #[cfg(target_os = "linux")]
 #[path = "m1_https_public_worker/process_pair.rs"]
 mod process_pair;
+
+#[cfg(target_os = "linux")]
+#[path = "m1_https_public_worker/process_pair/subprocess/tests.rs"]
+mod subprocess_tests;
 
 pub(crate) fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)

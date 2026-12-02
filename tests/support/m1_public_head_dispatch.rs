@@ -244,10 +244,6 @@ fn public_head_mode_predicate_and_router_accept_or_reject_expected_tuples() {
 
     rec.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
     assert!(matches!(live_loop_mode(&rec), Ok(LiveLoopMode::Public)));
-    assert_eq!(
-        production_head_controller(LiveLoopMode::Public)(Uuid::nil(), 1),
-        Err(Fail::State("live_effect_refused"))
-    );
 
     rec.request.execution_mode = "controlled_fixture".into();
     assert_eq!(
@@ -365,28 +361,42 @@ fn assert_blocks_stale_refresh(admin: &mut Client) {
     let _ = runs_ref.stop(pub_ref.request.run_id);
 }
 
-fn assert_public_not_needed_head_refused_before_reserve(admin: &mut Client) {
+fn assert_public_not_needed_head_routes_to_real_controller(admin: &mut Client) {
     let (mut pub_head, mut runs_head) = prepare_step2(120, "none");
     assert!(matches!(
         runs_head.https_refresh_decision(pub_head.request.run_id, 2),
         Ok(RefreshDecision::NotNeeded)
     ));
     pub_head.request.run_profile = HTTPS_PUBLIC_RUN_PROFILE.into();
-    acquire(&pub_head, RunPhase::AcquisitionTwo)
-        .expect("public NotNeeded HEAD must block cleanly before reserve or launcher");
-    let step2_sessions: i64 = admin
+    let err = acquire(&pub_head, RunPhase::AcquisitionTwo).expect_err(
+        "public NotNeeded HEAD must enter real controller and fail closed without host root",
+    );
+    assert!(
+        matches!(
+            err,
+            Fail::State("live_stop_ingress_unavailable")
+                | Fail::Config("live_host_unavailable" | "live_host_platform_unqualified")
+        ),
+        "unexpected host boundary error: {err:?}"
+    );
+    let row = admin
         .query_one(
-            "SELECT count(*) FROM execution.live_effect_sessions WHERE run_id=$1 AND step_index=2",
+            "SELECT s.attempt, c.possibly_started \
+             FROM execution.live_effect_sessions s \
+             JOIN execution.live_effect_control c USING (attempt) \
+             WHERE s.run_id=$1 AND s.step_index=2",
             &[&pub_head.request.run_id],
         )
-        .unwrap()
-        .get(0);
-    assert_eq!(step2_sessions, 0);
+        .expect("real controller must reserve step 2 session");
+    let att: Uuid = row.get(0);
+    assert!(
+        !row.get::<_, bool>(1),
+        "host boundary failure must precede may_start"
+    );
     let st2 = runs_head.https_step(pub_head.request.run_id, 2).unwrap();
-    assert_eq!(st2.head_outcome.as_deref(), Some("blocked"));
-    assert_eq!(st2.disposition.as_deref(), Some("live_effect_refused"));
-    assert_ne!(st2.status, "unknown");
-    assert!(st2.head_attempt_id.is_none());
+    assert_eq!(st2.head_attempt_id, Some(att));
+    assert_eq!(st2.status, "unknown");
+    assert_eq!(st2.head_outcome.as_deref(), Some("unknown"));
     let _ = runs_head.stop(pub_head.request.run_id);
 }
 
@@ -477,6 +487,6 @@ fn public_mode_refuses_dns_and_refresh_before_callbacks() {
     let mut admin = pg_admin();
     assert_refuses_initial_dns(&mut admin);
     assert_blocks_stale_refresh(&mut admin);
-    assert_public_not_needed_head_refused_before_reserve(&mut admin);
+    assert_public_not_needed_head_routes_to_real_controller(&mut admin);
     super::public_head_failure_tests::run_pg_failure_cases(&mut admin);
 }

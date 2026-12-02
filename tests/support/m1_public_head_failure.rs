@@ -1,8 +1,6 @@
 use super::public_head_tests::{now_ms, pg};
 use super::tests::{prepare_step2, seed_run};
-use super::{
-    LiveLoopMode, LiveOps, acquire_with, is_head_blockable_refusal, production_head_controller,
-};
+use super::{LiveOps, acquire_with, is_head_blockable_refusal};
 use duskweave::m1_effect_control::authority::RestrictedWithdrawal;
 use duskweave::m1_effect_control::https::{HttpsBoundary, HttpsEvent, acquire_with_clock};
 use duskweave::m1_effect_session::attempt::{HttpsAttemptSession, HttpsAttemptStore};
@@ -422,15 +420,11 @@ fn assert_disposal_and_close_uncertainty(admin: &mut Client) {
 }
 
 #[test]
-fn failure_refusal_predicates_and_public_controller_match_contract() {
+fn failure_refusal_predicates_match_contract() {
     assert!(is_head_blockable_refusal("live_effect_refused"));
     assert!(is_head_blockable_refusal("live_effect_release_refused"));
     assert!(!is_head_blockable_refusal("https_ipc_failure"));
     assert!(!is_head_blockable_refusal("live_effect_deadline"));
-    assert_eq!(
-        production_head_controller(LiveLoopMode::Public)(Uuid::nil(), 1),
-        Err(Fail::State("live_effect_refused"))
-    );
     let _ = seed_run;
 }
 

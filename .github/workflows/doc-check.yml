@@ -593,6 +593,22 @@ jobs:
             --report "$RUNNER_TEMP/dw-evidence/https-lab" --session
           python3 -c 'import json,pathlib,sys; r=pathlib.Path(sys.argv[1]); bad=[l for l in ("https-lab","https-loop-live-unit") if (lambda d: d.get("status")!="completed" or d.get("exit")!=0 or d.get("child_exit")!=0)(json.loads((r/f"{l}.result.json").read_text()))]; assert not bad, f"https-lab failed: {bad}"' "$RUNNER_TEMP/dw-evidence/https-lab"
 
+      - name: Setup pinned Go 1.27.3 for public HTTPS worker pair
+        if: >-
+          (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2) ||
+          (needs.changes.outputs.rust_workers != '4' && matrix.worker == 0)
+        run: |
+          set -euo pipefail
+          if [ ! -x "$RUNNER_TEMP/dw-go-1.27.3/bin/go" ]; then
+            archive="$RUNNER_TEMP/go1.27.3.linux-amd64.tar.gz"
+            curl --fail --silent --show-error --location --max-time 180 https://go.dev/dl/go1.27.3.linux-amd64.tar.gz -o "$archive"
+            printf '65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  %s\n' "$archive" | sha256sum --check
+            mkdir -p "$RUNNER_TEMP/dw-go-1.27.3"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/dw-go-1.27.3" --strip-components=1
+          fi
+          mkdir -p "$RUNNER_TEMP/dw-public-https-go-work"
+          "$RUNNER_TEMP/dw-go-1.27.3/bin/go" version
+
       - name: Public HTTPS admission PostgreSQL 0040/0041 + upgrade matrix
         if: >-
           (needs.changes.outputs.rust_workers == '4' && matrix.worker == 2) ||
@@ -600,6 +616,8 @@ jobs:
         env:
           DW_TEST_ADMIN_DATABASE_URL: postgres://postgres:${{ env.ADMIN_PW }}@127.0.0.1:5432/dw_test
           DW_TEST_FIXTURE_SUPERVISOR: ${{ github.workspace }}/ci-shards/dw-fixture-supervisor
+          DW_TEST_PUBLIC_HTTPS_GO: ${{ runner.temp }}/dw-go-1.27.3/bin/go
+          DW_TEST_PUBLIC_HTTPS_WORK_ROOT: ${{ runner.temp }}/dw-public-https-go-work
           LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-cov-target/w${{ matrix.worker }}-%p-%12m.profraw
         run: |
           set -euo pipefail

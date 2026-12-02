@@ -7,6 +7,7 @@ use duskweave::m1_dns::DnsRequest;
 use duskweave::m1_effect_control::{HostChannel, HostCommand, HostReply};
 use duskweave::m1_https::ipc::{HttpsIpcRequest, HttpsPhase};
 use duskweave::m1_inference_permission::LiveBinding;
+use duskweave::m1_inference_profile::HTTPS_PUBLIC_RUN_PROFILE;
 use duskweave::{Fail, Res};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -84,21 +85,19 @@ fn release(
     })?;
     Ok(deadline)
 }
-pub(super) fn dispatch(socket: UnixStream, qualified: &Qualified) -> Res<()> {
-    let mut channel = HostChannel::new(socket);
-    let command = channel.command()?;
+fn stop_reply(command: &HostCommand) -> Option<HostReply> {
     match command {
         HostCommand::Stop {
             engagement_id,
             campaign_id,
             generation,
-        } => channel.send_reply(&HostReply::Stopped {
-            disposal_confirmed: super::attempt::stop(engagement_id, campaign_id, generation),
+        } => Some(HostReply::Stopped {
+            disposal_confirmed: super::attempt::stop(*engagement_id, *campaign_id, *generation),
         }),
         HostCommand::StopRun { run_id } => {
-            let (stop_latched, disposal_confirmed) = super::attempt::stop_run(run_id);
-            channel.send_reply(&HostReply::RunStopped {
-                run_id,
+            let (stop_latched, disposal_confirmed) = super::attempt::stop_run(*run_id);
+            Some(HostReply::RunStopped {
+                run_id: *run_id,
                 stop_latched,
                 disposal_confirmed,
             })
@@ -108,19 +107,47 @@ pub(super) fn dispatch(socket: UnixStream, qualified: &Qualified) -> Res<()> {
             campaign_id,
         } => {
             let (stop_latched, disposal_confirmed) =
-                super::attempt::stop_campaign(engagement_id, campaign_id);
-            channel.send_reply(&HostReply::CampaignStopped {
-                engagement_id,
-                campaign_id,
+                super::attempt::stop_campaign(*engagement_id, *campaign_id);
+            Some(HostReply::CampaignStopped {
+                engagement_id: *engagement_id,
+                campaign_id: *campaign_id,
                 stop_latched,
                 disposal_confirmed,
             })
         }
+        _ => None,
+    }
+}
+fn is_public_dns_open(qualified: &Qualified, command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::Open { request, .. }
+            if qualified.manifest.run_profile == HTTPS_PUBLIC_RUN_PROFILE
+                || request.run_profile == HTTPS_PUBLIC_RUN_PROFILE
+    )
+}
+fn dispatch_acquisition(
+    channel: &mut HostChannel<UnixStream>,
+    qualified: &Qualified,
+    command: HostCommand,
+) -> Res<()> {
+    if is_public_dns_open(qualified, &command) {
+        return channel.send_reply(&HostReply::Refused);
+    }
+    match command {
         HostCommand::Qualify { .. } | HostCommand::Open { .. } | HostCommand::OpenHttps { .. } => {
-            acquisition(&mut channel, qualified, command)
+            acquisition(channel, qualified, command)
         }
         _ => channel.send_reply(&HostReply::Refused),
     }
+}
+pub(super) fn dispatch(socket: UnixStream, qualified: &Qualified) -> Res<()> {
+    let mut channel = HostChannel::new(socket);
+    let command = channel.command()?;
+    if let Some(reply) = stop_reply(&command) {
+        return channel.send_reply(&reply);
+    }
+    dispatch_acquisition(&mut channel, qualified, command)
 }
 fn qualify_reply(qualified: &Qualified, binding: &LiveBinding, run_profile: &str) -> HostReply {
     let manifest = &qualified.manifest;
@@ -174,7 +201,7 @@ fn open_https(
     q: &HttpsIpcRequest,
     peer: &UnixStream,
 ) -> Res<()> {
-    if !manifest.matches(&binding_of_https(q), &q.run_profile) {
+    if run != q.run_id || !manifest.matches(&binding_of_https(q), &q.run_profile) {
         return Err(Fail::Config("live_host_unqualified"));
     }
     let session = super::attempt::https::open(run, q)?;
@@ -240,3 +267,7 @@ fn release_https(
 #[cfg(test)]
 #[path = "../../../tests/m1_live_dns/units/launcher_control.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/m1_live_dns/units/launcher_public_control.rs"]
+mod public_tests;

@@ -61,11 +61,11 @@ fn live_loop_mode(run: &RunRecord) -> Res<LiveLoopMode> {
 }
 
 pub(super) fn acquire(run: &RunRecord, phase: RunPhase) -> Res<()> {
-    let mode = live_loop_mode(run)?;
+    let _mode = live_loop_mode(run)?;
     let mut broker = PgRunStore::new(m1_reasoning_cli::broker_connection()?);
     let (mut dns, mut head, mut d_dns, mut d_head) = (
         run_dns_controller,
-        production_head_controller(mode),
+        run_head_controller,
         deliver_dns,
         deliver_https_step,
     );
@@ -76,17 +76,6 @@ pub(super) fn acquire(run: &RunRecord, phase: RunPhase) -> Res<()> {
         deliver_head: &mut d_head,
     };
     acquire_with(&mut broker, run, phase, &mut ops)
-}
-
-fn production_head_controller(mode: LiveLoopMode) -> fn(Uuid, u32) -> Res<()> {
-    match mode {
-        LiveLoopMode::Lab => run_head_controller,
-        LiveLoopMode::Public => refuse_public_head,
-    }
-}
-
-fn refuse_public_head(_run_id: Uuid, _step: u32) -> Res<()> {
-    Err(Fail::State("live_effect_refused"))
 }
 
 pub(super) fn acquire_with(

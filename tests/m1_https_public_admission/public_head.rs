@@ -215,6 +215,8 @@ fn public_head_application_lineage_consumes_feedback() {
         "connection_failed",
     );
     assert_outcome_lineage_episode(&mut a, HttpsOutcome::HeadResponse, 200, "head_response");
+    #[cfg(target_os = "linux")]
+    crate::public_head_worker::assert_actual_worker_lineage_and_failure_controls(&mut a);
 }
 
 fn assert_result_substitution_and_attempt_bounds(a: &mut Client) {

@@ -489,7 +489,7 @@ fn https_protocol_episode(fault: crate::relay::https::tests::HttpsFault) {
     let (req, dl) = (q.clone(), q.deadline_at_ms);
     let client = std::thread::spawn(move || https_client_exchange(peer, &req, dl, fault));
     let peer_ref = host.peer().unwrap();
-    let out = open_https(&mut host, &qd.manifest, Uuid::new_v4(), &q, &peer_ref);
+    let out = open_https(&mut host, &qd.manifest, q.run_id, &q, &peer_ref);
     assert_eq!(out.is_ok(), fault == HttpsFault::None, "{fault:?}: {out:?}");
     drop((host, peer_ref));
     client.join().unwrap();
