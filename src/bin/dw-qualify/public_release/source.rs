@@ -263,7 +263,7 @@ fn check_clean_git_worktree(source_root: &Path) -> Result<(), ReleaseError> {
     if !status.is_empty() {
         return Err(ReleaseError::refused("dirty_source_worktree"));
     }
-    let tracked = run_git_bytes(source_root, &["ls-files", "--sparse", "-v", "-z"])?;
+    let tracked = run_git_bytes(source_root, &["ls-files", "-v", "-z"])?;
     check_tracked_index_flags(&tracked)?;
     let mut ignored_args = vec![
         "ls-files",
