@@ -56,6 +56,37 @@ fn prepare_refuses_wrong_euid_when_required() {
 }
 
 #[test]
+fn deployment_cli_dispatch_maps_all_status_exit_codes() {
+    use super::input::DeployError;
+    use std::process::ExitCode;
+    assert_eq!(
+        super::emit_deploy_error(&DeployError::refused("r")),
+        ExitCode::from(2)
+    );
+    assert_eq!(
+        super::emit_deploy_error(&DeployError::incomplete("i")),
+        ExitCode::from(3)
+    );
+    assert_eq!(
+        super::emit_deploy_error(&DeployError::unknown("u")),
+        ExitCode::from(4)
+    );
+    assert_eq!(
+        super::emit_deploy_error(&DeployError::blocked("b")),
+        ExitCode::from(5)
+    );
+    let ws = TestWorkspace::create("cli_disp", false, false);
+    test_hooks::set_env(Some(ws.deploy_env(false)));
+    assert_eq!(super::run_prepare_cli(&[]), ExitCode::from(2));
+    assert_eq!(super::run_reconcile_cli(&[]), ExitCode::from(2));
+    assert_eq!(
+        super::run_internal_probe_cli(&["--unexpected"]),
+        ExitCode::from(2)
+    );
+    test_hooks::set_env(None);
+}
+
+#[test]
 fn host_sinks_refuses_tampered_sudoers_without_visudo() {
     let ws = TestWorkspace::create("sudo", false, false);
     let env = ws.deploy_env(false);

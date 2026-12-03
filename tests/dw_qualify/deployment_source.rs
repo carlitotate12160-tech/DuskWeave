@@ -112,3 +112,113 @@ fn package_loader_rejects_descriptor_swap_between_verify_and_second_read() {
     assert_eq!(err.status, DeployStatus::Refused);
     assert_eq!(err.reason, "descriptor_sha256_mismatch");
 }
+
+#[test]
+fn operator_source_rejects_bad_pins_non_git_root_sha_mismatch_and_outside_self_exe() {
+    use super::super::super::descriptor::RELEASE_BASELINE_COMMIT;
+
+    let ws = TestWorkspace::create("srcpin", false, false);
+    let uid = geteuid().as_raw();
+    let bad_cases = [
+        (
+            OperatorPins {
+                operator_commit: "bad",
+                operator_tree: &ws.op_tree,
+                operator_sha256: &ws.op_sha256,
+            },
+            "operator_commit_invalid",
+        ),
+        (
+            OperatorPins {
+                operator_commit: &ws.op_commit,
+                operator_tree: "bad",
+                operator_sha256: &ws.op_sha256,
+            },
+            "operator_tree_invalid",
+        ),
+        (
+            OperatorPins {
+                operator_commit: &ws.op_commit,
+                operator_tree: &ws.op_tree,
+                operator_sha256: "bad",
+            },
+            "operator_sha256_invalid",
+        ),
+        (
+            OperatorPins {
+                operator_commit: &ws.op_commit,
+                operator_tree: &ws.op_commit,
+                operator_sha256: &ws.op_sha256,
+            },
+            "operator_commit_tree_swap",
+        ),
+        (
+            OperatorPins {
+                operator_commit: RELEASE_BASELINE_COMMIT,
+                operator_tree: &ws.op_tree,
+                operator_sha256: &ws.op_sha256,
+            },
+            "operator_baseline_identity_reused",
+        ),
+    ];
+    for (pins, expected) in bad_cases {
+        let err = verify_operator_source(
+            &ws.op_dir,
+            &pins,
+            &[uid],
+            &[uid],
+            &ws.root,
+            Some(&ws.op_baseline_commit),
+            Some(&ws.op_exe),
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, expected);
+    }
+
+    let valid_pins = OperatorPins {
+        operator_commit: &ws.op_commit,
+        operator_tree: &ws.op_tree,
+        operator_sha256: &ws.op_sha256,
+    };
+    let non_git = verify_operator_source(
+        &ws.op_dir.join(".git"),
+        &valid_pins,
+        &[uid],
+        &[uid],
+        &ws.root,
+        Some(&ws.op_baseline_commit),
+        Some(&ws.op_exe),
+    )
+    .unwrap_err();
+    assert_eq!(non_git.reason, "operator_source_not_git_worktree");
+
+    let wrong_sha = "0".repeat(64);
+    let sha_pins = OperatorPins {
+        operator_commit: &ws.op_commit,
+        operator_tree: &ws.op_tree,
+        operator_sha256: &wrong_sha,
+    };
+    let sha_err = verify_operator_source(
+        &ws.op_dir,
+        &sha_pins,
+        &[uid],
+        &[uid],
+        &ws.root,
+        Some(&ws.op_baseline_commit),
+        Some(&ws.op_exe),
+    )
+    .unwrap_err();
+    assert_eq!(sha_err.reason, "operator_sha256_mismatch");
+
+    let self_err = verify_operator_source(
+        &ws.op_dir,
+        &valid_pins,
+        &[uid],
+        &[uid],
+        &ws.root,
+        Some(&ws.op_baseline_commit),
+        None,
+    )
+    .unwrap_err();
+    assert!(!self_err.reason.is_empty());
+}

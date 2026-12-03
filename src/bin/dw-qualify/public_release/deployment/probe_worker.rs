@@ -130,7 +130,7 @@ fn validate_probe_login(doc: &OwnerCustodyDoc, key: &str, group: &str) -> DRes<(
     )
 }
 
-fn validate_probe_request(req: &ProbeRequest) -> DRes<DeployStatus> {
+pub(super) fn validate_probe_request(req: &ProbeRequest) -> DRes<DeployStatus> {
     let err_status = parse_err_status(&req.err_status)?;
     validate_probe_header(req)?;
     for spec in &CANONICAL_ROLE_SPECS {

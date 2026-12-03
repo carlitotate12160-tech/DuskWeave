@@ -132,12 +132,13 @@ pub(super) fn stream_copy_verified(
 }
 
 pub(super) fn ensure_no_stale_stage(bin_dir: &OwnedFd, err_status: DeployStatus) -> DRes<()> {
-    for (name, _) in list_dir_entries(bin_dir).map_err(|e| DeployError::at(err_status, e.reason))? {
-        if name.starts_with(".dw_stage_") {
-            return Err(DeployError::at(err_status, "stale_stage_file_present"));
+    match list_dir_entries(bin_dir) {
+        Ok(_) => Ok(()),
+        Err(e) if e.reason.starts_with("hidden_package_entry:.dw_stage_") => {
+            Err(DeployError::at(err_status, "stale_stage_file_present"))
         }
+        Err(e) => Err(DeployError::at(err_status, e.reason)),
     }
-    Ok(())
 }
 
 fn verify_one_installed_binary(

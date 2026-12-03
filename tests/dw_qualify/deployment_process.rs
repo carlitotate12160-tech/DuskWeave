@@ -125,3 +125,158 @@ fn input_validators_and_secret_reason_redaction() {
         "operation_deadline_exceeded"
     );
 }
+
+#[test]
+fn probe_request_validation_and_frame_parser_reject_malformed_and_out_of_scope() {
+    use super::super::probe_worker::{
+        PROBE_FRAME_PREFIX, ProbeRequest, parse_and_validate_probe_frame, validate_probe_request,
+    };
+    use super::super::provision_custody::build_custody_doc;
+    use super::deployment_fixture::TestWorkspace;
+
+    let ws = TestWorkspace::create("probe_val", false, false);
+    let env = ws.deploy_env(false);
+    let base_doc = build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "ab12").unwrap();
+    let mk = |status: &str, doc| ProbeRequest {
+        qualification_ref: "11111111-1111-4111-8111-111111111111".to_owned(),
+        err_status: status.to_owned(),
+        custody: doc,
+    };
+    for st in ["REFUSED", "INCOMPLETE", "UNKNOWN", "BLOCKED"] {
+        assert!(validate_probe_request(&mk(st, base_doc.clone())).is_ok());
+    }
+    assert_eq!(
+        validate_probe_request(&mk("BOGUS", base_doc.clone()))
+            .unwrap_err()
+            .reason,
+        "probe_request_status_invalid"
+    );
+
+    let mut bad_host = base_doc.clone();
+    bad_host.pg_host = "10.0.0.1".to_owned();
+    assert_eq!(
+        validate_probe_request(&mk("REFUSED", bad_host))
+            .unwrap_err()
+            .reason,
+        "probe_request_scope_invalid"
+    );
+
+    let mut bad_dsn = base_doc.clone();
+    bad_dsn.admin_dsn = "not a dsn".to_owned();
+    assert_eq!(
+        validate_probe_request(&mk("REFUSED", bad_dsn))
+            .unwrap_err()
+            .reason,
+        "probe_request_dsn_invalid"
+    );
+
+    let mut unix_dsn = base_doc.clone();
+    unix_dsn.admin_dsn = format!(
+        "host=/tmp user={} dbname={}",
+        unix_dsn.admin_role, unix_dsn.database
+    );
+    assert_eq!(
+        validate_probe_request(&mk("REFUSED", unix_dsn))
+            .unwrap_err()
+            .reason,
+        "probe_request_dsn_scope_invalid"
+    );
+
+    let mut bad_group = base_doc.clone();
+    bad_group.logins.get_mut("core").unwrap().group = "wrong_group".to_owned();
+    assert_eq!(
+        validate_probe_request(&mk("REFUSED", bad_group))
+            .unwrap_err()
+            .reason,
+        "probe_request_login_invalid"
+    );
+
+    let mut miss_login = base_doc.clone();
+    miss_login.logins.remove("stop");
+    miss_login
+        .logins
+        .insert("extra".to_owned(), base_doc.logins["core"].clone());
+    assert_eq!(
+        validate_probe_request(&mk("REFUSED", miss_login))
+            .unwrap_err()
+            .reason,
+        "probe_request_login_missing"
+    );
+
+    assert_eq!(
+        parse_and_validate_probe_frame(&[0xff], &base_doc, DeployStatus::Refused)
+            .unwrap_err()
+            .reason,
+        "pg_probe_output_non_utf8"
+    );
+    let dup = format!("{PROBE_FRAME_PREFIX}{{}}\n{PROBE_FRAME_PREFIX}{{}}\n");
+    assert_eq!(
+        parse_and_validate_probe_frame(dup.as_bytes(), &base_doc, DeployStatus::Refused)
+            .unwrap_err()
+            .reason,
+        "pg_probe_frame_duplicate"
+    );
+    let err_frame = format!(
+        "{PROBE_FRAME_PREFIX}{{\"ok\":false,\"qualification_ref\":\"{}\",\"database\":\"{}\",\"probed_roles\":{{}},\"error_status\":\"BLOCKED\",\"error_reason\":\"custom_block\"}}\n",
+        base_doc.qualification_ref, base_doc.database
+    );
+    let perr =
+        parse_and_validate_probe_frame(err_frame.as_bytes(), &base_doc, DeployStatus::Refused)
+            .unwrap_err();
+    assert_eq!(
+        (perr.status, perr.reason.as_str()),
+        (DeployStatus::Blocked, "custom_block")
+    );
+    let wrong_id = format!(
+        "{PROBE_FRAME_PREFIX}{{\"ok\":true,\"qualification_ref\":\"other\",\"database\":\"{}\",\"probed_roles\":{{}},\"error_status\":null,\"error_reason\":null}}\n",
+        base_doc.database
+    );
+    assert_eq!(
+        parse_and_validate_probe_frame(wrong_id.as_bytes(), &base_doc, DeployStatus::Refused)
+            .unwrap_err()
+            .reason,
+        "pg_probe_identity_mismatch"
+    );
+}
+
+#[test]
+fn probe_child_rejects_bad_stdin_custody_size_json_and_scope() {
+    use super::super::probe_worker::{ProbeRequest, parse_and_validate_probe_frame};
+    use super::super::provision_custody::build_custody_doc;
+    use super::deployment_catalog::run_test_probe_child_command;
+    use super::deployment_fixture::TestWorkspace;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = OwnedTempDir::new("probe_stdin");
+    let ws = TestWorkspace::create("probe_ch", false, false);
+    let env = ws.deploy_env(false);
+    let doc = build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "ab12").unwrap();
+    let bad_req = serde_json::to_vec(&ProbeRequest {
+        qualification_ref: doc.qualification_ref.clone(),
+        err_status: "BOGUS".to_owned(),
+        custody: doc.clone(),
+    })
+    .unwrap();
+
+    let cases: [(&str, &[u8], u32, &str); 4] = [
+        ("bad_mode.json", b"{}", 0o600, "probe_stdin_custody_invalid"),
+        ("empty.json", b"", 0o400, "probe_stdin_size_invalid"),
+        ("malformed.json", b"{", 0o400, "probe_request_malformed"),
+        (
+            "bad_scope.json",
+            &bad_req,
+            0o400,
+            "probe_request_status_invalid",
+        ),
+    ];
+    for (name, bytes, mode, expected_reason) in cases {
+        let p = tmp.path().join(name);
+        fs::write(&p, bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        let file = fs::File::open(&p).unwrap();
+        let out = run_test_probe_child_command(file, None, OperationBudget::new()).unwrap();
+        let err =
+            parse_and_validate_probe_frame(&out.stdout, &doc, DeployStatus::Refused).unwrap_err();
+        assert_eq!(err.reason, expected_reason);
+    }
+}

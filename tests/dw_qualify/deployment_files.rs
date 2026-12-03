@@ -162,3 +162,78 @@ fn embedded_0041_migrations_cover_all_29_canonical_functions() {
         assert!(info.search_path.starts_with("pg_catalog"));
     }
 }
+
+#[test]
+fn install_verify_rejects_len_digest_mismatch_and_stale_stage_files() {
+    use super::super::super::descriptor::{ErrorStatus, sha256_hex};
+    use super::super::install_verify::{
+        CopySpec, ensure_no_stale_stage, stream_copy_verified, verify_installed_binaries,
+    };
+    use super::super::prepare::load_verified_package_fd;
+    use super::deployment_fixture::TestWorkspace;
+
+    let ws = TestWorkspace::create("instver", false, false);
+    let env = ws.deploy_env(false);
+    let uid = geteuid().as_raw();
+    let uids = [uid];
+    let src_dir = open_dir_nofollow(&ws.pkg_dir, &uids, &ws.root).unwrap();
+    let dst_dir = open_dir_nofollow(&ws.install_bin_dir, &uids, &ws.root).unwrap();
+    let bin_bytes = fs::read(ws.pkg_dir.join("duskweave")).unwrap();
+    let bin_sha = sha256_hex(&bin_bytes);
+
+    let len_err = stream_copy_verified(
+        &src_dir,
+        &dst_dir,
+        CopySpec {
+            src_leaf: "duskweave",
+            dst_leaf: ".dw_stage_len_test",
+            expected_sha: &bin_sha,
+            expected_len: bin_bytes.len() as u64 + 1,
+            mode: 0o555,
+            verify_elf: true,
+            err_status: ErrorStatus::Incomplete,
+        },
+        &uids,
+    )
+    .unwrap_err();
+    assert_eq!(len_err.reason, "copy_source_len_mismatch:duskweave");
+
+    let dig_err = stream_copy_verified(
+        &src_dir,
+        &dst_dir,
+        CopySpec {
+            src_leaf: "duskweave",
+            dst_leaf: ".dw_stage_dig_test",
+            expected_sha: &"0".repeat(64),
+            expected_len: bin_bytes.len() as u64,
+            mode: 0o555,
+            verify_elf: true,
+            err_status: ErrorStatus::Incomplete,
+        },
+        &uids,
+    )
+    .unwrap_err();
+    assert_eq!(dig_err.reason, "copy_digest_mismatch:duskweave");
+    let stale_err = ensure_no_stale_stage(&dst_dir, DeployStatus::Refused).unwrap_err();
+    assert_eq!(stale_err.reason, "stale_stage_file_present");
+    fs::remove_file(ws.install_bin_dir.join(".dw_stage_dig_test")).unwrap();
+
+    let pins = super::super::super::descriptor::ExpectedVerifyPins {
+        expected_descriptor_sha256: &ws.descriptor_sha256,
+        expected_commit: &ws.build_commit,
+        expected_tree: &ws.build_tree,
+        expected_driver_commit: &ws.op_commit,
+        expected_driver_tree: &ws.op_tree,
+        expected_image_digest: &ws.image_digest,
+    };
+    let (_pkg_fd, desc) = load_verified_package_fd(&ws.pkg_dir, &pins, &env).unwrap();
+    let mismatch = verify_installed_binaries(&env, &desc, DeployStatus::Refused).unwrap_err();
+    assert_eq!(mismatch.reason, "installed_digest_mismatch:duskweave");
+
+    let target_bin = ws.install_bin_dir.join("duskweave");
+    fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&target_bin, &bin_bytes[..128]).unwrap();
+    fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let size_err = verify_installed_binaries(&env, &desc, DeployStatus::Incomplete).unwrap_err();
+    assert_eq!(size_err.reason, "installed_size_mismatch:duskweave");
+}
