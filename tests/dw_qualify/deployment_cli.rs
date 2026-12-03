@@ -158,3 +158,31 @@ fn cli_reconcile_refuses_bad_digest_and_secret_env() {
         assert_eq!(reason3, "root_euid_required");
     }
 }
+
+#[test]
+fn cli_internal_pg_probe_refuses_args_secret_env_and_non_root() {
+    let (code, stdout, _) = run_bin(&["public-release", "__internal-pg-probe", "--extra"], &[]);
+    assert_eq!(code, Some(2));
+    let (status, reason) = parse_status_reason(&stdout);
+    assert_eq!(status, "REFUSED");
+    assert_eq!(reason, "internal_probe_unexpected_args");
+
+    let (code2, stdout2, stderr2) = run_bin(
+        &["public-release", "__internal-pg-probe"],
+        &[("DW_DATABASE_URL", "postgres://secret-val")],
+    );
+    assert_eq!(code2, Some(2));
+    assert!(!stdout2.contains("secret-val"));
+    assert!(!stderr2.contains("secret-val"));
+    let (status2, reason2) = parse_status_reason(&stdout2);
+    assert_eq!(status2, "REFUSED");
+    assert_eq!(reason2, "internal_probe_forbidden_env");
+
+    if rustix::process::geteuid().as_raw() != 0 {
+        let (code3, stdout3, _) = run_bin(&["public-release", "__internal-pg-probe"], &[]);
+        assert_eq!(code3, Some(2));
+        let (status3, reason3) = parse_status_reason(&stdout3);
+        assert_eq!(status3, "REFUSED");
+        assert_eq!(reason3, "root_euid_required");
+    }
+}

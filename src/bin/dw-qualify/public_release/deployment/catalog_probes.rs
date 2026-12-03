@@ -12,11 +12,16 @@ pub(super) fn connect_login(dsn: &str, role_key: &str, err_status: DeployStatus)
     let mut cfg = Config::from_str(dsn)
         .map_err(|_| DeployError::at(err_status, format!("pg_dsn_parse_failed:{role_key}")))?;
     cfg.connect_timeout(Duration::from_secs(5));
+    cfg.options("-c statement_timeout=15000 -c lock_timeout=5000");
     cfg.connect(NoTls)
         .map_err(|_| DeployError::at(err_status, format!("pg_login_connect_failed:{role_key}")))
 }
 
-fn probe_single_login(doc: &OwnerCustodyDoc, key: &str, err_status: DeployStatus) -> DRes<String> {
+pub(super) fn probe_single_login(
+    doc: &OwnerCustodyDoc,
+    key: &str,
+    err_status: DeployStatus,
+) -> DRes<String> {
     let login = doc
         .logins
         .get(key)
@@ -122,12 +127,20 @@ fn check_terrain_probe<T>(
             err_status,
         );
     }
-    if let Err(e) = res
-        && is_insufficient_priv(&e)
-    {
-        return Err(DeployError::at(err_status, "terrain_exec_denied"));
+    let Err(e) = res else {
+        return Err(DeployError::at(err_status, "terrain_probe_unexpected_ok"));
+    };
+    let Some(db) = e.as_db_error() else {
+        return Err(DeployError::at(err_status, "terrain_probe_non_db_error"));
+    };
+    if *db.code() == SqlState::RAISE_EXCEPTION && db.message() == "terrain_request_refused" {
+        return Ok(());
     }
-    Ok(())
+    let code = db.code().code();
+    Err(DeployError::at(
+        err_status,
+        format!("terrain_probe_unexpected_error:{code}"),
+    ))
 }
 
 fn run_ro_probe_tx<F>(
@@ -168,8 +181,14 @@ fn probe_one_role_acl(client: &mut Client, key: &str, err_status: DeployStatus) 
         )
     })?;
     run_ro_probe_tx(client, "terrain", err_status, |tx| {
+        if key == "terrain" {
+            tx.batch_execute(
+                "SET LOCAL transaction_isolation = 'serializable'; SET LOCAL synchronous_commit = 'on';",
+            )
+            .map_err(|_| DeployError::at(err_status, "terrain_tx_config_failed"))?;
+        }
         let res = tx.query(
-            "SELECT terrain.accept_https_observation('{}'::jsonb, repeat('0', 64), '{}'::jsonb, 1::bigint)",
+            "SELECT terrain.accept_https_observation('{}'::jsonb, repeat('0', 64), '{}'::jsonb, '00000000-0000-0000-0000-000000000000'::uuid)",
             &[],
         );
         check_terrain_probe(key, res, err_status)

@@ -9,14 +9,17 @@ use super::super::process::OperationBudget;
 use super::super::reconcile::run_reconcile;
 use super::super::test_hooks;
 use super::deployment_fixture::TestWorkspace;
-use super::deployment_image_fixture::{forward_llvm_profile, reexec_root_or_run};
+use super::deployment_harness::{
+    canonical_test_name, emit_completion_witness, run_as_root_with_witness,
+    run_fresh_phase_child_with_witness,
+};
+use super::deployment_resources::run_psql_admin_strict;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 
 #[derive(Serialize, Deserialize)]
 struct ReconcileCtx {
@@ -79,64 +82,12 @@ impl ReconcileCtx {
     }
 }
 
-fn run_fresh_reconcile_child(ctx_path: &Path, test_full_name: &str) {
-    let exe = std::env::current_exe().expect("current test exe");
-    let mut cmd = Command::new("/usr/bin/env");
-    cmd.arg("-i");
-    let path_val = std::env::var("PATH").unwrap_or_else(|_| {
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
-    });
-    cmd.arg(format!("PATH={path_val}"));
-    cmd.arg("RUST_TEST_THREADS=1");
-    cmd.arg(format!("TEST_PDC_RECONCILE_CTX={}", ctx_path.display()));
-    forward_llvm_profile(&mut cmd, "reconcile");
-    cmd.arg(&exe)
-        .args(["--exact", test_full_name, "--nocapture"]);
-    let out = cmd.output().expect("spawn fresh reconcile child");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "fresh reconcile child failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status.code()
-    );
-    assert!(
-        stdout.contains("\"CONSISTENT_UNAPPLIED\""),
-        "child reconcile output missing CONSISTENT_UNAPPLIED:\n{stdout}"
-    );
-}
-
 fn runuser_test(op: &str, path: &Path) -> bool {
     Command::new("/usr/sbin/runuser")
         .args(["-u", "nobody", "--", "/usr/bin/test", op])
         .arg(path)
         .status()
         .is_ok_and(|s| s.success())
-}
-
-fn run_psql_admin(container: &str, db: &str, sql: &str) -> String {
-    let mut child = Command::new("docker")
-        .args([
-            "exec", "-i", container, "psql", "-X", "-A", "-t", "-U", "postgres", "-d", db,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn psql");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(sql.as_bytes())
-        .expect("write sql");
-    let out = child.wait_with_output().expect("wait psql");
-    assert!(
-        out.status.success(),
-        "psql failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn check_core_isolation_and_sentinels(
@@ -212,224 +163,249 @@ fn collect_custody_secrets(custody_path: &Path) -> (Vec<String>, String) {
     (secrets, admin_role)
 }
 
-#[test]
-fn prepare_then_reconcile_end_to_end_root_docker_pg0041() {
-    let test_name = concat!(
-        module_path!(),
-        "::prepare_then_reconcile_end_to_end_root_docker_pg0041"
-    );
-    if let Ok(ctx_path) = std::env::var("TEST_PDC_RECONCILE_CTX") {
-        let raw = fs::read_to_string(&ctx_path).expect("read reconcile ctx");
-        let ctx: ReconcileCtx = serde_json::from_str(&raw).expect("parse reconcile ctx");
-        test_hooks::set_env(Some(ctx.to_env()));
-        test_hooks::set_clocks(None, None);
-        test_hooks::set_fail_stage(None);
-        let args = [
-            "reconcile-deployment",
-            "--operator-commit",
-            &ctx.op_commit,
-            "--operator-tree",
-            &ctx.op_tree,
-            "--operator-sha256",
-            &ctx.op_sha256,
-            "--expected-preparation-sha256",
-            &ctx.expected_preparation_sha256,
-        ];
-        let code = super::super::super::run(&args);
-        test_hooks::set_env(None);
-        assert_eq!(code, ExitCode::SUCCESS);
-        return;
-    }
-    if !reexec_root_or_run(test_name) {
-        return;
-    }
-    let (mut ws, baseline, _, _) = TestWorkspace::create("e2e", true);
-    let now_ms = system_now_ms().expect("clock");
-    let legacy_manifest = serde_json::json!({
-        "qualification_ref": "99999999-9999-4999-8999-999999999999",
-        "run_profile": "autonomous-dns-genai-live-v1",
-        "purpose": "LIVE",
-        "valid_from_ms": now_ms - 500_000,
-        "valid_until_ms": now_ms - 10_000
-    })
-    .to_string();
-    fs::write(&ws.active_manifest, &legacy_manifest).expect("write expired legacy");
-    fs::set_permissions(&ws.active_manifest, fs::Permissions::from_mode(0o400))
-        .expect("chmod legacy");
-    let legacy_sha = sha256_hex(legacy_manifest.as_bytes());
-
-    let env = ws.deploy_env(&baseline, false);
-    if !env.require_log_driver_none {
-        let mut strict_env = env.clone();
-        strict_env.require_log_driver_none = true;
-        assert_eq!(
-            qualify_pg_service(&strict_env, OperationBudget::new())
-                .unwrap_err()
-                .reason,
-            "pg_service_log_driver_unqualified"
-        );
-    }
-    test_hooks::set_env(Some(env.clone()));
+fn run_reconcile_child_body(ctx_path: &str, expected_scenario: &str) {
+    rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o022));
+    let raw = fs::read_to_string(ctx_path).expect("read reconcile ctx");
+    let ctx: ReconcileCtx = serde_json::from_str(&raw).expect("parse reconcile ctx");
+    test_hooks::set_env(Some(ctx.to_env()));
     test_hooks::set_clocks(None, None);
     test_hooks::set_fail_stage(None);
-
-    let arg_strings = ws.prepare_arg_strings(now_ms);
-    let mut dispatch_args = Vec::with_capacity(arg_strings.len() + 1);
-    dispatch_args.push("prepare-deployment");
-    dispatch_args.extend(arg_strings.iter().map(String::as_str));
-    let prep_code = super::super::super::run(&dispatch_args);
-    test_hooks::set_env(None);
-    assert_eq!(
-        prep_code,
-        ExitCode::SUCCESS,
-        "public_release::run prepare-deployment failed"
-    );
-
-    // Verify active manifest was never modified and backup preserves old assets
-    let after_legacy = fs::read(&ws.active_manifest).expect("read preserved legacy");
-    assert_eq!(sha256_hex(&after_legacy), legacy_sha);
-    let bak_mfst =
-        fs::read(ws.report_root.join("install-backup/deployment.json.bak")).expect("read bak mfst");
-    assert_eq!(sha256_hex(&bak_mfst), legacy_sha);
-
-    // Read generated artifacts & verify unapplied / zero-row PG state + secret sentinels
-    let intent_raw = fs::read(ws.report_root.join("preparation-intent.json")).unwrap();
-    let intent_sha = sha256_hex(&intent_raw);
-    let intent_txt = String::from_utf8(intent_raw).unwrap();
-    let receipt_txt = fs::read_to_string(ws.report_root.join("preparation-receipt.json")).unwrap();
-    let journal_txt = fs::read_to_string(ws.report_root.join("phase-journal.json")).unwrap();
-    let cand_m_txt = fs::read_to_string(ws.report_root.join("candidate-manifest.json")).unwrap();
-    let cand_row_txt = fs::read_to_string(ws.report_root.join("candidate-sql-row.json")).unwrap();
-    let env_txt = fs::read_to_string(ws.config_root.join("environment.json")).unwrap();
-
-    let _intent: PreparationIntent = serde_json::from_str(&intent_txt).unwrap();
-    let receipt: PreparationReceipt = serde_json::from_str(&receipt_txt).unwrap();
-    let journal: PhaseJournal = serde_json::from_str(&journal_txt).unwrap();
-    let cand_m: QualificationManifest = serde_json::from_str(&cand_m_txt).unwrap();
-    let cand_row: CandidateSqlRow = serde_json::from_str(&cand_row_txt).unwrap();
-    assert_eq!(receipt.status, "PREPARED_UNAPPLIED");
-    assert!(!receipt.current_qualified);
-    assert_eq!(receipt.native_qualification, "UNVERIFIED");
-    assert!(!receipt.pilot_ready);
-    assert!(!receipt.applied_manifest);
-    assert!(!receipt.applied_sql_row);
-    assert_eq!(receipt.intent_sha256, intent_sha);
-    assert_eq!(journal.status, "PREPARED_UNAPPLIED");
-    assert_eq!(cand_row.manifest_sha256, receipt.candidate_manifest_sha256);
-    assert_eq!(cand_m.purpose, "LIVE");
-    assert!(cand_m_txt.len() <= 16_384);
-    assert_eq!(receipt.probed_roles.len(), 7);
-
-    let (secrets, _admin_role) =
-        collect_custody_secrets(&ws.config_root.join("owner-custody.json"));
-    check_core_isolation_and_sentinels(
-        &ws,
-        &secrets,
-        &[
-            &intent_txt,
-            &receipt_txt,
-            &journal_txt,
-            &cand_m_txt,
-            &cand_row_txt,
-            &env_txt,
-        ],
-    );
-
-    let live_q_cnt = run_psql_admin(
-        &ws.pg_container,
-        &env.database,
-        "SELECT count(*) FROM execution.live_qualifications;",
-    );
-    assert_eq!(live_q_cnt, "0");
-
-    // Reconcile from a fresh child invocation of this root test binary via public_release::run
-    let ctx_path = ws.root.join("reconcile-ctx.json");
-    let ctx = ReconcileCtx {
-        ws_root: ws.root.clone(),
-        report_root: ws.report_root.clone(),
-        config_root: ws.config_root.clone(),
-        install_bin_dir: ws.install_bin_dir.clone(),
-        active_manifest: ws.active_manifest.clone(),
-        lock_path: ws.lock_path.clone(),
-        op_dir: ws.op_dir.clone(),
-        op_exe: ws.op_exe.clone(),
-        op_commit: ws.op_commit.clone(),
-        op_tree: ws.op_tree.clone(),
-        op_sha256: ws.op_sha256.clone(),
-        baseline_commit: baseline,
-        database: env.database.clone(),
-        role_prefix: env.role_prefix.clone(),
-        pg_container: env.pg_container.clone(),
-        require_log_driver_none: env.require_log_driver_none,
-        expected_preparation_sha256: intent_sha.clone(),
-    };
-    fs::write(&ctx_path, serde_json::to_vec(&ctx).unwrap()).unwrap();
-    fs::set_permissions(&ctx_path, fs::Permissions::from_mode(0o400)).unwrap();
-    run_fresh_reconcile_child(&ctx_path, test_name);
-
-    // Also run direct negative drift checks cleanly via run_reconcile
-    let rec_args_str = vec![
-        "--operator-commit".to_owned(),
-        ws.op_commit.clone(),
-        "--operator-tree".to_owned(),
-        ws.op_tree.clone(),
-        "--operator-sha256".to_owned(),
-        ws.op_sha256.clone(),
-        "--expected-preparation-sha256".to_owned(),
-        intent_sha,
+    let args = [
+        "reconcile-deployment",
+        "--operator-commit",
+        &ctx.op_commit,
+        "--operator-tree",
+        &ctx.op_tree,
+        "--operator-sha256",
+        &ctx.op_sha256,
+        "--expected-preparation-sha256",
+        &ctx.expected_preparation_sha256,
     ];
-    let rec_args: Vec<&str> = rec_args_str.iter().map(String::as_str).collect();
-    let rec = run_reconcile(&rec_args, &env).expect("reconcile succeeds");
-    assert_eq!(rec.status, "CONSISTENT_UNAPPLIED");
-    assert!(!rec.current_qualified);
-    assert_eq!(rec.native_qualification, "UNVERIFIED");
-    assert!(!rec.pilot_ready);
-    assert_eq!(receipt.probed_roles.len(), 7);
+    let code = super::super::super::run(&args);
+    test_hooks::set_env(None);
+    assert_eq!(code, ExitCode::SUCCESS);
+    emit_completion_witness(expected_scenario);
+}
 
-    // Drift negative checks against the prepared unapplied state:
-    // 1. Mismatched preparation sha256 -> REFUSED
-    let mut bad_rec = rec_args_str.clone();
-    bad_rec[7] = "0".repeat(64);
-    let bad_refs: Vec<&str> = bad_rec.iter().map(String::as_str).collect();
-    assert_eq!(
-        run_reconcile(&bad_refs, &env).unwrap_err().reason,
-        "preparation_sha256_mismatch"
-    );
+#[test]
+fn prepare_then_reconcile_end_to_end_root_docker_pg0041() {
+    let fn_name = "prepare_then_reconcile_end_to_end_root_docker_pg0041";
+    let exact_name = canonical_test_name(module_path!(), fn_name);
+    if let Ok(ctx_path) = std::env::var("TEST_PDC_RECONCILE_CTX") {
+        run_reconcile_child_body(&ctx_path, &exact_name);
+        return;
+    }
+    run_as_root_with_witness(module_path!(), fn_name, || {
+        let ws = TestWorkspace::create("e2e", true, true);
+        let now_ms = system_now_ms().expect("clock");
+        let legacy_manifest = serde_json::json!({
+            "qualification_ref": "99999999-9999-4999-8999-999999999999",
+            "run_profile": "autonomous-dns-genai-live-v1",
+            "purpose": "LIVE",
+            "valid_from_ms": now_ms - 500_000,
+            "valid_until_ms": now_ms - 10_000
+        })
+        .to_string();
+        fs::write(&ws.active_manifest, &legacy_manifest).expect("write expired legacy");
+        fs::set_permissions(&ws.active_manifest, fs::Permissions::from_mode(0o400))
+            .expect("chmod legacy");
+        let legacy_sha = sha256_hex(legacy_manifest.as_bytes());
 
-    // 2. Expired window clock -> BLOCKED
-    test_hooks::set_clocks(Some(cand_m.valid_until_ms + 1), None);
-    let exp_err = run_reconcile(&rec_args, &env).unwrap_err();
-    assert_eq!(exp_err.status.as_str(), "BLOCKED");
-    test_hooks::set_clocks(None, None);
+        let env = ws.deploy_env(false);
+        if !env.require_log_driver_none {
+            let mut strict_env = env.clone();
+            strict_env.require_log_driver_none = true;
+            assert_eq!(
+                qualify_pg_service(&strict_env, OperationBudget::new())
+                    .unwrap_err()
+                    .reason,
+                "pg_service_log_driver_unqualified"
+            );
+        }
+        test_hooks::set_env(Some(env.clone()));
+        test_hooks::set_clocks(None, None);
+        test_hooks::set_fail_stage(None);
 
-    // 3. Granting PUBLIC execute on a private function -> REFUSED
-    run_psql_admin(
-        &ws.pg_container,
-        &env.database,
-        "GRANT EXECUTE ON FUNCTION execution.private_live_https_result_shape(jsonb, jsonb, text, bigint) TO PUBLIC;",
-    );
-    let acl_err = run_reconcile(&rec_args, &env).unwrap_err();
-    assert_eq!(acl_err.status.as_str(), "REFUSED");
-    assert!(acl_err.reason.starts_with("proc_public_execute_exposed:"));
+        let arg_strings = ws.prepare_arg_strings(now_ms);
+        let mut dispatch_args = Vec::with_capacity(arg_strings.len() + 1);
+        dispatch_args.push("prepare-deployment");
+        dispatch_args.extend(arg_strings.iter().map(String::as_str));
+        let prep_code = super::super::super::run(&dispatch_args);
+        test_hooks::set_env(None);
+        assert_eq!(
+            prep_code,
+            ExitCode::SUCCESS,
+            "public_release::run prepare-deployment failed"
+        );
 
-    // 4. Revoke PUBLIC execute and verify active manifest tampering fails closed
-    run_psql_admin(
-        &ws.pg_container,
-        &env.database,
-        "REVOKE EXECUTE ON FUNCTION execution.private_live_https_result_shape(jsonb, jsonb, text, bigint) FROM PUBLIC;",
-    );
-    fs::set_permissions(&ws.active_manifest, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&ws.active_manifest, b"{}\n").unwrap();
-    fs::set_permissions(&ws.active_manifest, fs::Permissions::from_mode(0o400)).unwrap();
-    assert_eq!(
-        run_reconcile(&rec_args, &env).unwrap_err().reason,
-        "active_manifest_modified"
-    );
+        let after_legacy = fs::read(&ws.active_manifest).expect("read preserved legacy");
+        assert_eq!(sha256_hex(&after_legacy), legacy_sha);
+        let bak_mfst = fs::read(ws.report_root.join("install-backup/deployment.json.bak"))
+            .expect("read bak mfst");
+        assert_eq!(sha256_hex(&bak_mfst), legacy_sha);
 
-    // 5. Removing operation lock fails reconcile
-    let _ = fs::remove_file(&env.lock_path);
-    assert_eq!(
-        run_reconcile(&rec_args, &env).unwrap_err().reason,
-        "operation_lock_missing"
-    );
+        let intent_raw = fs::read(ws.report_root.join("preparation-intent.json")).unwrap();
+        let intent_sha = sha256_hex(&intent_raw);
+        let intent_txt = String::from_utf8(intent_raw).unwrap();
+        let receipt_txt =
+            fs::read_to_string(ws.report_root.join("preparation-receipt.json")).unwrap();
+        let journal_txt = fs::read_to_string(ws.report_root.join("phase-journal.json")).unwrap();
+        let cand_m_txt =
+            fs::read_to_string(ws.report_root.join("candidate-manifest.json")).unwrap();
+        let cand_row_txt =
+            fs::read_to_string(ws.report_root.join("candidate-sql-row.json")).unwrap();
+        let env_txt = fs::read_to_string(ws.config_root.join("environment.json")).unwrap();
+
+        let _intent: PreparationIntent = serde_json::from_str(&intent_txt).unwrap();
+        let receipt: PreparationReceipt = serde_json::from_str(&receipt_txt).unwrap();
+        let journal: PhaseJournal = serde_json::from_str(&journal_txt).unwrap();
+        let cand_m: QualificationManifest = serde_json::from_str(&cand_m_txt).unwrap();
+        let cand_row: CandidateSqlRow = serde_json::from_str(&cand_row_txt).unwrap();
+        assert_eq!(receipt.status, "PREPARED_UNAPPLIED");
+        assert!(!receipt.current_qualified);
+        assert_eq!(receipt.native_qualification, "UNVERIFIED");
+        assert!(!receipt.pilot_ready);
+        assert!(!receipt.applied_manifest);
+        assert!(!receipt.applied_sql_row);
+        assert_eq!(receipt.intent_sha256, intent_sha);
+        assert_eq!(journal.status, "PREPARED_UNAPPLIED");
+        assert_eq!(cand_row.manifest_sha256, receipt.candidate_manifest_sha256);
+        assert_eq!(cand_m.purpose, "LIVE");
+        assert!(cand_m_txt.len() <= 16_384);
+        assert_eq!(receipt.probed_roles.len(), 7);
+
+        let (secrets, _admin_role) =
+            collect_custody_secrets(&ws.config_root.join("owner-custody.json"));
+        check_core_isolation_and_sentinels(
+            &ws,
+            &secrets,
+            &[
+                &intent_txt,
+                &receipt_txt,
+                &journal_txt,
+                &cand_m_txt,
+                &cand_row_txt,
+                &env_txt,
+            ],
+        );
+
+        let pg_ctr = ws.pg_container.as_deref().expect("pg container");
+        let live_q_cnt = run_psql_admin_strict(
+            pg_ctr,
+            &env.database,
+            "SELECT count(*) FROM execution.live_qualifications;",
+        )
+        .expect("live_qualifications count");
+        assert_eq!(live_q_cnt, "0");
+
+        let ctx_path = ws.root.join("reconcile-ctx.json");
+        let ctx = ReconcileCtx {
+            ws_root: ws.root.clone(),
+            report_root: ws.report_root.clone(),
+            config_root: ws.config_root.clone(),
+            install_bin_dir: ws.install_bin_dir.clone(),
+            active_manifest: ws.active_manifest.clone(),
+            lock_path: ws.lock_path.clone(),
+            op_dir: ws.op_dir.clone(),
+            op_exe: ws.op_exe.clone(),
+            op_commit: ws.op_commit.clone(),
+            op_tree: ws.op_tree.clone(),
+            op_sha256: ws.op_sha256.clone(),
+            baseline_commit: ws.op_baseline_commit.clone(),
+            database: env.database.clone(),
+            role_prefix: env.role_prefix.clone(),
+            pg_container: env.pg_container.clone(),
+            require_log_driver_none: env.require_log_driver_none,
+            expected_preparation_sha256: intent_sha.clone(),
+        };
+        fs::write(&ctx_path, serde_json::to_vec(&ctx).unwrap()).unwrap();
+        fs::set_permissions(&ctx_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let ctx_str = ctx_path.to_string_lossy().into_owned();
+        let child_out = run_fresh_phase_child_with_witness(
+            module_path!(),
+            fn_name,
+            "reconcile",
+            &[("TEST_PDC_RECONCILE_CTX", &ctx_str)],
+        );
+        let rec_line = child_out
+            .lines()
+            .find_map(|l| {
+                let idx = l.find('{')?;
+                let slice = &l[idx..];
+                slice.contains("\"CONSISTENT_UNAPPLIED\"").then_some(slice)
+            })
+            .unwrap_or_else(|| panic!("missing reconcile JSON line in stdout:\n{child_out}"));
+        let rec_json: serde_json::Value = serde_json::from_str(rec_line).expect("parse rec json");
+        assert_eq!(rec_json["status"], "CONSISTENT_UNAPPLIED");
+        assert_eq!(rec_json["qualification_ref"], receipt.qualification_ref);
+        assert_eq!(rec_json["preparation_sha256"], intent_sha);
+        assert_eq!(rec_json["current_qualified"], false);
+        assert_eq!(rec_json["native_qualification"], "UNVERIFIED");
+        assert_eq!(rec_json["pilot_ready"], false);
+        assert_eq!(rec_json["applied_manifest"], false);
+        assert_eq!(rec_json["applied_sql_row"], false);
+
+        let rec_args_str = vec![
+            "--operator-commit".to_owned(),
+            ws.op_commit.clone(),
+            "--operator-tree".to_owned(),
+            ws.op_tree.clone(),
+            "--operator-sha256".to_owned(),
+            ws.op_sha256.clone(),
+            "--expected-preparation-sha256".to_owned(),
+            intent_sha,
+        ];
+        let rec_args: Vec<&str> = rec_args_str.iter().map(String::as_str).collect();
+        let rec = run_reconcile(&rec_args, &env).expect("reconcile succeeds");
+        assert_eq!(rec.status, "CONSISTENT_UNAPPLIED");
+        assert!(!rec.current_qualified);
+        assert_eq!(rec.native_qualification, "UNVERIFIED");
+        assert!(!rec.pilot_ready);
+
+        // Drift checks
+        let mut bad_rec = rec_args_str.clone();
+        bad_rec[7] = "0".repeat(64);
+        let bad_refs: Vec<&str> = bad_rec.iter().map(String::as_str).collect();
+        assert_eq!(
+            run_reconcile(&bad_refs, &env).unwrap_err().reason,
+            "preparation_sha256_mismatch"
+        );
+
+        test_hooks::set_clocks(Some(cand_m.valid_until_ms + 1), None);
+        let exp_err = run_reconcile(&rec_args, &env).unwrap_err();
+        assert_eq!(exp_err.status.as_str(), "BLOCKED");
+        test_hooks::set_clocks(None, None);
+
+        run_psql_admin_strict(
+            pg_ctr,
+            &env.database,
+            "GRANT EXECUTE ON FUNCTION execution.private_live_https_result_shape(jsonb, jsonb, text, bigint) TO PUBLIC;",
+        )
+        .expect("grant public execute");
+        let acl_err = run_reconcile(&rec_args, &env).unwrap_err();
+        assert_eq!(acl_err.status.as_str(), "REFUSED");
+        assert!(acl_err.reason.starts_with("proc_public_execute_exposed:"));
+
+        run_psql_admin_strict(
+            pg_ctr,
+            &env.database,
+            "REVOKE EXECUTE ON FUNCTION execution.private_live_https_result_shape(jsonb, jsonb, text, bigint) FROM PUBLIC;",
+        )
+        .expect("revoke public execute");
+        run_reconcile(&rec_args, &env).expect("reconcile passes after restoring ACL");
+
+        fs::set_permissions(&ws.active_manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&ws.active_manifest, b"{}\n").unwrap();
+        fs::set_permissions(&ws.active_manifest, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            run_reconcile(&rec_args, &env).unwrap_err().reason,
+            "active_manifest_modified"
+        );
+
+        let _ = fs::remove_file(&env.lock_path);
+        assert_eq!(
+            run_reconcile(&rec_args, &env).unwrap_err().reason,
+            "operation_lock_missing"
+        );
+    });
 }

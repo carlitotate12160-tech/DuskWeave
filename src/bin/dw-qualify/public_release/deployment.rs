@@ -15,6 +15,7 @@ mod install_observe;
 mod install_verify;
 mod migrations;
 mod prepare;
+mod probe_worker;
 mod process;
 mod process_io;
 mod provision;
@@ -33,12 +34,15 @@ mod test_hooks {
     use super::{DRes, DeployEnv, DeployError};
     use std::cell::RefCell;
 
-    #[derive(Default, Clone)]
+    pub(super) type AfterVerifyPkgHook = Box<dyn FnOnce(&std::path::Path)>;
+
+    #[derive(Default)]
     pub(super) struct Hooks {
         pub env: Option<DeployEnv>,
         pub now_ms: Option<i64>,
         pub pre_commit_now_ms: Option<i64>,
         pub fail_stage: Option<String>,
+        pub after_verify_pkg: Option<AfterVerifyPkgHook>,
     }
 
     thread_local! {
@@ -57,6 +61,15 @@ mod test_hooks {
     }
     pub(super) fn set_fail_stage(stage: Option<String>) {
         STATE.with(|s| s.borrow_mut().fail_stage = stage);
+    }
+    pub(super) fn set_after_verify_pkg(cb: Option<AfterVerifyPkgHook>) {
+        STATE.with(|s| s.borrow_mut().after_verify_pkg = cb);
+    }
+    pub(super) fn run_after_verify_pkg(pkg_dir: &std::path::Path) {
+        let cb = STATE.with(|s| s.borrow_mut().after_verify_pkg.take());
+        if let Some(f) = cb {
+            f(pkg_dir);
+        }
     }
     pub(super) fn active_env() -> DeployEnv {
         STATE
@@ -78,6 +91,13 @@ mod test_hooks {
         }
     }
 }
+
+#[cfg(test)]
+fn after_verify_pkg(pkg_dir: &std::path::Path) {
+    test_hooks::run_after_verify_pkg(pkg_dir);
+}
+#[cfg(not(test))]
+fn after_verify_pkg(_pkg_dir: &std::path::Path) {}
 
 #[cfg(test)]
 fn active_env() -> DeployEnv {
@@ -148,6 +168,10 @@ pub(super) fn run_reconcile_cli(args: &[&str]) -> ExitCode {
         }
         Err(err) => emit_deploy_error(&err),
     }
+}
+
+pub(super) fn run_internal_probe_cli(args: &[&str]) -> ExitCode {
+    probe_worker::run_internal_probe_cli(args)
 }
 
 #[cfg(test)]

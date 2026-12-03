@@ -1,4 +1,4 @@
-//! Never-started `--network none` OCI inspection container and CA/worker byte verification.
+//! Never-started `--network none` OCI inspection container with reserved cleanup budget and ID-pinned disposal.
 
 use super::super::custody::{
     CustodyCtx, create_exclusive_dir_in, open_dir_nofollow, open_protected_file_in,
@@ -6,7 +6,7 @@ use super::super::custody::{
 };
 use super::super::descriptor::{
     ErrorStatus, MAX_MEMBER_BYTES, PUBLIC_ROOT_MEMBER, PUBLIC_ROOT_SHA256, PUBLIC_ROOT_SIZE,
-    PublicReleaseDescriptor,
+    PublicReleaseDescriptor, is_hex_lower,
 };
 use super::super::verify_elf64_aarch64;
 use super::input::{DRes, DeployEnv, DeployError, os_random_hex};
@@ -16,10 +16,13 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 pub(super) const IMAGE_CA_PATH: &str = "/etc/duskweave/public-roots-2026-11-05.pem";
 const EXTRACTED_CA_LEAF: &str = "public-roots-2026-11-05.pem";
 const WORKER_NAMES: [&str; 2] = ["dw-dns-capture", "dw-dns-exporter"];
+const OWNER_LABEL: &str = "public-https-deployment-r1";
+pub(super) const IMAGE_CLEANUP_RESERVE: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 struct ImageInspectDoc {
@@ -64,30 +67,61 @@ pub(super) fn inspect_image_metadata(image_digest: &str, budget: OperationBudget
     Ok(())
 }
 
-fn container_present(cname: &str, budget: OperationBudget) -> DRes<bool> {
-    let filter = format!("name=^/{cname}$");
-    let listed = run_docker_text(
-        &["ps", "-a", "--filter", &filter, "--format", "{{.ID}}"],
+fn inspect_owned_container_identity(
+    cid: &str,
+    op_ref: &str,
+    budget: OperationBudget,
+) -> DRes<Option<String>> {
+    let out = run_docker_status(
+        &[
+            "inspect",
+            "--format",
+            "{{.Id}}|{{index .Config.Labels \"org.duskweave.owner\"}}|{{index .Config.Labels \"org.duskweave.op\"}}",
+            cid,
+        ],
         budget,
     )
     .map_err(|_| DeployError::unknown("image_container_disposal_unresolved"))?;
-    Ok(!listed.trim().is_empty())
+    if out.code != Some(0) {
+        return Ok(None);
+    }
+    let text = String::from_utf8(out.stdout)
+        .map_err(|_| DeployError::unknown("image_container_disposal_unresolved"))?;
+    let parts: Vec<&str> = text.trim().split('|').collect();
+    if parts.as_slice() != [cid, OWNER_LABEL, op_ref] {
+        return Err(DeployError::unknown("image_container_identity_mismatch"));
+    }
+    Ok(Some(cid.to_owned()))
 }
 
-fn remove_inspection_container(cname: &str, budget: OperationBudget) -> DRes<()> {
-    if !container_present(cname, budget)? {
-        return Ok(());
-    }
-    let out = run_docker_status(&["rm", "--force", cname], budget)
+fn force_rm_and_confirm(cid: &str, op_ref: &str, cleanup_budget: OperationBudget) -> DRes<()> {
+    let out = run_docker_status(&["rm", "--force", cid], cleanup_budget)
         .map_err(|_| DeployError::unknown("image_container_disposal_unresolved"))?;
-    if out.code != Some(0) || container_present(cname, budget)? {
+    if out.code != Some(0)
+        || inspect_owned_container_identity(cid, op_ref, cleanup_budget)?.is_some()
+    {
         return Err(DeployError::unknown("image_container_disposal_unresolved"));
     }
     Ok(())
 }
 
+fn remove_owned_inspection_container(
+    cid: &str,
+    op_ref: &str,
+    cleanup_budget: OperationBudget,
+) -> DRes<()> {
+    if super::check_test_fail("image_cleanup").is_err() {
+        let _ = run_docker_status(&["rm", "--force", cid], cleanup_budget);
+        return Err(DeployError::unknown("image_container_disposal_unresolved"));
+    }
+    if inspect_owned_container_identity(cid, op_ref, cleanup_budget)?.is_none() {
+        return Ok(());
+    }
+    force_rm_and_confirm(cid, op_ref, cleanup_budget)
+}
+
 fn verify_never_started_container(
-    cname: &str,
+    cid: &str,
     image_digest: &str,
     op_ref: &str,
     budget: OperationBudget,
@@ -96,19 +130,20 @@ fn verify_never_started_container(
         &[
             "inspect",
             "--format",
-            "{{.State.Running}}|{{.State.Status}}|{{.HostConfig.NetworkMode}}|{{.Image}}|{{index .Config.Labels \"org.duskweave.owner\"}}|{{index .Config.Labels \"org.duskweave.op\"}}",
-            cname,
+            "{{.Id}}|{{.State.Running}}|{{.State.Status}}|{{.HostConfig.NetworkMode}}|{{.Image}}|{{index .Config.Labels \"org.duskweave.owner\"}}|{{index .Config.Labels \"org.duskweave.op\"}}",
+            cid,
         ],
         budget,
     )?;
     let parts: Vec<&str> = info.trim().split('|').collect();
     if parts.as_slice()
         != [
+            cid,
             "false",
             "created",
             "none",
             image_digest,
-            "public-https-deployment-r1",
+            OWNER_LABEL,
             op_ref,
         ]
     {
@@ -118,7 +153,7 @@ fn verify_never_started_container(
 }
 
 fn extract_and_verify_worker(
-    cname: &str,
+    cid: &str,
     stage_fd: &OwnedFd,
     stage_path: &Path,
     worker: &str,
@@ -126,7 +161,7 @@ fn extract_and_verify_worker(
     uids: &[u32],
     budget: OperationBudget,
 ) -> DRes<()> {
-    let src = format!("{cname}:/{worker}");
+    let src = format!("{cid}:/{worker}");
     let dst = stage_path.join(worker);
     let dst_s = dst.to_string_lossy();
     let out = run_docker_status(&["cp", &src, &dst_s], budget)?;
@@ -142,14 +177,14 @@ fn extract_and_verify_worker(
 }
 
 fn extract_and_verify_public_root(
-    cname: &str,
+    cid: &str,
     stage_fd: &OwnedFd,
     stage_path: &Path,
     members: &BTreeMap<&str, (u64, &str)>,
     uids: &[u32],
     budget: OperationBudget,
 ) -> DRes<()> {
-    let ca_src = format!("{cname}:{IMAGE_CA_PATH}");
+    let ca_src = format!("{cid}:{IMAGE_CA_PATH}");
     let ca_dst = stage_path.join(EXTRACTED_CA_LEAF);
     let ca_dst_s = ca_dst.to_string_lossy();
     let out = run_docker_status(&["cp", &ca_src, &ca_dst_s], budget)?;
@@ -173,7 +208,7 @@ fn extract_and_verify_public_root(
 }
 
 fn extract_and_verify_files(
-    cname: &str,
+    cid: &str,
     stage_fd: &OwnedFd,
     stage_path: &Path,
     desc: &PublicReleaseDescriptor,
@@ -186,9 +221,9 @@ fn extract_and_verify_files(
         .map(|m| (m.path.as_str(), (m.size, m.sha256.as_str())))
         .collect();
     for worker in WORKER_NAMES {
-        extract_and_verify_worker(cname, stage_fd, stage_path, worker, &members, uids, budget)?;
+        extract_and_verify_worker(cid, stage_fd, stage_path, worker, &members, uids, budget)?;
     }
-    extract_and_verify_public_root(cname, stage_fd, stage_path, &members, uids, budget)
+    extract_and_verify_public_root(cid, stage_fd, stage_path, &members, uids, budget)
 }
 
 fn verify_extracted_file(
@@ -235,23 +270,21 @@ fn create_inspection_stage_dir(env: &DeployEnv) -> DRes<(OwnedFd, std::path::Pat
     Ok((stage_fd, scratch_parent.join(&stage_leaf)))
 }
 
-fn create_and_verify_inspection_container(
+fn create_inspection_container(
     cname: &str,
-    stage_fd: &OwnedFd,
-    stage_path: &Path,
-    desc: &PublicReleaseDescriptor,
+    image_digest: &str,
     op_ref: &str,
-    uids: &[u32],
-    budget: OperationBudget,
-) -> DRes<()> {
+    work_budget: OperationBudget,
+) -> DRes<String> {
     let op_lbl = format!("org.duskweave.op={op_ref}");
+    let owner_lbl = format!("org.duskweave.owner={OWNER_LABEL}");
     let create_out = run_docker_status(
         &[
             "create",
             "--name",
             cname,
             "--label",
-            "org.duskweave.owner=public-https-deployment-r1",
+            &owner_lbl,
             "--label",
             &op_lbl,
             "--network",
@@ -261,15 +294,40 @@ fn create_and_verify_inspection_container(
             "none",
             "--entrypoint",
             "/dw-dns-exporter",
-            &desc.image_digest,
+            image_digest,
         ],
-        budget,
+        work_budget,
     )?;
     if create_out.code != Some(0) {
         return Err(DeployError::refused("inspection_container_create_failed"));
     }
-    verify_never_started_container(cname, &desc.image_digest, op_ref, budget)?;
-    extract_and_verify_files(cname, stage_fd, stage_path, desc, uids, budget)
+    let cid = String::from_utf8(create_out.stdout)
+        .map_err(|_| DeployError::unknown("inspection_container_id_invalid"))?
+        .trim()
+        .to_owned();
+    if !is_hex_lower(&cid, 64) {
+        return Err(DeployError::unknown("inspection_container_id_invalid"));
+    }
+    Ok(cid)
+}
+
+fn combine_verify_and_disposal(verify_res: DRes<()>, cleanup_res: DRes<()>) -> DRes<()> {
+    match (verify_res, cleanup_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(v), Ok(())) => Err(v),
+        (Ok(()), Err(c)) => Err(c),
+        (Err(v), Err(_)) => Err(DeployError::unknown(format!(
+            "image_verify_and_disposal_unresolved:{}",
+            v.reason
+        ))),
+    }
+}
+
+fn cleanup_stage_dir(stage_path: &Path) -> DRes<()> {
+    if fs::remove_dir_all(stage_path).is_err() && stage_path.exists() {
+        return Err(DeployError::unknown("image_stage_dir_disposal_unresolved"));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_image_via_inspection_container(
@@ -278,20 +336,33 @@ pub(super) fn verify_image_via_inspection_container(
     op_ref: &str,
     budget: OperationBudget,
 ) -> DRes<()> {
-    inspect_image_metadata(&desc.image_digest, budget)?;
+    let reserve =
+        IMAGE_CLEANUP_RESERVE.min((budget.child_timeout()? / 2).max(Duration::from_millis(100)));
+    let (work_budget, cleanup_budget) = budget.split_cleanup_reserve(reserve)?;
+    inspect_image_metadata(&desc.image_digest, work_budget)?;
     let (stage_fd, stage_path) = create_inspection_stage_dir(env)?;
     let cname = format!("dw-pdc-inspect-{}", os_random_hex(6)?);
-    let verify_res = create_and_verify_inspection_container(
-        &cname,
-        &stage_fd,
-        &stage_path,
-        desc,
-        op_ref,
-        &env.expected_uids,
-        budget,
-    );
-    let cleanup_res = remove_inspection_container(&cname, budget);
-    let _ = fs::remove_dir_all(&stage_path);
-    cleanup_res?;
-    verify_res
+    let cid = match create_inspection_container(&cname, &desc.image_digest, op_ref, work_budget) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = cleanup_stage_dir(&stage_path);
+            return Err(e);
+        }
+    };
+    let verify_res = verify_never_started_container(&cid, &desc.image_digest, op_ref, work_budget)
+        .and_then(|()| {
+            super::check_test_fail("image_verify_after_create")?;
+            extract_and_verify_files(
+                &cid,
+                &stage_fd,
+                &stage_path,
+                desc,
+                &env.expected_uids,
+                work_budget,
+            )
+        });
+    let ctr_clean = remove_owned_inspection_container(&cid, op_ref, cleanup_budget);
+    let dir_clean = cleanup_stage_dir(&stage_path);
+    let cleanup_res = ctr_clean.and(dir_clean);
+    combine_verify_and_disposal(verify_res, cleanup_res)
 }

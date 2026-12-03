@@ -1,15 +1,15 @@
-//! Atomic binary backup, staging, installation, and phase journal updates.
+//! Atomic binary backup, single-owner stage lifecycle, replacement outcome tracking, and journal updates.
 
 use super::super::custody::{CustodyCtx, create_exclusive_dir_in, fsync_dirs};
 use super::super::descriptor::{BINARY_MEMBERS, ErrorStatus, PublicReleaseDescriptor};
 use super::files::{
-    PhaseJournal, publish_phase_journal, remove_if_exists, replace_staged_leaf_and_verify,
-    write_exclusive_owned_bytes_in, write_root_json_exclusive,
+    PhaseJournal, ReplaceOutcome, publish_phase_journal, remove_owned_leaf_confirmed,
+    replace_staged_leaf_with_outcome, write_exclusive_owned_bytes_in, write_root_json_exclusive,
 };
 use super::host_pg::check_quiescence;
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
 use super::install_observe::{
-    ActiveManifestObs, ActiveManifestRecord, BackupManifest, PreviousBinaryRecord, open_bin_dir,
+    ActiveManifestObs, BackupManifest, PreviousBinaryRecord, open_bin_dir,
     verify_active_manifest_unchanged,
 };
 pub(super) use super::install_verify::verify_installed_binaries;
@@ -34,6 +34,58 @@ pub(super) struct InstallInputs<'a> {
     pub desc: &'a PublicReleaseDescriptor,
     pub old_bins: &'a [PreviousBinaryRecord],
     pub old_manifest: &'a ActiveManifestObs,
+}
+
+struct StagedBinary {
+    leaf: String,
+    stage_leaf: String,
+    sha256: String,
+    size: u64,
+}
+
+struct StageGuard<'a> {
+    bin_dir: &'a OwnedFd,
+    unpublished: Vec<String>,
+}
+
+impl<'a> StageGuard<'a> {
+    fn new(bin_dir: &'a OwnedFd) -> Self {
+        Self {
+            bin_dir,
+            unpublished: Vec::with_capacity(BINARY_MEMBERS.len()),
+        }
+    }
+
+    fn track(&mut self, stage_leaf: String) {
+        self.unpublished.push(stage_leaf);
+    }
+
+    fn mark_published(&mut self, stage_leaf: &str) {
+        self.unpublished.retain(|s| s != stage_leaf);
+    }
+
+    fn cleanup_confirmed(&mut self) -> DRes<()> {
+        let leaves = std::mem::take(&mut self.unpublished);
+        let mut unresolved = Vec::new();
+        for leaf in leaves {
+            if remove_owned_leaf_confirmed(self.bin_dir, &leaf).is_err() {
+                unresolved.push(leaf);
+            }
+        }
+        if !unresolved.is_empty() {
+            return Err(DeployError::unknown(format!(
+                "stage_cleanup_unresolved:{}",
+                unresolved.join(",")
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StageGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.cleanup_confirmed();
+    }
 }
 
 fn backup_one_binary(
@@ -64,18 +116,6 @@ fn backup_one_binary(
         },
         uids,
     )
-}
-
-fn backup_old_binaries(
-    bin_dir: &OwnedFd,
-    bak_dir: &OwnedFd,
-    old_bins: &[PreviousBinaryRecord],
-    uids: &[u32],
-) -> DRes<()> {
-    for rec in old_bins {
-        backup_one_binary(bin_dir, bak_dir, rec, uids)?;
-    }
-    Ok(())
 }
 
 fn backup_active_manifest_blob(
@@ -112,7 +152,9 @@ fn create_backup_dir(
 ) -> DRes<(OwnedFd, String)> {
     let ctx = CustodyCtx::new(uids, ErrorStatus::Refused);
     let bak_dir = create_exclusive_dir_in(report_dir, "install-backup", 0o700, ctx)?;
-    backup_old_binaries(bin_dir, &bak_dir, old_bins, uids)?;
+    for rec in old_bins {
+        backup_one_binary(bin_dir, &bak_dir, rec, uids)?;
+    }
     backup_active_manifest_blob(&bak_dir, old_manifest, uids)?;
     let manifest = BackupManifest {
         qualification_ref: qref.to_owned(),
@@ -125,27 +167,21 @@ fn create_backup_dir(
     Ok((bak_dir, sha))
 }
 
-fn cleanup_stage_leaves(bin_dir: &OwnedFd, staged: &[(String, String, String, u64)]) {
-    for (_, sl, _, _) in staged {
-        remove_if_exists(bin_dir, sl);
-    }
-}
-
 fn stage_one_binary(
     pkg_dir: &OwnedFd,
-    bin_dir: &OwnedFd,
+    guard: &mut StageGuard<'_>,
     desc: &PublicReleaseDescriptor,
     name: &str,
     pid: u32,
-    staged: &[(String, String, String, u64)],
     uids: &[u32],
-) -> DRes<(String, String, String, u64)> {
+) -> DRes<StagedBinary> {
     let m = desc
         .members
         .iter()
         .find(|m| m.path == name)
         .ok_or_else(|| DeployError::refused(format!("descriptor_missing_binary:{name}")))?;
     let stage_leaf = format!(".dw_stage_{name}.{pid}");
+    guard.track(stage_leaf.clone());
     let spec = CopySpec {
         src_leaf: name,
         dst_leaf: &stage_leaf,
@@ -155,92 +191,108 @@ fn stage_one_binary(
         verify_elf: true,
         err_status: ErrorStatus::Incomplete,
     };
-    if let Err(err) = stream_copy_verified(pkg_dir, bin_dir, spec, uids) {
-        cleanup_stage_leaves(bin_dir, staged);
-        remove_if_exists(bin_dir, &stage_leaf);
-        return Err(err);
-    }
-    Ok((name.to_owned(), stage_leaf, m.sha256.clone(), m.size))
+    stream_copy_verified(pkg_dir, guard.bin_dir, spec, uids)?;
+    Ok(StagedBinary {
+        leaf: name.to_owned(),
+        stage_leaf,
+        sha256: m.sha256.clone(),
+        size: m.size,
+    })
 }
 
 fn stage_four_binaries(
     pkg_dir: &OwnedFd,
-    bin_dir: &OwnedFd,
+    guard: &mut StageGuard<'_>,
     desc: &PublicReleaseDescriptor,
     uids: &[u32],
-) -> DRes<Vec<(String, String, String, u64)>> {
-    ensure_no_stale_stage(bin_dir, DeployStatus::Refused)?;
-    let mut staged: Vec<(String, String, String, u64)> = Vec::with_capacity(BINARY_MEMBERS.len());
+) -> DRes<Vec<StagedBinary>> {
+    ensure_no_stale_stage(guard.bin_dir, DeployStatus::Refused)?;
+    let mut staged = Vec::with_capacity(BINARY_MEMBERS.len());
     let pid = std::process::id();
     for name in BINARY_MEMBERS {
-        staged.push(stage_one_binary(
-            pkg_dir, bin_dir, desc, name, pid, &staged, uids,
-        )?);
+        staged.push(stage_one_binary(pkg_dir, guard, desc, name, pid, uids)?);
     }
-    fsync(bin_dir).map_err(|_| DeployError::incomplete("stage_dir_fsync_failed"))?;
+    super::check_test_fail("after_stage_sync")?;
+    fsync(guard.bin_dir).map_err(|_| DeployError::incomplete("stage_dir_fsync_failed"))?;
     Ok(staged)
 }
 
-fn check_pre_replace_state(
-    env: &DeployEnv,
-    old_manifest: &ActiveManifestRecord,
-    budget: OperationBudget,
-) -> DRes<()> {
-    check_quiescence(env, false, budget)?;
-    verify_active_manifest_unchanged(env, old_manifest, DeployStatus::Refused)?;
-    super::check_test_fail("before_first_replace")
-}
-
-fn run_pre_replace_guards(
-    env: &DeployEnv,
-    bin_dir: &OwnedFd,
-    staged: &[(String, String, String, u64)],
-    old_manifest: &ActiveManifestRecord,
-    budget: OperationBudget,
-) -> DRes<()> {
-    if let Err(e) = check_pre_replace_state(env, old_manifest, budget) {
-        cleanup_stage_leaves(bin_dir, staged);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn abort_install_with_journal(
+fn fail_with_custody(
     report_dir: &OwnedFd,
-    bin_dir: &OwnedFd,
-    staged: &[(String, String, String, u64)],
+    guard: &mut StageGuard<'_>,
     journal: &mut PhaseJournal,
-    err: DeployError,
+    primary_err: DeployError,
+    uids: &[u32],
+) -> DeployError {
+    let clean_err = guard.cleanup_confirmed().err();
+    journal.reason = Some(primary_err.reason.clone());
+    let journal_err = publish_phase_journal(report_dir, journal, uids).err();
+    let tag = match (clean_err.is_some(), journal_err.is_some()) {
+        (false, false) => return primary_err,
+        (true, true) => "install_stage_and_journal_custody_unresolved",
+        (true, false) => "install_stage_disposal_unresolved",
+        (false, true) => "phase_journal_custody_unresolved",
+    };
+    DeployError::unknown(format!("{tag}:{}", primary_err.reason))
+}
+
+fn publish_journal_or_unresolved(
+    report_dir: &OwnedFd,
+    guard: &mut StageGuard<'_>,
+    journal: &PhaseJournal,
     uids: &[u32],
 ) -> DRes<()> {
-    cleanup_stage_leaves(bin_dir, staged);
-    journal.reason = Some(err.reason.clone());
-    let _ = publish_phase_journal(report_dir, journal, uids);
-    Err(err)
+    let Err(j_err) = publish_phase_journal(report_dir, journal, uids) else {
+        return Ok(());
+    };
+    let clean_err = guard.cleanup_confirmed().err();
+    let tag = if clean_err.is_some() {
+        "install_stage_and_journal_custody_unresolved"
+    } else {
+        "phase_journal_custody_unresolved"
+    };
+    Err(DeployError::unknown(format!("{tag}:{}", j_err.reason)))
 }
 
 fn replace_one_staged_binary(
     report_dir: &OwnedFd,
-    bin_dir: &OwnedFd,
-    staged: &[(String, String, String, u64)],
+    guard: &mut StageGuard<'_>,
+    item: &StagedBinary,
     idx: usize,
     journal: &mut PhaseJournal,
     replaced: &mut Vec<String>,
     uids: &[u32],
 ) -> DRes<()> {
-    let (leaf, stage_leaf, sha, size) = &staged[idx];
-    if let Err(err) =
-        replace_staged_leaf_and_verify(bin_dir, stage_leaf, leaf, sha, *size, INSTALLED_MODE, uids)
-    {
-        return abort_install_with_journal(report_dir, bin_dir, staged, journal, err, uids);
+    let outcome = replace_staged_leaf_with_outcome(
+        guard.bin_dir,
+        &item.stage_leaf,
+        &item.leaf,
+        &item.sha256,
+        item.size,
+        INSTALLED_MODE,
+        uids,
+    );
+    match outcome {
+        ReplaceOutcome::NotRenamed(err) => {
+            return Err(fail_with_custody(report_dir, guard, journal, err, uids));
+        }
+        ReplaceOutcome::RenamedPostCheckFailed(err) => {
+            guard.mark_published(&item.stage_leaf);
+            replaced.push(item.leaf.clone());
+            journal.replaced_leaves = replaced.clone();
+            return Err(fail_with_custody(report_dir, guard, journal, err, uids));
+        }
+        ReplaceOutcome::RenamedAndVerified => {
+            guard.mark_published(&item.stage_leaf);
+            replaced.push(item.leaf.clone());
+            journal.replaced_leaves = replaced.clone();
+        }
     }
-    replaced.push(leaf.clone());
-    journal.replaced_leaves = replaced.clone();
-    publish_phase_journal(report_dir, journal, uids)?;
+    publish_journal_or_unresolved(report_dir, guard, journal, uids)?;
     if idx == 0
         && let Err(err) = super::check_test_fail("after_first_replace")
     {
-        return abort_install_with_journal(report_dir, bin_dir, staged, journal, err, uids);
+        return Err(fail_with_custody(report_dir, guard, journal, err, uids));
     }
     Ok(())
 }
@@ -248,8 +300,8 @@ fn replace_one_staged_binary(
 fn commit_staged_binaries(
     env: &DeployEnv,
     report_dir: &OwnedFd,
-    bin_dir: &OwnedFd,
-    staged: &[(String, String, String, u64)],
+    guard: &mut StageGuard<'_>,
+    staged: &[StagedBinary],
     qref: &str,
 ) -> DRes<Vec<String>> {
     let mut replaced = Vec::new();
@@ -261,12 +313,12 @@ fn commit_staged_binaries(
         database_custody_written: false,
         reason: None,
     };
-    publish_phase_journal(report_dir, &journal, &env.expected_uids)?;
-    for idx in 0..staged.len() {
+    publish_journal_or_unresolved(report_dir, guard, &journal, &env.expected_uids)?;
+    for (idx, item) in staged.iter().enumerate() {
         replace_one_staged_binary(
             report_dir,
-            bin_dir,
-            staged,
+            guard,
+            item,
             idx,
             &mut journal,
             &mut replaced,
@@ -274,18 +326,45 @@ fn commit_staged_binaries(
         )?;
     }
     journal.phase = "binaries_installed".to_owned();
-    publish_phase_journal(report_dir, &journal, &env.expected_uids)?;
+    publish_journal_or_unresolved(report_dir, guard, &journal, &env.expected_uids)?;
     Ok(replaced)
 }
 
-fn verify_post_install(
+fn run_stage_and_commit(
     env: &DeployEnv,
-    desc: &PublicReleaseDescriptor,
-    old_manifest: &ActiveManifestRecord,
-) -> DRes<BTreeMap<String, String>> {
-    let hashes = verify_installed_binaries(env, desc, DeployStatus::Incomplete)?;
-    verify_active_manifest_unchanged(env, old_manifest, DeployStatus::Incomplete)?;
-    Ok(hashes)
+    report_dir: &OwnedFd,
+    pkg_dir: &OwnedFd,
+    guard: &mut StageGuard<'_>,
+    inp: &InstallInputs<'_>,
+    budget: OperationBudget,
+) -> DRes<Vec<String>> {
+    let staged = stage_four_binaries(pkg_dir, guard, inp.desc, &env.expected_uids)?;
+    check_quiescence(env, false, budget)?;
+    verify_active_manifest_unchanged(env, &inp.old_manifest.record, DeployStatus::Refused)?;
+    super::check_test_fail("before_first_replace")?;
+    commit_staged_binaries(env, report_dir, guard, &staged, inp.qref)
+}
+
+fn run_guarded_install(
+    env: &DeployEnv,
+    report_dir: &OwnedFd,
+    pkg_dir: &OwnedFd,
+    bin_dir: &OwnedFd,
+    inp: &InstallInputs<'_>,
+    budget: OperationBudget,
+) -> DRes<Vec<String>> {
+    let mut guard = StageGuard::new(bin_dir);
+    let res = run_stage_and_commit(env, report_dir, pkg_dir, &mut guard, inp, budget);
+    let clean_err = guard.cleanup_confirmed().err();
+    match (res, clean_err) {
+        (Ok(replaced), None) => Ok(replaced),
+        (Ok(_), Some(c)) => Err(c),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(_)) => Err(DeployError::unknown(format!(
+            "install_stage_disposal_unresolved:{}",
+            e.reason
+        ))),
+    }
 }
 
 pub(super) fn backup_stage_and_install(
@@ -295,20 +374,18 @@ pub(super) fn backup_stage_and_install(
     inp: &InstallInputs<'_>,
     budget: OperationBudget,
 ) -> DRes<InstallOutcome> {
-    let (qref, desc, old_bins, old_manifest) = (inp.qref, inp.desc, inp.old_bins, inp.old_manifest);
     let (bin_dir, _) = open_bin_dir(env, ErrorStatus::Refused)?;
     let (_bak_dir, backup_sha) = create_backup_dir(
         report_dir,
         &bin_dir,
-        qref,
-        old_bins,
-        old_manifest,
+        inp.qref,
+        inp.old_bins,
+        inp.old_manifest,
         &env.expected_uids,
     )?;
-    let staged = stage_four_binaries(pkg_dir, &bin_dir, desc, &env.expected_uids)?;
-    run_pre_replace_guards(env, &bin_dir, &staged, &old_manifest.record, budget)?;
-    let replaced = commit_staged_binaries(env, report_dir, &bin_dir, &staged, qref)?;
-    let hashes = verify_post_install(env, desc, &old_manifest.record)?;
+    let replaced = run_guarded_install(env, report_dir, pkg_dir, &bin_dir, inp, budget)?;
+    let hashes = verify_installed_binaries(env, inp.desc, DeployStatus::Incomplete)?;
+    verify_active_manifest_unchanged(env, &inp.old_manifest.record, DeployStatus::Incomplete)?;
     Ok(InstallOutcome {
         installed_hashes: hashes,
         replaced_leaves: replaced,

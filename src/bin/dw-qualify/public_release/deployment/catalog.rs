@@ -1,9 +1,10 @@
-//! Independent PostgreSQL 0041 catalog, 29-function body/ACL, and 7-login direct probes.
+//! Read-only cluster ownership checks and worker-side PostgreSQL 0041 catalog + 7-login probes.
 
 use super::catalog_probes::{connect_login, probe_login_capabilities};
 use super::catalog_procs::verify_29_procs_and_acls;
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
-use super::process::{OperationBudget, run_psql_protected_stdin};
+use super::probe_worker::run_bounded_pg_probe;
+use super::process::{OperationBudget, ReadonlyPsqlQuery, run_psql_readonly_query};
 use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
 use postgres::Client;
 use std::collections::BTreeMap;
@@ -23,43 +24,39 @@ const EMPTY_TABLES: [&str; 10] = [
 
 const MANAGED_SCHEMAS_SQL: &str = "('mission','trajectory','cognition','execution','terrain')";
 
+fn collect_exact_role_names(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<Vec<&str>> {
+    let mut roles = Vec::with_capacity(7);
+    roles.push(doc.admin_role.as_str());
+    for spec in &CANONICAL_ROLE_SPECS {
+        let login = doc
+            .logins
+            .get(spec.key)
+            .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
+        roles.push(login.role.as_str());
+    }
+    Ok(roles)
+}
+
 fn verify_cluster_and_ownership_via_psql(
     env: &DeployEnv,
     doc: &OwnerCustodyDoc,
     err_status: DeployStatus,
     budget: OperationBudget,
 ) -> DRes<()> {
-    let scratch = env
-        .lock_path
-        .parent()
-        .ok_or_else(|| DeployError::at(err_status, "lock_missing_parent"))?;
-    let groups_csv = CANONICAL_ROLE_SPECS
-        .iter()
-        .map(|s| format!("'{}'", s.group))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT 'ext:' || count(*) FROM pg_extension WHERE extname <> 'plpgsql';\n\
-         SELECT 'db_bad:' || count(*) FROM pg_database WHERE datname = '{}' AND (pg_get_userbyid(datdba) <> '{}' OR has_database_privilege('public', datname, 'CONNECT'));\n\
-         SELECT 'db_missing:' || (1 - count(*)) FROM pg_database WHERE datname = '{}';\n\
-         SELECT 'pfx_cnt:' || count(*) FROM pg_roles WHERE rolname LIKE '{}_{}_%';\n\
-         SELECT 'grp_bad:' || count(*) FROM pg_roles WHERE rolname IN ({groups_csv}) AND (rolsuper OR rolcanlogin OR rolcreatedb OR rolcreaterole OR rolbypassrls);\n\
-         SELECT 'grp_cnt:' || count(*) FROM pg_roles WHERE rolname IN ({groups_csv});\n",
-        doc.database, doc.admin_role, doc.database, doc.role_prefix, doc.suffix
-    );
-    let out = run_psql_protected_stdin(
-        &env.pg_container,
-        &doc.database,
-        &sql,
-        scratch,
-        &env.expected_uids,
-        &env.stop_at,
-        budget,
-    )
-    .map_err(|e| DeployError::at(err_status, e.reason))?;
+    let exact_roles = collect_exact_role_names(doc, err_status)?;
+    let query = ReadonlyPsqlQuery::ClusterOwnership {
+        database: &doc.database,
+        admin_role: &doc.admin_role,
+        exact_roles: &exact_roles,
+    };
+    let out = run_psql_readonly_query(&env.pg_container, &doc.database, query, budget)
+        .map_err(|e| DeployError::at(err_status, e.reason))?;
+    let mut seen = 0usize;
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        seen += 1;
         match line {
-            "ext:0" | "db_bad:0" | "db_missing:0" | "pfx_cnt:7" | "grp_bad:0" | "grp_cnt:6" => {}
+            "ext:0" | "db_bad:0" | "db_missing:0" | "role_cnt:7" | "grp_bad:0" | "grp_cnt:6"
+            | "grp_conn:0" => {}
             _ => {
                 return Err(DeployError::at(
                     err_status,
@@ -67,6 +64,9 @@ fn verify_cluster_and_ownership_via_psql(
                 ));
             }
         }
+    }
+    if seen != 7 {
+        return Err(DeployError::at(err_status, "catalog_cluster_incomplete"));
     }
     Ok(())
 }
@@ -78,10 +78,10 @@ fn verify_object_owners(
 ) -> DRes<()> {
     let owner_sql = format!(
         "SELECT (\
-         (SELECT count(*) FROM pg_namespace WHERE nspname IN {MANAGED_SCHEMAS_SQL}) = 5 AND \
-         (SELECT count(*) FROM pg_namespace WHERE nspname IN {MANAGED_SCHEMAS_SQL} AND pg_get_userbyid(nspowner) <> $1) = 0 AND \
-         (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN {MANAGED_SCHEMAS_SQL} AND c.relkind IN ('r','v','p','m','S') AND pg_get_userbyid(c.relowner) <> $1) = 0 AND \
-         (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname IN {MANAGED_SCHEMAS_SQL} AND pg_get_userbyid(p.proowner) <> $1) = 0)"
+         (SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname IN {MANAGED_SCHEMAS_SQL}) = 5 AND \
+         (SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname IN {MANAGED_SCHEMAS_SQL} AND pg_catalog.pg_get_userbyid(nspowner) <> $1) = 0 AND \
+         (SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN {MANAGED_SCHEMAS_SQL} AND c.relkind IN ('r','v','p','m','S') AND pg_catalog.pg_get_userbyid(c.relowner) <> $1) = 0 AND \
+         (SELECT count(*) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname IN {MANAGED_SCHEMAS_SQL} AND pg_catalog.pg_get_userbyid(p.proowner) <> $1) = 0)"
     );
     let row = client
         .query_one(&owner_sql, &[&admin_role])
@@ -104,7 +104,10 @@ fn check_role_membership(
     fail_tag: &str,
 ) -> DRes<()> {
     let mem: bool = client
-        .query_one("SELECT pg_has_role($1, $2, 'MEMBER')", &[&role, &grp])
+        .query_one(
+            "SELECT pg_catalog.pg_has_role($1, $2, 'MEMBER')",
+            &[&role, &grp],
+        )
         .map_err(|_| DeployError::at(err_status, "role_membership_query_failed"))?
         .get(0);
     if mem != expected {
@@ -127,7 +130,8 @@ fn verify_one_custody_login(
         .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
     let r = client
         .query_one(
-            "SELECT NOT rolsuper AND rolcanlogin AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls FROM pg_roles WHERE rolname = $1",
+            "SELECT NOT rolsuper AND rolcanlogin AND NOT rolcreatedb AND NOT rolcreaterole \
+             AND NOT rolreplication AND NOT rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = $1",
             &[&login.role],
         )
         .map_err(|_| DeployError::at(err_status, format!("role_attr_query_failed:{key}")))?;
@@ -205,13 +209,16 @@ fn verify_admin_catalog(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes
     verify_29_procs_and_acls(&mut admin, doc, err_status)
 }
 
-pub(super) fn verify_catalog_and_logins(
-    env: &DeployEnv,
+fn verify_admin_zero_rows_again(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<()> {
+    let mut admin = connect_login(&doc.admin_dsn, "admin_post", err_status)?;
+    verify_zero_rows(&mut admin, err_status)
+}
+
+/// Runs all direct synchronous PostgreSQL catalog and login probes inside the bounded probe child.
+pub(super) fn execute_direct_pg_probe(
     doc: &OwnerCustodyDoc,
     err_status: DeployStatus,
-    budget: OperationBudget,
 ) -> DRes<BTreeMap<String, String>> {
-    verify_cluster_and_ownership_via_psql(env, doc, err_status, budget)?;
     verify_admin_catalog(doc, err_status)?;
     let mut out = BTreeMap::new();
     out.insert("admin".to_owned(), doc.admin_role.clone());
@@ -220,7 +227,12 @@ pub(super) fn verify_catalog_and_logins(
     Ok(out)
 }
 
-fn verify_admin_zero_rows_again(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<()> {
-    let mut admin = connect_login(&doc.admin_dsn, "admin_post", err_status)?;
-    verify_zero_rows(&mut admin, err_status)
+pub(super) fn verify_catalog_and_logins(
+    env: &DeployEnv,
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+    budget: OperationBudget,
+) -> DRes<BTreeMap<String, String>> {
+    verify_cluster_and_ownership_via_psql(env, doc, err_status, budget)?;
+    run_bounded_pg_probe(doc, err_status, budget)
 }

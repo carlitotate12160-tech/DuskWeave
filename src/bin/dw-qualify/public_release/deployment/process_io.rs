@@ -11,6 +11,65 @@ use std::time::{Duration, Instant};
 
 const MAX_CAPTURED_BYTES: usize = 65_536;
 const POLL_STEP: Duration = Duration::from_millis(5);
+pub(super) const OPERATION_CEILING: Duration = Duration::from_secs(1200);
+pub(super) const CHILD_CEILING: Duration = Duration::from_secs(60);
+pub(super) const REAP_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+pub(super) struct OperationBudget {
+    deadline: Instant,
+    child_cap: Duration,
+    reap_grace: Duration,
+}
+
+impl OperationBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            deadline: Instant::now() + OPERATION_CEILING,
+            child_cap: CHILD_CEILING,
+            reap_grace: REAP_GRACE,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_caps(total: Duration, child: Duration, reap: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + total,
+            child_cap: child,
+            reap_grace: reap,
+        }
+    }
+
+    pub(super) fn child_timeout(self) -> DRes<Duration> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(DeployError::unknown("operation_deadline_exceeded"));
+        }
+        Ok(rem.min(self.child_cap))
+    }
+
+    pub(super) fn reap_grace(self) -> Duration {
+        self.reap_grace
+    }
+
+    pub(super) fn split_cleanup_reserve(self, reserve: Duration) -> DRes<(Self, Self)> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem <= reserve {
+            return Err(DeployError::unknown("operation_deadline_exceeded"));
+        }
+        let work = Self {
+            deadline: self.deadline - reserve,
+            child_cap: self.child_cap,
+            reap_grace: self.reap_grace,
+        };
+        let cleanup = Self {
+            deadline: self.deadline,
+            child_cap: reserve.min(self.child_cap),
+            reap_grace: self.reap_grace,
+        };
+        Ok((work, cleanup))
+    }
+}
 
 pub(super) struct SubprocessOut {
     pub code: Option<i32>,

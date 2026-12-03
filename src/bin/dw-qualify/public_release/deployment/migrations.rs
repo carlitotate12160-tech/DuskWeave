@@ -1,8 +1,27 @@
-//! Embedded immutable 0041 migration corpus, 29-function inventory, and pure-string header/body parser.
+//! Embedded immutable 0041 migration corpus, transaction metadata, 29-function inventory, and signature parser.
+
+mod signature;
 
 use super::super::descriptor::sha256_hex;
 use super::input::{DRes, DeployError};
+use signature::parse_function_signature;
 use std::collections::BTreeMap;
+
+pub(super) const SELF_TRANSACTIONAL_MIGRATIONS: [&str; 11] = [
+    "0007", "0032", "0033", "0034", "0035", "0036", "0037", "0038", "0039", "0040", "0041",
+];
+
+pub(super) fn migration_owns_transaction(num: &str) -> bool {
+    SELF_TRANSACTIONAL_MIGRATIONS.contains(&num)
+}
+
+pub(super) fn wrap_migration_sql(num: &str, admin_role: &str, body: &str) -> String {
+    if migration_owns_transaction(num) {
+        format!("SET ROLE {admin_role};\n{body}")
+    } else {
+        format!("BEGIN;\nSET LOCAL ROLE {admin_role};\n{body}\nCOMMIT;\n")
+    }
+}
 
 pub(super) const NATIVE_MIGRATIONS_0041: [(&str, &str); 39] = [
     (
@@ -209,6 +228,10 @@ pub(super) struct ExpectedProc {
     pub search_path: String,
     pub body_sha256: String,
     pub arg_count: i16,
+    pub arg_types: Vec<String>,
+    pub arg_modes: Vec<char>,
+    pub return_type: String,
+    pub returns_set: bool,
 }
 
 pub(super) fn normalize_search_path(raw: &str) -> String {
@@ -227,29 +250,6 @@ fn find_next_create_function(sql: &str, from: usize) -> Option<(usize, usize)> {
         (_, Some(b)) => Some((from + b, from + b + "CREATE FUNCTION ".len())),
         (None, None) => None,
     }
-}
-
-fn arg_delim_step(depth: &mut i32, count: &mut i16, b: u8) {
-    if b == b'(' {
-        *depth += 1;
-    } else if b == b')' {
-        *depth = depth.saturating_sub(1);
-    } else if b == b',' && *depth == 0 {
-        *count += 1;
-    }
-}
-
-fn count_top_level_args(args: &str) -> i16 {
-    let trimmed = args.trim();
-    if trimmed.is_empty() {
-        return 0;
-    }
-    let mut depth = 0i32;
-    let mut count = 1i16;
-    for b in trimmed.bytes() {
-        arg_delim_step(&mut depth, &mut count, b);
-    }
-    count
 }
 
 fn find_matching_paren(s: &str) -> Option<usize> {
@@ -304,7 +304,7 @@ fn extract_provolatile(hdr: &str) -> char {
     }
 }
 
-fn split_proc_sig(rest: &str) -> DRes<(&str, &str, &str, i16, usize)> {
+fn split_proc_sig(rest: &str) -> DRes<(&str, &str, &str, &str, usize)> {
     let open_p = rest
         .find('(')
         .ok_or_else(|| DeployError::unknown("migration_func_missing_paren"))?;
@@ -314,8 +314,8 @@ fn split_proc_sig(rest: &str) -> DRes<(&str, &str, &str, i16, usize)> {
         .ok_or_else(|| DeployError::unknown("migration_func_unqualified_name"))?;
     let close_rel = find_matching_paren(&rest[open_p..])
         .ok_or_else(|| DeployError::unknown("migration_func_unclosed_paren"))?;
-    let arg_count = count_top_level_args(&rest[open_p + 1..open_p + close_rel]);
-    Ok((qual, schema, name, arg_count, open_p + close_rel + 1))
+    let args_raw = &rest[open_p + 1..open_p + close_rel];
+    Ok((qual, schema, name, args_raw, open_p + close_rel + 1))
 }
 
 fn extract_proc_body<'a>(after_args: &'a str, qual: &str) -> DRes<(&'a str, &'a str, usize)> {
@@ -331,10 +331,13 @@ fn extract_proc_body<'a>(after_args: &'a str, qual: &str) -> DRes<(&'a str, &'a 
     Ok((hdr, body, body_start + body_end_rel + 2))
 }
 
-fn parse_one_proc(sql: &str, name_start: usize) -> DRes<(String, ExpectedProc, usize)> {
+pub(super) fn parse_one_proc(sql: &str, name_start: usize) -> DRes<(String, ExpectedProc, usize)> {
     let rest = &sql[name_start..];
-    let (qual, schema, name, arg_count, after_sig) = split_proc_sig(rest)?;
+    let (qual, schema, name, args_raw, after_sig) = split_proc_sig(rest)?;
     let (hdr, body, body_rel_end) = extract_proc_body(&rest[after_sig..], qual)?;
+    let sig = parse_function_signature(args_raw, hdr, qual)?;
+    let arg_count = i16::try_from(sig.arg_types.len())
+        .map_err(|_| DeployError::unknown(format!("migration_func_arg_overflow:{qual}")))?;
     let proc_info = ExpectedProc {
         schema: schema.to_owned(),
         name: name.to_owned(),
@@ -344,30 +347,46 @@ fn parse_one_proc(sql: &str, name_start: usize) -> DRes<(String, ExpectedProc, u
         search_path: extract_search_path(hdr)?,
         body_sha256: sha256_hex(body.as_bytes()),
         arg_count,
+        arg_types: sig.arg_types,
+        arg_modes: sig.arg_modes,
+        return_type: sig.return_type,
+        returns_set: sig.returns_set,
     };
     let next_cursor = name_start + after_sig + body_rel_end;
     Ok((qual.to_owned(), proc_info, next_cursor))
 }
 
+fn is_selected_29_proc(qual: &str) -> bool {
+    BROKER_FUNCS.contains(&qual) || TERRAIN_FUNCS.contains(&qual) || PRIVATE_FUNCS.contains(&qual)
+}
+
+fn scan_migration_procs(sql: &str, map: &mut BTreeMap<String, ExpectedProc>) -> DRes<()> {
+    let mut cursor = 0usize;
+    while let Some((_stmt_start, name_start)) = find_next_create_function(sql, cursor) {
+        let rest = &sql[name_start..];
+        let (qual, _, _, _, after_sig) = split_proc_sig(rest)?;
+        let (_, _, body_rel_end) = extract_proc_body(&rest[after_sig..], qual)?;
+        if is_selected_29_proc(qual) {
+            let (q, proc_info, _) = parse_one_proc(sql, name_start)?;
+            map.insert(q, proc_info);
+        }
+        cursor = name_start + after_sig + body_rel_end;
+    }
+    Ok(())
+}
+
 pub(super) fn extract_final_procs() -> DRes<BTreeMap<String, ExpectedProc>> {
     let mut map = BTreeMap::new();
     for (_id, raw) in NATIVE_MIGRATIONS_0041 {
-        let sql = raw.replace("\r\n", "\n");
-        let mut cursor = 0usize;
-        while let Some((_stmt_start, name_start)) = find_next_create_function(&sql, cursor) {
-            let (qual, proc_info, next_pos) = parse_one_proc(&sql, name_start)?;
-            map.insert(qual, proc_info);
-            cursor = next_pos;
-        }
+        scan_migration_procs(&raw.replace("\r\n", "\n"), &mut map)?;
     }
-    for req in BROKER_FUNCS
+    if let Some(req) = BROKER_FUNCS
         .iter()
         .chain(TERRAIN_FUNCS.iter())
         .chain(PRIVATE_FUNCS.iter())
+        .find(|req| !map.contains_key(**req))
     {
-        if !map.contains_key(*req) {
-            return Err(DeployError::unknown(format!("missing_embedded_proc:{req}")));
-        }
+        return Err(DeployError::unknown(format!("missing_embedded_proc:{req}")));
     }
     Ok(map)
 }

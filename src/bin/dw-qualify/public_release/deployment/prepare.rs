@@ -1,9 +1,9 @@
 //! Execution phases and summary construction for `dw-qualify public-release prepare-deployment`.
 
-use super::super::custody::{CustodyCtx, create_exclusive_dir_in, open_dir_nofollow};
+use super::super::custody::{CustodyCtx, create_exclusive_dir_in, fsync_dirs, open_dir_nofollow};
 use super::super::descriptor::{
     DESCRIPTOR_FILENAME, ErrorStatus, ExpectedVerifyPins, MAX_DESCRIPTOR_BYTES,
-    PublicReleaseDescriptor,
+    PublicReleaseDescriptor, parse_and_validate, verify_external_pins,
 };
 use super::super::package::verify_release;
 use super::super::sanitize_process_env;
@@ -81,7 +81,7 @@ fn ensure_no_collisions(env: &DeployEnv) -> DRes<(&Path, &str)> {
     Ok(report)
 }
 
-fn prepare_inputs_and_operator(args: &[&str], env: &DeployEnv) -> DRes<(i64, PrepareInput)> {
+fn prepare_inputs_and_operator(args: &[&str], env: &DeployEnv) -> DRes<PrepareInput> {
     sanitize_process_env()?;
     let now_ms = env.now_ms()?;
     let input = PrepareInput::parse(args, now_ms)?;
@@ -100,7 +100,37 @@ fn prepare_inputs_and_operator(args: &[&str], env: &DeployEnv) -> DRes<(i64, Pre
         env.operator_baseline_commit.as_deref(),
         env.operator_exe_override.as_deref(),
     )?;
-    Ok((now_ms, input))
+    Ok(input)
+}
+
+pub(super) fn load_verified_package_fd(
+    package_dir: &Path,
+    verify_pins: &ExpectedVerifyPins<'_>,
+    env: &DeployEnv,
+) -> DRes<(OwnedFd, PublicReleaseDescriptor)> {
+    verify_release(
+        package_dir,
+        verify_pins,
+        Some(&env.expected_uids),
+        Some(&env.stop_at),
+        env.allow_synthetic_bundle,
+    )?;
+    super::after_verify_pkg(package_dir);
+    let pkg_dir = open_dir_nofollow(package_dir, &env.expected_uids, &env.stop_at)?;
+    let (_parsed, raw, desc_sha): (PublicReleaseDescriptor, _, _) = read_strict_json_in(
+        &pkg_dir,
+        DESCRIPTOR_FILENAME,
+        &env.expected_uids,
+        &[0o444, 0o400],
+        MAX_DESCRIPTOR_BYTES,
+        DeployStatus::Refused,
+    )?;
+    if desc_sha != verify_pins.expected_descriptor_sha256 {
+        return Err(DeployError::refused("descriptor_sha256_mismatch"));
+    }
+    let validated = parse_and_validate(&raw, env.allow_synthetic_bundle)?;
+    verify_external_pins(&validated, verify_pins)?;
+    Ok((pkg_dir, validated))
 }
 
 fn verify_and_read_package(
@@ -115,40 +145,13 @@ fn verify_and_read_package(
         expected_driver_tree: &input.expected_driver_tree,
         expected_image_digest: &input.expected_image_digest,
     };
-    verify_release(
-        &input.package_dir,
-        &verify_pins,
-        Some(&env.expected_uids),
-        Some(&env.stop_at),
-        env.allow_synthetic_bundle,
-    )?;
-    let pkg_dir = open_dir_nofollow(&input.package_dir, &env.expected_uids, &env.stop_at)?;
-    let (desc, _, _): (PublicReleaseDescriptor, _, _) = read_strict_json_in(
-        &pkg_dir,
-        DESCRIPTOR_FILENAME,
-        &env.expected_uids,
-        &[0o444, 0o400],
-        MAX_DESCRIPTOR_BYTES,
-        DeployStatus::Refused,
-    )?;
-    Ok((pkg_dir, desc))
+    load_verified_package_fd(&input.package_dir, &verify_pins, env)
 }
 
 fn prepare_preflight_checks(env: &DeployEnv, budget: OperationBudget) -> DRes<HostSinks> {
     docker_available_check(budget)?;
     qualify_pg_service(env, budget)?;
     observe_host_sinks(env, budget)
-}
-
-fn init_qref_and_verify_image(
-    env: &DeployEnv,
-    desc: &PublicReleaseDescriptor,
-    budget: OperationBudget,
-) -> DRes<(Uuid, String)> {
-    let qref = new_random_uuid_v4()?;
-    let qref_str = qref.to_string();
-    verify_image_via_inspection_container(env, desc, &qref_str, budget)?;
-    Ok((qref, qref_str))
 }
 
 struct PrepareSnapshot<'a> {
@@ -162,15 +165,15 @@ struct PrepareSnapshot<'a> {
 
 fn collect_prepare_snapshot<'a>(
     env: &'a DeployEnv,
-    desc: &PublicReleaseDescriptor,
-    now_ms: i64,
     budget: OperationBudget,
 ) -> DRes<PrepareSnapshot<'a>> {
     let (report_parent, report_leaf) = ensure_no_collisions(env)?;
     check_quiescence(env, false, budget)?;
     let old_bins = observe_previous_binaries(env)?;
-    let old_manifest = observe_active_manifest(env, now_ms)?;
-    let (qref, qref_str) = init_qref_and_verify_image(env, desc, budget)?;
+    let fresh_now_ms = env.now_ms()?;
+    let old_manifest = observe_active_manifest(env, fresh_now_ms)?;
+    let qref = new_random_uuid_v4()?;
+    let qref_str = qref.to_string();
     Ok(PrepareSnapshot {
         report_parent,
         report_leaf,
@@ -207,7 +210,35 @@ fn init_report_and_journal(
         reason: None,
     };
     publish_phase_journal(&report_dir, &start_journal, &env.expected_uids)?;
+    fsync_dirs(&[&report_dir, &r_parent_fd])?;
     Ok((report_dir, intent, intent_sha))
+}
+
+fn verify_image_after_intent(
+    env: &DeployEnv,
+    report_dir: &OwnedFd,
+    desc: &PublicReleaseDescriptor,
+    qref_str: &str,
+    budget: OperationBudget,
+) -> DRes<()> {
+    let Err(err) = verify_image_via_inspection_container(env, desc, qref_str, budget) else {
+        return Ok(());
+    };
+    let failed_journal = PhaseJournal {
+        qualification_ref: qref_str.to_owned(),
+        phase: "prepare_started".to_owned(),
+        status: "INCOMPLETE".to_owned(),
+        replaced_leaves: Vec::new(),
+        database_custody_written: false,
+        reason: Some(err.reason.clone()),
+    };
+    if publish_phase_journal(report_dir, &failed_journal, &env.expected_uids).is_err() {
+        return Err(DeployError::unknown(format!(
+            "phase_journal_custody_unresolved:{}",
+            err.reason
+        )));
+    }
+    Err(err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -222,6 +253,7 @@ fn execute_prepare_phases(
     intent_sha: &str,
     budget: OperationBudget,
 ) -> DRes<PrepareSummary> {
+    verify_image_after_intent(env, report_dir, desc, &snap.qref_str, budget)?;
     let install_out = backup_stage_and_install(
         env,
         report_dir,
@@ -276,17 +308,15 @@ fn execute_prepare_phases(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_locked_prepare(
     env: &DeployEnv,
     input: &PrepareInput,
     pkg_dir: &OwnedFd,
     desc: &PublicReleaseDescriptor,
     host: &HostSinks,
-    now_ms: i64,
     budget: OperationBudget,
 ) -> DRes<PrepareSummary> {
-    let snap = collect_prepare_snapshot(env, desc, now_ms, budget)?;
+    let snap = collect_prepare_snapshot(env, budget)?;
     let (report_dir, intent, intent_sha) =
         init_report_and_journal(&snap, input, env, &desc.image_ref)?;
     execute_prepare_phases(
@@ -303,10 +333,10 @@ fn run_locked_prepare(
 }
 
 pub(super) fn run_prepare(args: &[&str], env: &DeployEnv) -> DRes<PrepareSummary> {
-    let (now_ms, input) = prepare_inputs_and_operator(args, env)?;
+    let input = prepare_inputs_and_operator(args, env)?;
     let (pkg_dir, desc) = verify_and_read_package(&input, env)?;
     let budget = OperationBudget::new();
     let host = prepare_preflight_checks(env, budget)?;
     let _lock = acquire_prepare_lock(env)?;
-    run_locked_prepare(env, &input, &pkg_dir, &desc, &host, now_ms, budget)
+    run_locked_prepare(env, &input, &pkg_dir, &desc, &host, budget)
 }

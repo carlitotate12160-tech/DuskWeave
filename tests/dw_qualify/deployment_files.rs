@@ -8,55 +8,26 @@ use super::super::files::{
 use super::super::input::{DeployEnv, DeployStatus};
 use super::super::install_observe::observe_active_manifest;
 use super::super::migrations::{BROKER_FUNCS, PRIVATE_FUNCS, TERRAIN_FUNCS, extract_final_procs};
+use super::deployment_resources::OwnedTempDir;
 use rustix::process::{getegid, geteuid};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "dw_pdc_files_{}_{}_{}",
-            tag,
-            std::process::id(),
-            id
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).expect("create tempdir");
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod tempdir");
-        Self { path: p }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn nonroot_env(base: &TempDir) -> DeployEnv {
+fn nonroot_env(base: &OwnedTempDir) -> DeployEnv {
     let uid = geteuid().as_raw();
     let mut env = DeployEnv::production();
-    env.stop_at = base.path.clone();
+    env.stop_at = base.path().to_path_buf();
     env.expected_uids = vec![uid];
     env.operator_exe_uids = vec![uid];
-    env.lock_path = base.path.join("op.lock");
-    env.active_manifest_path = base.path.join("deployment.json");
+    env.lock_path = base.path().join("op.lock");
+    env.active_manifest_path = base.path().join("deployment.json");
     env.require_root_euid = false;
     env
 }
 
 #[test]
 fn operation_lock_requires_existing_for_reconcile_and_prevents_concurrent_prepare() {
-    let dir = TempDir::new("lock");
+    let dir = OwnedTempDir::new("files_lock");
     let env = nonroot_env(&dir);
     let err = open_existing_reconcile_lock(&env)
         .err()
@@ -76,11 +47,11 @@ fn operation_lock_requires_existing_for_reconcile_and_prevents_concurrent_prepar
 
 #[test]
 fn exclusive_custody_write_phase_journal_and_symlink_refusal() {
-    let dir = TempDir::new("cust");
+    let dir = OwnedTempDir::new("files_cust");
     let uid = geteuid().as_raw();
     let gid = getegid().as_raw();
     let uids = [uid];
-    let dir_fd = open_dir_nofollow(&dir.path, &uids, &dir.path).expect("open base dir");
+    let dir_fd = open_dir_nofollow(dir.path(), &uids, dir.path()).expect("open base dir");
 
     let sha =
         write_exclusive_owned_bytes_in(&dir_fd, "secret.txt", b"hello", 0o400, (uid, gid), &uids)
@@ -96,7 +67,7 @@ fn exclusive_custody_write_phase_journal_and_symlink_refusal() {
         qualification_ref: "11111111-1111-4111-8111-111111111111".to_owned(),
         phase: "prepare_started".to_owned(),
         status: "INCOMPLETE".to_owned(),
-        replaced_leaves: vec!["dw-control".to_owned()],
+        replaced_leaves: vec!["duskweave".to_owned()],
         database_custody_written: false,
         reason: None,
     };
@@ -112,12 +83,12 @@ fn exclusive_custody_write_phase_journal_and_symlink_refusal() {
     .expect("readback journal");
     assert_eq!(read_back, journal);
 
-    let sym = dir.path.join("link.txt");
-    symlink(dir.path.join("secret.txt"), &sym).expect("symlink");
+    let sym = dir.path().join("link.txt");
+    symlink(dir.path().join("secret.txt"), &sym).expect("symlink");
     let sym_err = read_protected_path_bytes(
         &sym,
         &uids,
-        &dir.path,
+        dir.path(),
         Some(&[0o400]),
         64,
         super::super::super::descriptor::ErrorStatus::Refused,
@@ -128,7 +99,7 @@ fn exclusive_custody_write_phase_journal_and_symlink_refusal() {
 
 #[test]
 fn active_manifest_observer_handles_absent_expired_legacy_and_rejects_unexpired() {
-    let dir = TempDir::new("mfst");
+    let dir = OwnedTempDir::new("files_mfst");
     let env = nonroot_env(&dir);
     let now = 2_000_000i64;
     let absent = observe_active_manifest(&env, now).expect("absent ok");

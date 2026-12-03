@@ -5,11 +5,11 @@ use super::super::custody::{
     stream_hash_file, validate_file_stat,
 };
 use super::super::descriptor::{ErrorStatus, sha256_hex};
-use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
+use super::input::{DRes, DeployEnv, DeployError, DeployStatus, os_random_hex};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, ResolveFlags, fchmod, fchown, flock, fstat, fsync,
-    openat2, renameat, unlinkat,
+    openat2, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,12 @@ const NO_SYM: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLIN
 
 pub(super) struct OperationLock {
     _fd: OwnedFd,
+}
+
+pub(super) enum ReplaceOutcome {
+    RenamedAndVerified,
+    NotRenamed(DeployError),
+    RenamedPostCheckFailed(DeployError),
 }
 
 fn split_parent_leaf<'a>(path: &'a Path, tag: &str) -> DRes<(&'a Path, &'a str)> {
@@ -204,7 +210,7 @@ fn verify_replaced_leaf(
     Ok(())
 }
 
-pub(super) fn replace_staged_leaf_and_verify(
+pub(super) fn replace_staged_leaf_with_outcome(
     dir: &OwnedFd,
     stage_leaf: &str,
     target_leaf: &str,
@@ -212,15 +218,41 @@ pub(super) fn replace_staged_leaf_and_verify(
     expected_len: u64,
     mode: u32,
     uids: &[u32],
-) -> DRes<()> {
-    renameat(dir, stage_leaf.as_bytes(), dir, target_leaf.as_bytes())
-        .map_err(|_| DeployError::incomplete(format!("atomic_replace_failed:{target_leaf}")))?;
-    fsync(dir).map_err(|_| DeployError::incomplete("install_dir_fsync_failed"))?;
-    verify_replaced_leaf(dir, target_leaf, expected_sha, expected_len, mode, uids)
+) -> ReplaceOutcome {
+    if renameat(dir, stage_leaf.as_bytes(), dir, target_leaf.as_bytes()).is_err() {
+        return ReplaceOutcome::NotRenamed(DeployError::incomplete(format!(
+            "atomic_replace_failed:{target_leaf}"
+        )));
+    }
+    if let Err(err) = super::check_test_fail("after_rename_before_verify") {
+        return ReplaceOutcome::RenamedPostCheckFailed(err);
+    }
+    if fsync(dir).is_err() {
+        return ReplaceOutcome::RenamedPostCheckFailed(DeployError::incomplete(
+            "install_dir_fsync_failed",
+        ));
+    }
+    match verify_replaced_leaf(dir, target_leaf, expected_sha, expected_len, mode, uids) {
+        Ok(()) => ReplaceOutcome::RenamedAndVerified,
+        Err(err) => ReplaceOutcome::RenamedPostCheckFailed(err),
+    }
 }
 
-pub(super) fn remove_if_exists(dir: &OwnedFd, leaf: &str) {
-    let _ = unlinkat(dir, leaf.as_bytes(), AtFlags::empty());
+pub(super) fn remove_owned_leaf_confirmed(dir: &OwnedFd, leaf: &str) -> DRes<()> {
+    match unlinkat(dir, leaf.as_bytes(), AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(_) => {
+            return Err(DeployError::unknown(format!(
+                "owned_leaf_unlink_unresolved:{leaf}"
+            )));
+        }
+    }
+    match statat(dir, leaf.as_bytes(), AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(()),
+        _ => Err(DeployError::unknown(format!(
+            "owned_leaf_disposal_unresolved:{leaf}"
+        ))),
+    }
 }
 
 pub(super) fn write_root_json_exclusive<T: Serialize>(
@@ -252,26 +284,54 @@ pub(super) struct PhaseJournal {
     pub reason: Option<String>,
 }
 
-pub(super) fn publish_phase_journal(
-    report_dir: &OwnedFd,
-    journal: &PhaseJournal,
-    uids: &[u32],
-) -> DRes<()> {
-    let mut raw = serde_json::to_vec_pretty(journal)
-        .map_err(|_| DeployError::incomplete("phase_journal_serialize_failed"))?;
-    raw.push(b'\n');
-    let tmp = format!(".phase-journal.stage.{}", std::process::id());
-    remove_if_exists(report_dir, &tmp);
-    write_exclusive_owned_bytes_in(report_dir, &tmp, &raw, 0o400, (uids[0], uids[0]), uids)?;
-    renameat(
+fn check_journal_test_fault(journal: &PhaseJournal) -> DRes<()> {
+    if journal.phase == "prepared_unapplied" {
+        super::check_test_fail("publish_terminal_journal")
+    } else if !journal.replaced_leaves.is_empty() {
+        super::check_test_fail("publish_install_journal")
+    } else {
+        Ok(())
+    }
+}
+
+fn commit_journal_stage(report_dir: &OwnedFd, tmp: &str) -> DRes<()> {
+    if renameat(
         report_dir,
         tmp.as_bytes(),
         report_dir,
         &b"phase-journal.json"[..],
     )
-    .map_err(|_| DeployError::incomplete("phase_journal_rename_failed"))?;
-    fsync(report_dir).map_err(|_| DeployError::incomplete("phase_journal_dir_fsync_failed"))?;
-    Ok(())
+    .is_err()
+    {
+        let _ = remove_owned_leaf_confirmed(report_dir, tmp);
+        return Err(DeployError::unknown("phase_journal_rename_failed"));
+    }
+    fsync(report_dir).map_err(|_| DeployError::unknown("phase_journal_dir_fsync_failed"))
+}
+
+pub(super) fn publish_phase_journal(
+    report_dir: &OwnedFd,
+    journal: &PhaseJournal,
+    uids: &[u32],
+) -> DRes<()> {
+    check_journal_test_fault(journal)?;
+    let mut raw = serde_json::to_vec_pretty(journal)
+        .map_err(|_| DeployError::incomplete("phase_journal_serialize_failed"))?;
+    raw.push(b'\n');
+    let owner = (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    );
+    let tmp = format!(
+        ".phase-journal.stage.{}.{}",
+        std::process::id(),
+        os_random_hex(4)?
+    );
+    if let Err(err) = write_exclusive_owned_bytes_in(report_dir, &tmp, &raw, 0o400, owner, uids) {
+        let _ = remove_owned_leaf_confirmed(report_dir, &tmp);
+        return Err(err);
+    }
+    commit_journal_stage(report_dir, &tmp)
 }
 
 pub(super) fn read_strict_json_in<T: for<'de> Deserialize<'de>>(

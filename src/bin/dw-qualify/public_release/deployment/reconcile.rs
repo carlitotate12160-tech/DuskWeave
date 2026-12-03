@@ -1,16 +1,14 @@
-//! Fresh-process read-only reconciliation of unapplied public HTTPS preparation state.
+//! Fresh-process read-only reconciliation of complete immutable unapplied public HTTPS preparation state.
 
 use super::super::custody::open_dir_nofollow;
 use super::super::descriptor::{
-    DESCRIPTOR_FILENAME, ExpectedVerifyPins, MAX_DESCRIPTOR_BYTES, PURPOSE,
-    PublicReleaseDescriptor, RUN_PROFILE, SCHEMA_REVISION,
+    ExpectedVerifyPins, PURPOSE, PublicReleaseDescriptor, RUN_PROFILE, SCHEMA_REVISION,
 };
-use super::super::package::verify_release;
 use super::super::sanitize_process_env;
 use super::super::source::{OperatorPins, verify_operator_source};
 use super::binding::PreparationReceipt;
 use super::catalog::verify_catalog_and_logins;
-use super::files::{open_existing_reconcile_lock, read_strict_json_in};
+use super::files::{PhaseJournal, open_existing_reconcile_lock, read_strict_json_in};
 use super::host::{HostSinks, observe_host_sinks};
 use super::host_pg::{check_quiescence, qualify_pg_service};
 use super::image::inspect_image_metadata;
@@ -19,6 +17,7 @@ use super::input::{
     ReconcileInput, check_root_euid, env_path, validate_window_bounds,
 };
 use super::install::verify_installed_binaries;
+use super::prepare::load_verified_package_fd;
 use super::process::{OperationBudget, docker_available_check};
 use super::provision_custody::verify_config_custody_readonly;
 use super::reconcile_checks::{verify_backup_preserved, verify_candidate_files};
@@ -45,6 +44,23 @@ pub(super) struct ReconcileSummary {
     pub pilot_ready: bool,
     pub applied_manifest: bool,
     pub applied_sql_row: bool,
+}
+
+fn verify_terminal_phase_journal(
+    journal: &PhaseJournal,
+    intent: &PreparationIntent,
+    receipt: &PreparationReceipt,
+) -> DRes<()> {
+    let ok = journal.qualification_ref == intent.qualification_ref
+        && journal.phase == "prepared_unapplied"
+        && journal.status == "PREPARED_UNAPPLIED"
+        && journal.replaced_leaves == receipt.replaced_leaves
+        && journal.database_custody_written
+        && journal.reason.is_none();
+    if !ok {
+        return Err(DeployError::refused("reconcile_terminal_journal_invalid"));
+    }
+    Ok(())
 }
 
 fn verify_intent_vs_env_and_cli(
@@ -155,6 +171,15 @@ fn load_reconcile_docs(
         DeployStatus::Refused,
     )?;
     verify_intent_vs_env_and_cli(&intent, &receipt, &intent_sha, input, env)?;
+    let (journal, _, _): (PhaseJournal, _, _) = read_strict_json_in(
+        report_dir,
+        "phase-journal.json",
+        &env.expected_uids,
+        &[0o400],
+        MAX_INTENT_BYTES,
+        DeployStatus::Refused,
+    )?;
+    verify_terminal_phase_journal(&journal, &intent, &receipt)?;
     Ok((intent, receipt, intent_sha))
 }
 
@@ -170,26 +195,7 @@ fn load_reconcile_package(
         expected_driver_tree: &intent.driver_tree,
         expected_image_digest: &intent.image_digest,
     };
-    verify_release(
-        Path::new(&intent.package_dir),
-        &v_pins,
-        Some(&env.expected_uids),
-        Some(&env.stop_at),
-        env.allow_synthetic_bundle,
-    )?;
-    let pkg_dir = open_dir_nofollow(
-        Path::new(&intent.package_dir),
-        &env.expected_uids,
-        &env.stop_at,
-    )?;
-    let (desc, _, _): (PublicReleaseDescriptor, _, _) = read_strict_json_in(
-        &pkg_dir,
-        DESCRIPTOR_FILENAME,
-        &env.expected_uids,
-        &[0o444, 0o400],
-        MAX_DESCRIPTOR_BYTES,
-        DeployStatus::Refused,
-    )?;
+    let (_pkg_dir, desc) = load_verified_package_fd(Path::new(&intent.package_dir), &v_pins, env)?;
     Ok(desc)
 }
 
@@ -200,7 +206,13 @@ fn verify_custody_and_catalog(
     receipt: &PreparationReceipt,
     budget: OperationBudget,
 ) -> DRes<()> {
-    let custody = verify_config_custody_readonly(env, &host.core, None, DeployStatus::Refused)?;
+    let (custody, env_sha) =
+        verify_config_custody_readonly(env, &host.core, None, DeployStatus::Refused)?;
+    if env_sha != receipt.environment_sha256 {
+        return Err(DeployError::refused(
+            "reconcile_environment_sha256_mismatch",
+        ));
+    }
     if (&custody.database, &custody.role_prefix, &custody.admin_role)
         != (&intent.database, &intent.role_prefix, &receipt.admin_role)
     {
@@ -224,6 +236,9 @@ fn verify_reconcile_host_and_db(
 ) -> DRes<(HostSinks, BTreeMap<String, String>)> {
     let host = observe_host_sinks(env, budget)?;
     let installed_hashes = verify_installed_binaries(env, desc, DeployStatus::Refused)?;
+    if installed_hashes != receipt.installed_hashes {
+        return Err(DeployError::refused("reconcile_installed_hashes_mismatch"));
+    }
     verify_backup_preserved(report_dir, receipt, env)?;
     inspect_image_metadata(&intent.image_digest, budget)?;
     verify_custody_and_catalog(env, &host, intent, receipt, budget)?;

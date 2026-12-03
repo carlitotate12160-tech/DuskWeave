@@ -354,6 +354,7 @@ pub(super) fn run(args: &[&str]) -> ExitCode {
         Some((&"verify", rest)) => emit_release_result(run_verify(rest)),
         Some((&"prepare-deployment", rest)) => deployment::run_prepare_cli(rest),
         Some((&"reconcile-deployment", rest)) => deployment::run_reconcile_cli(rest),
+        Some((&"__internal-pg-probe", rest)) => deployment::run_internal_probe_cli(rest),
         _ => {
             emit_json(&ErrorReport {
                 status: "REFUSED",

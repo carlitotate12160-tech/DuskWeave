@@ -5,18 +5,26 @@ use super::super::input::{
     validate_window_bounds,
 };
 use super::super::process::{OperationBudget, run_bounded_cmd};
+use super::deployment_resources::OwnedTempDir;
+use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
 fn subprocess_timeout_kills_process_group_and_reaps() {
+    let tmp = OwnedTempDir::new("proc_to");
+    let pid_file = tmp.path().join("desc.pid");
+    let script = format!(
+        "trap '' TERM; sleep 30 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "trap '' TERM; sleep 30 & wait"]);
+    cmd.args(["-c", &script]);
     let start = Instant::now();
     let err = run_bounded_cmd(
         cmd,
         Stdio::null(),
-        Duration::from_millis(120),
+        Duration::from_millis(200),
         Duration::from_millis(500),
         "test_timeout",
     )
@@ -25,6 +33,21 @@ fn subprocess_timeout_kills_process_group_and_reaps() {
     assert_eq!(err.status, DeployStatus::Unknown);
     assert_eq!(err.reason, "test_timeout_timeout");
     assert!(start.elapsed() < Duration::from_secs(3));
+    let raw_pid = fs::read_to_string(&pid_file).expect("descendant pid written");
+    let desc_pid: i32 = raw_pid.trim().parse().expect("valid descendant pid");
+    let pid = rustix::process::Pid::from_raw(desc_pid).expect("nonzero pid");
+    let mut gone = false;
+    for _ in 0..20 {
+        if matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        ) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(gone, "descendant process {desc_pid} must be terminated");
 }
 
 #[test]

@@ -1,27 +1,26 @@
-//! Isolated protected workspace, synthetic git/bundle builder, OCI linux/arm64 loader, and sudo root runner.
+//! Isolated protected workspace and synthetic git/bundle fixture builder.
 
 use super::super::super::descriptor::{
     BINARY_MEMBERS, DESCRIPTOR_FILENAME, FIXED_MEMBERS, MAX_DESCRIPTOR_BYTES, MemberEntry,
     PLATFORM, PUBLIC_ROOT_CERT_COUNT, PUBLIC_ROOT_MEMBER, PUBLIC_ROOT_SHA256, PUBLIC_ROOT_SIZE,
     PUBLIC_ROOT_SOURCE_REL, PUBLIC_ROOT_VERSION, PURPOSE, PublicReleaseDescriptor,
-    RELEASE_BASELINE_COMMIT, RELEASE_BASELINE_TREE, RUN_PROFILE, SCHEMA_REVISION, sha256_hex,
+    RELEASE_BASELINE_COMMIT, RELEASE_BASELINE_TREE, RUN_PROFILE, SCHEMA_REVISION, SCHEMA_VERSION,
+    sha256_hex,
 };
 use super::super::input::{DeployEnv, os_random_hex};
 use super::deployment_image_fixture::{
-    build_and_load_oci_arm64_image, cleanup_pg_artifacts, detect_pg_container_or_fail,
-    make_elf64_aarch64_bytes,
+    build_and_load_oci_arm64_image, detect_pg_container_or_fail, make_elf64_aarch64_bytes,
 };
+use super::deployment_resources::{OwnedDockerImage, OwnedTempDir, PgFixtureLedger};
 use rustix::process::{getegid, geteuid};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct TestWorkspace {
+    pub _temp_dir: OwnedTempDir,
     pub root: PathBuf,
     pub pkg_dir: PathBuf,
     pub op_dir: PathBuf,
@@ -33,36 +32,39 @@ pub(super) struct TestWorkspace {
     pub lock_path: PathBuf,
     pub build_commit: String,
     pub build_tree: String,
+    pub op_baseline_commit: String,
     pub op_commit: String,
     pub op_tree: String,
     pub op_sha256: String,
     pub descriptor_sha256: String,
     pub image_digest: String,
-    pub loaded_image_ref: Option<String>,
-    pub pg_database: Option<String>,
-    pub pg_role_prefix: Option<String>,
-    pub pg_container: String,
+    pub loaded_image: Option<OwnedDockerImage>,
+    pub pg_ledger: Option<PgFixtureLedger>,
+    pub pg_container: Option<String>,
+    pub pg_log_driver_none: bool,
 }
 
 impl Drop for TestWorkspace {
     fn drop(&mut self) {
-        if let (Some(db), Some(pfx)) = (&self.pg_database, &self.pg_role_prefix) {
-            cleanup_pg_artifacts(&self.pg_container, db, pfx);
+        if let Some(ledger) = self.pg_ledger.as_mut() {
+            ledger.observe_custody_owned_objects(&self.config_root);
+            ledger.cleanup_all();
         }
-        if let Some(ref img) = self.loaded_image_ref {
-            let _ = Command::new("docker").args(["rmi", "-f", img]).output();
+        if let Some(img) = self.loaded_image.as_mut() {
+            let _ = img.dispose_confirmed();
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+fn run_git(dir: &Path, args: &[&str], date: &str) -> String {
+    let out = Command::new("/usr/bin/git")
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "dw-test")
         .env("GIT_AUTHOR_EMAIL", "dw@test.local")
         .env("GIT_COMMITTER_NAME", "dw-test")
         .env("GIT_COMMITTER_EMAIL", "dw@test.local")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
         .args(args)
         .output()
         .expect("git invocation");
@@ -75,29 +77,46 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn init_git_repo(dir: &Path) -> (String, String, String, String) {
+fn init_git_repo(
+    dir: &Path,
+    flavor: &str,
+    base_date: &str,
+    cand_date: &str,
+) -> (String, String, String) {
     fs::create_dir_all(dir.join("src/bin/dw-qualify")).expect("mkdir src");
     fs::write(
         dir.join("Cargo.toml"),
-        "[package]\nname=\"dw-test\"\nversion=\"0.0.0\"\n",
+        format!("[package]\nname=\"dw-test-{flavor}\"\nversion=\"0.0.0\"\n"),
     )
     .expect("cargo toml");
-    fs::write(dir.join("src/bin/dw-qualify/main.rs"), "fn main() {}\n").expect("main.rs");
-    run_git(dir, &["init", "-q"]);
-    run_git(dir, &["add", "."]);
-    run_git(dir, &["commit", "-q", "-m", "base"]);
-    let base_commit = run_git(dir, &["rev-parse", "HEAD"]);
     fs::write(
         dir.join("src/bin/dw-qualify/main.rs"),
-        "fn main() { /* cand */ }\n",
+        format!("fn main() {{ /* {flavor}-base */ }}\n"),
+    )
+    .expect("main.rs");
+    run_git(dir, &["init", "-q"], base_date);
+    run_git(dir, &["add", "."], base_date);
+    run_git(
+        dir,
+        &["commit", "-q", "-m", &format!("{flavor}-base")],
+        base_date,
+    );
+    let base_commit = run_git(dir, &["rev-parse", "HEAD"], base_date);
+    fs::write(
+        dir.join("src/bin/dw-qualify/main.rs"),
+        format!("fn main() {{ /* {flavor}-cand */ }}\n"),
     )
     .expect("update main");
-    run_git(dir, &["add", "src/bin/dw-qualify/main.rs"]);
-    run_git(dir, &["commit", "-q", "-m", "cand"]);
-    let head_commit = run_git(dir, &["rev-parse", "HEAD"]);
-    let head_tree = run_git(dir, &["rev-parse", "HEAD^{tree}"]);
+    run_git(dir, &["add", "src/bin/dw-qualify/main.rs"], cand_date);
+    run_git(
+        dir,
+        &["commit", "-q", "-m", &format!("{flavor}-cand")],
+        cand_date,
+    );
+    let head_commit = run_git(dir, &["rev-parse", "HEAD"], cand_date);
+    let head_tree = run_git(dir, &["rev-parse", "HEAD^{tree}"], cand_date);
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    (base_commit, head_commit, head_tree, String::new())
+    (base_commit, head_commit, head_tree)
 }
 
 fn chmod_dirs_0755(dir: &Path) {
@@ -172,7 +191,7 @@ struct FixtureBundleArgs<'a> {
 struct FixtureImageAssets {
     bins: BTreeMap<&'static str, Vec<u8>>,
     ca_bytes: Vec<u8>,
-    loaded_image_ref: Option<String>,
+    loaded_image: Option<OwnedDockerImage>,
     image_digest: String,
 }
 
@@ -182,7 +201,7 @@ fn write_package_bundle(args: &FixtureBundleArgs<'_>, img: &FixtureImageAssets) 
         .map(|m| write_one_pkg_member(args.pkg_dir, m, &img.bins, &img.ca_bytes, args.tag))
         .collect();
     let desc = PublicReleaseDescriptor {
-        schema_version: 1,
+        schema_version: SCHEMA_VERSION,
         schema_revision: SCHEMA_REVISION.to_owned(),
         purpose: PURPOSE.to_owned(),
         run_profile: RUN_PROFILE.to_owned(),
@@ -194,9 +213,9 @@ fn write_package_bundle(args: &FixtureBundleArgs<'_>, img: &FixtureImageAssets) 
         driver_commit: args.op_commit.to_owned(),
         driver_tree: args.op_tree.to_owned(),
         image_ref: img
-            .loaded_image_ref
-            .clone()
-            .unwrap_or_else(|| "dw-pdc-test:offline".to_owned()),
+            .loaded_image
+            .as_ref()
+            .map_or_else(|| "dw-pdc-fix1:offline".to_owned(), |i| i.repo_tag.clone()),
         image_digest: img.image_digest.clone(),
         public_root_version: PUBLIC_ROOT_VERSION.to_owned(),
         public_root_sha256: PUBLIC_ROOT_SHA256.to_owned(),
@@ -291,7 +310,11 @@ fn init_host_accounts_and_bins(root: &Path) {
     .unwrap();
     fs::write(root.join("group"), format!("nogroup:x:{core_gid}:\n")).unwrap();
     let sudoers = root.join("sudoers");
-    fs::write(&sudoers, format!("{core_acc} ALL=(root) NOPASSWD: /usr/local/libexec/duskweave/dw-boundary-launcher \"\"\n")).unwrap();
+    fs::write(
+        &sudoers,
+        format!("{core_acc} ALL=(root) NOPASSWD: /usr/local/libexec/duskweave/dw-boundary-launcher \"\"\n"),
+    )
+    .unwrap();
     fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o400)).unwrap();
     for b in BINARY_MEMBERS {
         let p = install_bin_dir.join(b);
@@ -300,44 +323,45 @@ fn init_host_accounts_and_bins(root: &Path) {
     }
 }
 
-fn build_fixture_bins_and_image(tag: &str, id: u64, with_docker_image: bool) -> FixtureImageAssets {
+fn build_fixture_bins_and_image(tag: &str, with_docker_image: bool) -> FixtureImageAssets {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ca_bytes = fs::read(repo_root.join(PUBLIC_ROOT_SOURCE_REL)).expect("read repo CA");
     let mut bins = BTreeMap::new();
     for b in BINARY_MEMBERS {
         bins.insert(b, make_elf64_aarch64_bytes(&format!("cand-{b}-{tag}")));
     }
-    let (loaded_image_ref, image_digest) = if with_docker_image {
-        let (r, d) = build_and_load_oci_arm64_image(
-            &format!("{}_{}", std::process::id(), id),
+    let (loaded_image, image_digest) = if with_docker_image {
+        let img = build_and_load_oci_arm64_image(
+            tag,
             &bins["dw-dns-capture"],
             &bins["dw-dns-exporter"],
             &ca_bytes,
         );
-        (Some(r), d)
+        let d = img.digest.clone();
+        (Some(img), d)
     } else {
         (None, format!("sha256:{}", sha256_hex(b"dummy-img")))
     };
     FixtureImageAssets {
         bins,
         ca_bytes,
-        loaded_image_ref,
+        loaded_image,
         image_digest,
     }
 }
 
 impl TestWorkspace {
-    pub(super) fn create(tag: &str, with_docker_image: bool) -> (Self, String, String, String) {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("dw_pdc_{}_{}_{}", tag, std::process::id(), id));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create workspace");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod workspace");
+    pub(super) fn create(tag: &str, with_docker_image: bool, needs_pg: bool) -> Self {
+        let temp_dir = OwnedTempDir::new(tag);
+        let root = temp_dir.path().to_path_buf();
         let op_dir = root.join("op-src");
-        let (_, op_commit, op_tree, _) = init_git_repo(&op_dir);
+        let (op_baseline_commit, op_commit, op_tree) =
+            init_git_repo(&op_dir, "op", "1700000100 +0000", "1700000200 +0000");
         let src_dir = root.join("build-src");
-        let (baseline_commit, build_commit, build_tree, _) = init_git_repo(&src_dir);
+        let (_build_base, build_commit, build_tree) =
+            init_git_repo(&src_dir, "build", "1700000300 +0000", "1700000400 +0000");
+        assert_ne!(op_commit, build_commit);
+        assert_ne!(op_tree, build_tree);
         let op_exe_bytes = make_elf64_aarch64_bytes("dw-qualify-test-op");
         let op_sha256 = sha256_hex(&op_exe_bytes);
         let op_exe = root.join("dw-qualify-op");
@@ -346,7 +370,7 @@ impl TestWorkspace {
         let pkg_dir = root.join("package");
         fs::create_dir_all(&pkg_dir).expect("mkdir pkg");
         fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o755)).expect("chmod pkg");
-        let img = build_fixture_bins_and_image(tag, id, with_docker_image);
+        let img = build_fixture_bins_and_image(tag, with_docker_image);
         let descriptor_sha256 = write_package_bundle(
             &FixtureBundleArgs {
                 pkg_dir: &pkg_dir,
@@ -360,13 +384,16 @@ impl TestWorkspace {
         );
         init_host_dirs_and_proc(&root, &op_dir, &src_dir);
         init_host_accounts_and_bins(&root);
-        let (pg_container, _log_none) = if geteuid().as_raw() == 0 {
-            detect_pg_container_or_fail()
+        let (pg_container, pg_log_driver_none, pg_ledger) = if needs_pg {
+            let (ctr, log_none) = detect_pg_container_or_fail();
+            let ledger = PgFixtureLedger::new(ctr.clone());
+            (Some(ctr), log_none, Some(ledger))
         } else {
-            ("dw-live-dns-20261030-pg".to_owned(), true)
+            (None, true, None)
         };
         let etc_dir = root.join("etc/duskweave/m1");
-        let ws = Self {
+        Self {
+            _temp_dir: temp_dir,
             report_root: root.join("srv/duskweave/reports/candidate"),
             config_root: etc_dir.join("candidate"),
             active_manifest: etc_dir.join("deployment.json"),
@@ -378,32 +405,27 @@ impl TestWorkspace {
             op_exe,
             build_commit,
             build_tree,
+            op_baseline_commit,
             op_commit,
             op_tree,
             op_sha256,
             descriptor_sha256,
             image_digest: img.image_digest,
-            loaded_image_ref: img.loaded_image_ref,
-            pg_database: None,
-            pg_role_prefix: None,
+            loaded_image: img.loaded_image,
+            pg_ledger,
             pg_container,
-        };
-        (
-            ws,
-            baseline_commit,
-            os_random_hex(2).unwrap(),
-            op_sha256_stub(),
-        )
+            pg_log_driver_none,
+        }
     }
 
-    pub(super) fn deploy_env(&mut self, baseline_commit: &str, verify_visudo: bool) -> DeployEnv {
+    pub(super) fn deploy_env(&self, verify_visudo: bool) -> DeployEnv {
         let uid = geteuid().as_raw();
         let mut env = DeployEnv::production();
         env.stop_at = self.root.clone();
         env.expected_uids = vec![uid];
         env.operator_exe_uids = vec![uid];
         env.operator_source_root = self.op_dir.clone();
-        env.operator_baseline_commit = Some(baseline_commit.to_owned());
+        env.operator_baseline_commit = Some(self.op_baseline_commit.clone());
         env.operator_exe_override = Some(self.op_exe.clone());
         env.report_root = self.report_root.clone();
         env.config_root = self.config_root.clone();
@@ -424,22 +446,17 @@ impl TestWorkspace {
         env.passwd_path = self.root.join("passwd");
         env.group_path = self.root.join("group");
         env.core_account_name = "nobody".to_owned();
-        if geteuid().as_raw() == 0 {
-            let (pg_ctr, log_none) = detect_pg_container_or_fail();
-            env.pg_container = pg_ctr;
-            env.require_log_driver_none = log_none;
+        if let Some(ref ctr) = self.pg_container {
+            env.pg_container = ctr.clone();
+            env.require_log_driver_none = self.pg_log_driver_none;
         }
         env.expected_pg_image = None;
         env.retained_dbs = Vec::new();
         env.allow_synthetic_bundle = true;
         env.require_root_euid = geteuid().as_raw() == 0;
-        let rand = os_random_hex(3).unwrap();
-        let db = format!("dw_native_pdc_{rand}");
-        let pfx = format!("dw_pdc_{rand}");
-        self.pg_database = Some(db.clone());
-        self.pg_role_prefix = Some(pfx.clone());
-        env.database = db;
-        env.role_prefix = pfx;
+        let rand = os_random_hex(3).expect("db rand");
+        env.database = format!("dw_native_pdc_fix1_{rand}");
+        env.role_prefix = format!("dw_pdc_fix1_{rand}");
         env
     }
 
@@ -473,8 +490,4 @@ impl TestWorkspace {
             (now_ms + 300_000).to_string(),
         ]
     }
-}
-
-fn op_sha256_stub() -> String {
-    String::new()
 }

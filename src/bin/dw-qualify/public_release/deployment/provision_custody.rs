@@ -259,7 +259,7 @@ pub(super) fn verify_config_custody_readonly(
     core: &CoreAccount,
     expected_doc: Option<&OwnerCustodyDoc>,
     err_status: DeployStatus,
-) -> DRes<OwnerCustodyDoc> {
+) -> DRes<(OwnerCustodyDoc, String)> {
     let e_stat = custody_err_status(err_status);
     let cfg_dir = open_and_check_custody_dir(env, core, e_stat, err_status)?;
     let (doc, _, _): (OwnerCustodyDoc, _, _) = read_strict_json_in(
@@ -273,8 +273,8 @@ pub(super) fn verify_config_custody_readonly(
     check_expected_custody_doc(&doc, expected_doc, err_status)?;
     let core_uids = [core.uid];
     verify_custody_dsns(&cfg_dir, &doc, &core_uids, e_stat, err_status)?;
-    verify_environment_json(&cfg_dir, env, &core_uids, &doc, err_status)?;
-    Ok(doc)
+    let env_sha = verify_environment_json(&cfg_dir, env, &core_uids, &doc, err_status)?;
+    Ok((doc, env_sha))
 }
 
 fn verify_environment_json(
@@ -283,8 +283,8 @@ fn verify_environment_json(
     core_uids: &[u32],
     doc: &OwnerCustodyDoc,
     err_status: DeployStatus,
-) -> DRes<()> {
-    let (env_map, _, _): (BTreeMap<String, String>, _, _) = read_strict_json_in(
+) -> DRes<String> {
+    let (env_map, _, env_sha): (BTreeMap<String, String>, _, _) = read_strict_json_in(
         cfg_dir,
         "environment.json",
         core_uids,
@@ -310,5 +310,5 @@ fn verify_environment_json(
     if actual != (Some("file"), Some(ctrl_s.as_ref()), true, 8, false) {
         return Err(DeployError::at(err_status, "environment_json_invalid"));
     }
-    Ok(())
+    Ok(env_sha)
 }

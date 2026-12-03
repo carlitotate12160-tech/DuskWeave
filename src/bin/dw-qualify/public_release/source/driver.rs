@@ -115,13 +115,43 @@ fn verify_operator_binary(
     Ok(())
 }
 
+fn verify_same_dir_inode(
+    src_fd: &rustix::fd::OwnedFd,
+    toplevel: &Path,
+    expected_uids: &[u32],
+    stop_at: &Path,
+) -> Result<(), ReleaseError> {
+    let top_fd = open_dir_nofollow(toplevel, expected_uids, stop_at)?;
+    let st_src = fstat(src_fd).map_err(|_| ReleaseError::refused("operator_source_stat_failed"))?;
+    let st_top =
+        fstat(&top_fd).map_err(|_| ReleaseError::refused("operator_source_stat_failed"))?;
+    if (st_src.st_dev, st_src.st_ino) != (st_top.st_dev, st_top.st_ino) {
+        return Err(ReleaseError::refused("operator_source_not_git_root"));
+    }
+    Ok(())
+}
+
+fn verify_operator_git_root(
+    source_root: &Path,
+    src_fd: &rustix::fd::OwnedFd,
+    expected_uids: &[u32],
+    stop_at: &Path,
+) -> Result<(), ReleaseError> {
+    if run_git_text(source_root, &["rev-parse", "--is-inside-work-tree"])?.trim() != "true" {
+        return Err(ReleaseError::refused("operator_source_not_git_worktree"));
+    }
+    let toplevel_raw = run_git_text(source_root, &["rev-parse", "--show-toplevel"])?;
+    let toplevel = Path::new(toplevel_raw.trim());
+    if toplevel != source_root {
+        return Err(ReleaseError::refused("operator_source_not_git_root"));
+    }
+    verify_same_dir_inode(src_fd, toplevel, expected_uids, stop_at)
+}
+
 fn verify_operator_head_and_tree(
     source_root: &Path,
     pins: &OperatorPins<'_>,
 ) -> Result<String, ReleaseError> {
-    if run_git_text(source_root, &["rev-parse", "--is-inside-work-tree"])?.trim() != "true" {
-        return Err(ReleaseError::refused("operator_source_not_git_worktree"));
-    }
     let head = rev_parse_hex40(source_root, "HEAD")?;
     let tree = rev_parse_hex40(source_root, &format!("{head}^{{tree}}"))?;
     check_pin_pair(&head, pins.operator_commit, "operator_commit_mismatch")?;
@@ -154,6 +184,7 @@ pub(in super::super) fn verify_operator_source(
 ) -> Result<(), ReleaseError> {
     validate_operator_pins(pins)?;
     let src_fd = open_dir_nofollow(source_root, expected_uids, stop_at)?;
+    verify_operator_git_root(source_root, &src_fd, expected_uids, stop_at)?;
     check_no_root_build_rs(&src_fd)?;
     verify_operator_git_pins(source_root, &src_fd, pins, expected_uids, baseline_commit)?;
     check_clean_git_worktree(source_root)?;

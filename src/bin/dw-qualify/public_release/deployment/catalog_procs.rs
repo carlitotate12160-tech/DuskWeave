@@ -1,4 +1,4 @@
-//! Verification of the 29 PostgreSQL 0041 stored functions and role EXECUTE ACLs.
+//! Verification of the 29 PostgreSQL 0041 stored functions, complete signatures, configs, and ACLs.
 
 use super::super::descriptor::sha256_hex;
 use super::input::{DRes, DeployError, DeployStatus};
@@ -8,6 +8,18 @@ use super::migrations::{
 };
 use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
 use postgres::Client;
+
+const PROC_QUERY_SQL: &str = concat!(
+    "SELECT p.oid, l.lanname, p.prosecdef, p.provolatile::text, p.proconfig, p.prosrc, ",
+    "p.pronargs, pg_catalog.pg_get_userbyid(p.proowner), p.prokind::text, p.proretset, ",
+    "p.pronargdefaults, pg_catalog.format_type(p.prorettype, NULL), ",
+    "ARRAY(SELECT pg_catalog.format_type(t, NULL) FROM unnest(p.proargtypes) WITH ORDINALITY AS a(t, ord) ORDER BY ord), ",
+    "p.proargmodes::text[] ",
+    "FROM pg_catalog.pg_proc p ",
+    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ",
+    "JOIN pg_catalog.pg_language l ON l.oid = p.prolang ",
+    "WHERE n.nspname = $1 AND p.proname = $2"
+);
 
 fn expected_exec_group(qual: &str) -> DRes<Option<&'static str>> {
     if BROKER_FUNCS.contains(&qual) {
@@ -39,6 +51,58 @@ fn build_roles_to_check(
     Ok(roles_to_check)
 }
 
+fn exact_proconfig_matches(proconfig: Option<Vec<String>>, expected_sp: &str) -> bool {
+    let Some(items) = proconfig else {
+        return false;
+    };
+    if items.len() != 1 {
+        return false;
+    }
+    items[0]
+        .strip_prefix("search_path=")
+        .is_some_and(|v| normalize_search_path(v) == expected_sp)
+}
+
+fn modes_match(actual: Option<Vec<String>>, expected: &[char]) -> bool {
+    match actual {
+        None => expected.iter().all(|&m| m == 'i'),
+        Some(modes) => {
+            modes.len() == expected.len()
+                && modes
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(a, b)| a.len() == 1 && a.starts_with(*b))
+        }
+    }
+}
+
+fn verify_proc_signature(
+    row: &postgres::Row,
+    exp: &ExpectedProc,
+    qual: &str,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let prokind: String = row.get(8);
+    let proretset: bool = row.get(9);
+    let pronargdefaults: i16 = row.get(10);
+    let return_type: String = row.get(11);
+    let arg_types: Vec<String> = row.get(12);
+    let arg_modes: Option<Vec<String>> = row.get(13);
+    let sig_ok = prokind == "f"
+        && proretset == exp.returns_set
+        && pronargdefaults == 0
+        && return_type == exp.return_type
+        && arg_types == exp.arg_types
+        && modes_match(arg_modes, &exp.arg_modes);
+    if !sig_ok {
+        return Err(DeployError::at(
+            err_status,
+            format!("proc_signature_mismatch:{qual}"),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_proc_metadata(
     row: &postgres::Row,
     exp: &ExpectedProc,
@@ -54,10 +118,7 @@ fn verify_proc_metadata(
     let prosrc: String = row.get(5);
     let nargs: i16 = row.get(6);
     let owner: String = row.get(7);
-    let sp_ok = proconfig.unwrap_or_default().into_iter().any(|item| {
-        item.strip_prefix("search_path=")
-            .is_some_and(|v| normalize_search_path(v) == exp.search_path)
-    });
+    let sp_ok = exact_proconfig_matches(proconfig, &exp.search_path);
     let body_sha = sha256_hex(prosrc.replace("\r\n", "\n").as_bytes());
     let actual = (lang, secdef, vol, sp_ok, nargs, owner, body_sha);
     let expected = (
@@ -75,6 +136,7 @@ fn verify_proc_metadata(
             format!("proc_definition_mismatch:{qual}"),
         ));
     }
+    verify_proc_signature(row, exp, qual, err_status)?;
     Ok(oid)
 }
 
@@ -89,7 +151,7 @@ fn check_proc_role_exec(
 ) -> DRes<()> {
     let can_exec: bool = client
         .query_one(
-            "SELECT has_function_privilege($1, $2::oid, 'EXECUTE')",
+            "SELECT pg_catalog.has_function_privilege($1, $2::oid, 'EXECUTE')",
             &[&role_name, &oid],
         )
         .map_err(|_| DeployError::at(err_status, "proc_role_acl_failed"))?
@@ -112,7 +174,7 @@ fn verify_proc_acls(
 ) -> DRes<()> {
     let pub_exec: bool = client
         .query_one(
-            "SELECT has_function_privilege('public', $1::oid, 'EXECUTE')",
+            "SELECT pg_catalog.has_function_privilege('public', $1::oid, 'EXECUTE')",
             &[&oid],
         )
         .map_err(|_| DeployError::at(err_status, "proc_public_acl_failed"))?
@@ -147,12 +209,7 @@ fn verify_one_proc(
     err_status: DeployStatus,
 ) -> DRes<()> {
     let rows = client
-        .query(
-            "SELECT p.oid, l.lanname, p.prosecdef, p.provolatile::text, p.proconfig, p.prosrc, p.pronargs, pg_get_userbyid(p.proowner) \
-             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang \
-             WHERE n.nspname=$1 AND p.proname=$2",
-            &[&exp.schema, &exp.name],
-        )
+        .query(PROC_QUERY_SQL, &[&exp.schema, &exp.name])
         .map_err(|_| DeployError::at(err_status, format!("proc_query_failed:{qual}")))?;
     if rows.len() != 1 {
         return Err(DeployError::at(
@@ -169,6 +226,9 @@ pub(super) fn verify_29_procs_and_acls(
     doc: &OwnerCustodyDoc,
     err_status: DeployStatus,
 ) -> DRes<()> {
+    client
+        .batch_execute("SET search_path = pg_catalog;")
+        .map_err(|_| DeployError::at(err_status, "proc_search_path_setup_failed"))?;
     let expected = extract_final_procs()?;
     let roles_to_check = build_roles_to_check(doc, err_status)?;
     for qual in BROKER_FUNCS

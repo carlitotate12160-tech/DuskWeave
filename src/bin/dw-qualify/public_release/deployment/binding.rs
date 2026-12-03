@@ -1,4 +1,4 @@
-//! Unapplied candidate-manifest/sql-row rendering and final preparation receipt commitment.
+//! Unapplied candidate-manifest/sql-row rendering and final preparation receipt + terminal journal publication.
 
 use super::super::custody::{fsync_dirs, open_dir_nofollow};
 use super::super::descriptor::{PURPOSE, RUN_PROFILE};
@@ -96,7 +96,7 @@ pub(super) fn build_candidate_manifest(
         qualification_ref: intent.qualification_ref.clone(),
         run_profile: RUN_PROFILE.to_owned(),
         purpose: PURPOSE.to_owned(),
-        release_sha256: get_h("dw-control")?,
+        release_sha256: get_h("duskweave")?,
         launcher_sha256: get_h("dw-boundary-launcher")?,
         capture_sha256: get_h("dw-dns-capture")?,
         exporter_sha256: get_h("dw-dns-exporter")?,
@@ -206,13 +206,37 @@ fn sync_report_dirs(env: &DeployEnv, report_dir: &OwnedFd) -> DRes<()> {
     let p = env
         .report_root
         .parent()
-        .ok_or_else(|| DeployError::incomplete("report_root_missing_parent"))?;
-    let parent_dir = open_dir_nofollow(p, &env.expected_uids, &env.stop_at)?;
-    fsync_dirs(&[report_dir, &parent_dir])?;
+        .ok_or_else(|| DeployError::unknown("report_root_missing_parent"))?;
+    let parent_dir = open_dir_nofollow(p, &env.expected_uids, &env.stop_at)
+        .map_err(|e| DeployError::unknown(e.reason))?;
+    fsync_dirs(&[report_dir, &parent_dir]).map_err(|e| DeployError::unknown(e.reason))?;
     Ok(())
 }
 
-fn publish_receipt_and_sync(
+fn record_incomplete_before_terminal(
+    env: &DeployEnv,
+    report_dir: &OwnedFd,
+    inp: &BindingInputs<'_>,
+    err: DeployError,
+) -> DeployError {
+    let incomplete = PhaseJournal {
+        qualification_ref: inp.intent.qualification_ref.clone(),
+        phase: "receipt_written_unsealed".to_owned(),
+        status: "INCOMPLETE".to_owned(),
+        replaced_leaves: inp.install.replaced_leaves.clone(),
+        database_custody_written: true,
+        reason: Some(err.reason.clone()),
+    };
+    if publish_phase_journal(report_dir, &incomplete, &env.expected_uids).is_err() {
+        return DeployError::unknown(format!(
+            "terminal_journal_incomplete_disposition_unresolved:{}",
+            err.reason
+        ));
+    }
+    err
+}
+
+fn publish_receipt_then_verify_then_terminal(
     env: &DeployEnv,
     report_dir: &OwnedFd,
     inp: &BindingInputs<'_>,
@@ -225,7 +249,21 @@ fn publish_receipt_and_sync(
         0o400,
         &env.expected_uids,
     )?;
-    let journal = PhaseJournal {
+    sync_report_dirs(env, report_dir)?;
+    let final_checks =
+        verify_active_manifest_unchanged(env, inp.prev_manifest, DeployStatus::Incomplete)
+            .and_then(|()| {
+                validate_window_bounds(
+                    inp.intent.valid_from_ms,
+                    inp.intent.valid_until_ms,
+                    pre_commit_now_ms(env)?,
+                )
+                .map_err(|_| DeployError::blocked("validity_window_expired_before_commit"))
+            });
+    if let Err(err) = final_checks {
+        return Err(record_incomplete_before_terminal(env, report_dir, inp, err));
+    }
+    let terminal_journal = PhaseJournal {
         qualification_ref: inp.intent.qualification_ref.clone(),
         phase: "prepared_unapplied".to_owned(),
         status: "PREPARED_UNAPPLIED".to_owned(),
@@ -233,8 +271,9 @@ fn publish_receipt_and_sync(
         database_custody_written: true,
         reason: None,
     };
-    publish_phase_journal(report_dir, &journal, &env.expected_uids)?;
-    verify_active_manifest_unchanged(env, inp.prev_manifest, DeployStatus::Incomplete)?;
+    publish_phase_journal(report_dir, &terminal_journal, &env.expected_uids).map_err(|e| {
+        DeployError::unknown(format!("terminal_phase_journal_unresolved:{}", e.reason))
+    })?;
     sync_report_dirs(env, report_dir)
 }
 
@@ -269,15 +308,8 @@ pub(super) fn finalize_unapplied_binding(
 ) -> DRes<PreparationReceipt> {
     let probed_roles =
         verify_catalog_and_logins(env, inp.custody, DeployStatus::Incomplete, budget)?;
-    validate_window_bounds(
-        inp.intent.valid_from_ms,
-        inp.intent.valid_until_ms,
-        pre_commit_now_ms(env)?,
-    )
-    .map_err(|_| DeployError::blocked("validity_window_expired_before_commit"))?;
-    verify_active_manifest_unchanged(env, inp.prev_manifest, DeployStatus::Incomplete)?;
     let (cand_manifest_sha, cand_sql_sha) = write_candidate_artifacts(env, report_dir, inp)?;
     let receipt = build_receipt(inp, probed_roles, cand_manifest_sha, cand_sql_sha);
-    publish_receipt_and_sync(env, report_dir, inp, &receipt)?;
+    publish_receipt_then_verify_then_terminal(env, report_dir, inp, &receipt)?;
     Ok(receipt)
 }
