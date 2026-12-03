@@ -48,7 +48,9 @@ fn main() -> ExitCode {
     }
     eprintln!("usage: dw-qualify check-links --root DIRECTORY");
     #[cfg(feature = "operator-tooling")]
-    eprintln!("       dw-qualify public-release <package|verify> ...");
+    eprintln!(
+        "       dw-qualify public-release <package|verify|prepare-deployment|reconcile-deployment> ..."
+    );
     ExitCode::from(2)
 }
 

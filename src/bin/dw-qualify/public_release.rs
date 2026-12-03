@@ -1,6 +1,7 @@
 //! Opt-in public HTTPS release packaging and verification CLI orchestration.
 
 mod custody;
+mod deployment;
 mod descriptor;
 mod package;
 mod source;
@@ -337,24 +338,29 @@ fn run_verify(args: &[&str]) -> Result<ReleaseSummary, ReleaseError> {
     package::verify_release(&pkg, &pins, None, None, false)
 }
 
-pub(super) fn run(args: &[&str]) -> ExitCode {
-    let result = match args.split_first() {
-        Some((&"package", rest)) => run_package(rest),
-        Some((&"verify", rest)) => run_verify(rest),
-        _ => {
-            emit_json(&ErrorReport {
-                status: "REFUSED",
-                reason: "unknown_public_release_subcommand",
-            });
-            return ExitCode::from(2);
-        }
-    };
+fn emit_release_result(result: Result<ReleaseSummary, ReleaseError>) -> ExitCode {
     match result {
         Ok(summary) => {
             emit_json(&summary);
             ExitCode::SUCCESS
         }
         Err(err) => emit_error(&err),
+    }
+}
+
+pub(super) fn run(args: &[&str]) -> ExitCode {
+    match args.split_first() {
+        Some((&"package", rest)) => emit_release_result(run_package(rest)),
+        Some((&"verify", rest)) => emit_release_result(run_verify(rest)),
+        Some((&"prepare-deployment", rest)) => deployment::run_prepare_cli(rest),
+        Some((&"reconcile-deployment", rest)) => deployment::run_reconcile_cli(rest),
+        _ => {
+            emit_json(&ErrorReport {
+                status: "REFUSED",
+                reason: "unknown_public_release_subcommand",
+            });
+            ExitCode::from(2)
+        }
     }
 }
 
