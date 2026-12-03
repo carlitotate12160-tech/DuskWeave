@@ -1,5 +1,6 @@
 //! Custody-first PostgreSQL 0041 database, canonical group, and scoped-login provisioning.
 
+pub(super) mod acquisition;
 mod cluster;
 
 use super::super::custody::{CustodyCtx, create_exclusive_dir_in, fsync_dirs, open_dir_nofollow};
@@ -12,14 +13,16 @@ use super::process::{OperationBudget, run_psql_protected_stdin};
 use super::provision_custody::{
     OwnerCustodyDoc, build_custody_doc, verify_config_custody_readonly, write_core_runtime_files,
 };
-use cluster::{check_pg_preconditions, create_roles_and_closed_db};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, Mode, fchmod, fchown, statat};
 use rustix::io::Errno;
 use std::path::Path;
 
 #[cfg(test)]
-pub(super) use cluster::build_roles_and_closed_db_sql;
+pub(super) use cluster::{
+    build_create_closed_db_sql, build_role_transaction_sql, check_pg_preconditions,
+    create_roles_and_closed_db,
+};
 
 fn split_parent_leaf<'a>(path: &'a Path, tag: &str) -> DRes<(&'a Path, &'a str)> {
     let parent = path
@@ -115,7 +118,7 @@ fn setup_custody_and_roles(
     suffix: &str,
     budget: OperationBudget,
 ) -> DRes<(OwnedFd, OwnerCustodyDoc)> {
-    let existing_groups = check_pg_preconditions(env, suffix, budget)?;
+    let existing_groups = cluster::check_pg_preconditions(env, suffix, budget)?;
     let doc = build_custody_doc(qref, env, suffix)?;
     let cfg_dir = create_config_root_and_custody(env, core, &doc)?;
     let journal = PhaseJournal {
@@ -127,7 +130,9 @@ fn setup_custody_and_roles(
         reason: None,
     };
     publish_phase_journal(report_dir, &journal, &env.expected_uids)?;
-    create_roles_and_closed_db(env, &doc, &existing_groups, budget)?;
+    let (roles_batch, db_acq) =
+        cluster::create_roles_and_closed_db(env, &doc, &existing_groups, budget)?;
+    acquisition::validate_bootstrap_principals(&doc, &roles_batch, &db_acq)?;
     Ok((cfg_dir, doc))
 }
 

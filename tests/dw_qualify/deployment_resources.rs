@@ -1,12 +1,14 @@
 //! Exclusive fixture temp roots, owned OCI images, and proven-OID PostgreSQL cleanup ledger.
 
 use super::super::input::os_random_hex;
-use super::super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
+use super::super::provision::acquisition::{CreatedRolesBatch, DbAcquisition};
+use super::super::test_hooks::{self, AcquisitionEvent};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 pub(super) struct OwnedTempDir {
     path: PathBuf,
@@ -149,7 +151,7 @@ pub(super) fn run_psql_admin_strict(
 pub(super) struct OwnedRoleRecord {
     pub name: String,
     pub oid: u32,
-    pub marker: Option<String>,
+    pub marker: String,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +165,7 @@ pub(super) struct PgFixtureLedger {
     container: String,
     dbs: Vec<OwnedDbRecord>,
     roles: Vec<OwnedRoleRecord>,
+    retained_service_groups: Vec<String>,
     unknown_retained: Vec<String>,
 }
 
@@ -172,6 +175,7 @@ impl PgFixtureLedger {
             container,
             dbs: Vec::new(),
             roles: Vec::new(),
+            retained_service_groups: Vec::new(),
             unknown_retained: Vec::new(),
         }
     }
@@ -182,6 +186,9 @@ impl PgFixtureLedger {
         marker: &str,
         attrs_sql: &str,
     ) -> Result<OwnedRoleRecord, String> {
+        if marker.is_empty() {
+            return Err("role_marker_empty".to_owned());
+        }
         let sql = format!(
             "BEGIN;\n\
              CREATE ROLE {name} {attrs_sql};\n\
@@ -201,7 +208,7 @@ impl PgFixtureLedger {
         let rec = OwnedRoleRecord {
             name: name.to_owned(),
             oid,
-            marker: Some(marker.to_owned()),
+            marker: marker.to_owned(),
         };
         self.roles.push(rec.clone());
         Ok(rec)
@@ -242,72 +249,72 @@ impl PgFixtureLedger {
         Ok(rec)
     }
 
-    fn record_exact_role_if_present(&mut self, role_name: &str) -> Option<u32> {
-        let sql = format!("SELECT oid::text FROM pg_roles WHERE rolname = '{role_name}';\n");
-        let out = run_psql_admin_strict(&self.container, "postgres", &sql).ok()?;
-        let oid = out.trim().parse::<u32>().ok()?;
-        if !self
-            .roles
-            .iter()
-            .any(|r| r.oid == oid && r.name == role_name)
-        {
-            self.roles.push(OwnedRoleRecord {
-                name: role_name.to_owned(),
-                oid,
-                marker: None,
-            });
-        }
-        Some(oid)
-    }
-
-    fn record_owned_db_if_matching(&mut self, db_name: &str, admin_oid: u32) {
-        let db_sql = format!(
-            "SELECT oid::text || '|' || datdba::text FROM pg_database WHERE datname = '{db_name}';\n"
-        );
-        let Ok(out) = run_psql_admin_strict(&self.container, "postgres", &db_sql) else {
-            return;
-        };
-        let Some((oid_s, dba_s)) = out.trim().split_once('|') else {
-            return;
-        };
-        let (Ok(oid), Ok(dba)) = (oid_s.parse::<u32>(), dba_s.parse::<u32>()) else {
-            return;
-        };
-        if dba == admin_oid && !self.dbs.iter().any(|d| d.oid == oid && d.name == db_name) {
-            self.dbs.push(OwnedDbRecord {
-                name: db_name.to_owned(),
-                oid,
-                owner_oid: admin_oid,
-            });
-        }
-    }
-
-    pub(super) fn observe_custody_owned_objects(&mut self, config_root: &Path) {
-        let custody_path = config_root.join("owner-custody.json");
-        let Ok(raw) = fs::read_to_string(&custody_path) else {
-            return;
-        };
-        let Ok(doc) = serde_json::from_str::<OwnerCustodyDoc>(&raw) else {
-            return;
-        };
-        let admin_oid = self.record_exact_role_if_present(&doc.admin_role);
-        for spec in &CANONICAL_ROLE_SPECS {
-            if let Some(login) = doc.logins.get(spec.key) {
-                let _ = self.record_exact_role_if_present(&login.role);
+    pub(super) fn record_created_roles(&mut self, batch: &CreatedRolesBatch) {
+        for group in &batch.retained_service_groups {
+            if !self.retained_service_groups.contains(group) {
+                self.retained_service_groups.push(group.clone());
             }
         }
-        if let Some(a_oid) = admin_oid {
-            self.record_owned_db_if_matching(&doc.database, a_oid);
+        for role in &batch.roles {
+            if !self.roles.iter().any(|r| r.name == role.name) {
+                self.roles.push(OwnedRoleRecord {
+                    name: role.name.clone(),
+                    oid: role.oid,
+                    marker: role.marker.clone(),
+                });
+            }
         }
     }
 
-    fn verify_and_drop_db(&self, db: &OwnedDbRecord) -> Result<(), String> {
-        let check = format!(
-            "SELECT count(*) FROM pg_database WHERE oid = {} AND datname = '{}' AND datdba = {};\n",
-            db.oid, db.name, db.owner_oid
+    pub(super) fn record_created_db(&mut self, db: &DbAcquisition) {
+        let admin_proven = self
+            .roles
+            .iter()
+            .any(|r| r.oid == db.owner_oid && !r.marker.is_empty());
+        if !admin_proven {
+            self.unknown_retained.push(format!(
+                "db:{}:oid={}:owner_oid={}:unproven_owner",
+                db.name, db.oid, db.owner_oid
+            ));
+            return;
+        }
+        if !self.dbs.iter().any(|d| d.name == db.name) {
+            self.dbs.push(OwnedDbRecord {
+                name: db.name.clone(),
+                oid: db.oid,
+                owner_oid: db.owner_oid,
+            });
+        }
+    }
+
+    fn verify_db_ownership(&mut self, db: &OwnedDbRecord) -> Result<bool, String> {
+        let probe = format!(
+            "SELECT oid::text || '|' || datdba::text FROM pg_database WHERE datname = '{}';\n",
+            db.name
         );
-        let cnt = run_psql_admin_strict(&self.container, "postgres", &check)?;
-        if cnt.trim() != "1" {
+        let Ok(out) = run_psql_admin_strict(&self.container, "postgres", &probe) else {
+            self.unknown_retained.push(format!(
+                "db:{}:oid={}:owner_oid={}:verify_failed",
+                db.name, db.oid, db.owner_oid
+            ));
+            return Err("db_verify_failed".to_owned());
+        };
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed != format!("{}|{}", db.oid, db.owner_oid) {
+            self.unknown_retained.push(format!(
+                "db:{}:expected={}|{}:actual={}:identity_mismatch",
+                db.name, db.oid, db.owner_oid, trimmed
+            ));
+            return Err("db_identity_mismatch".to_owned());
+        }
+        Ok(true)
+    }
+
+    fn verify_and_drop_db(&mut self, db: &OwnedDbRecord) -> Result<(), String> {
+        if !self.verify_db_ownership(db)? {
             return Ok(());
         }
         let term = format!(
@@ -316,30 +323,70 @@ impl PgFixtureLedger {
         );
         let _ = run_psql_admin_strict(&self.container, "postgres", &term);
         let drop_sql = format!("DROP DATABASE {};\n", db.name);
-        run_psql_admin_strict(&self.container, "postgres", &drop_sql)?;
+        if run_psql_admin_strict(&self.container, "postgres", &drop_sql).is_err() {
+            self.unknown_retained
+                .push(format!("db:{}:oid={}:drop_failed", db.name, db.oid));
+            return Err("db_drop_failed".to_owned());
+        }
         Ok(())
     }
 
-    fn verify_and_drop_role(&self, role: &OwnedRoleRecord) -> Result<(), String> {
-        let marker_clause = match &role.marker {
-            Some(m) => format!(" AND shobj_description(oid, 'pg_authid') = '{m}'"),
-            None => String::new(),
-        };
-        let check = format!(
-            "SELECT count(*) FROM pg_roles WHERE oid = {} AND rolname = '{}'{marker_clause};\n",
-            role.oid, role.name
+    fn verify_role_ownership(&mut self, role: &OwnedRoleRecord) -> Result<bool, String> {
+        let probe = format!(
+            "SELECT oid::text || '|' || COALESCE(shobj_description(oid, 'pg_authid'), '') \
+             FROM pg_roles WHERE rolname = '{}';\n",
+            role.name
         );
-        let cnt = run_psql_admin_strict(&self.container, "postgres", &check)?;
-        if cnt.trim() != "1" {
+        let Ok(out) = run_psql_admin_strict(&self.container, "postgres", &probe) else {
+            self.unknown_retained
+                .push(format!("role:{}:oid={}:verify_failed", role.name, role.oid));
+            return Err("role_verify_failed".to_owned());
+        };
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if role.marker.is_empty() || trimmed != format!("{}|{}", role.oid, role.marker) {
+            self.unknown_retained.push(format!(
+                "role:{}:expected={}|{}:actual={}:identity_mismatch",
+                role.name, role.oid, role.marker, trimmed
+            ));
+            return Err("role_identity_mismatch".to_owned());
+        }
+        Ok(true)
+    }
+
+    fn verify_and_drop_role(&mut self, role: &OwnedRoleRecord) -> Result<(), String> {
+        if !self.verify_role_ownership(role)? {
             return Ok(());
         }
         let drop_sql = format!("DROP ROLE {};\n", role.name);
-        run_psql_admin_strict(&self.container, "postgres", &drop_sql)?;
+        if run_psql_admin_strict(&self.container, "postgres", &drop_sql).is_err() {
+            self.unknown_retained
+                .push(format!("role:{}:oid={}:drop_failed", role.name, role.oid));
+            return Err("role_drop_failed".to_owned());
+        }
         Ok(())
     }
 
     pub(super) fn has_unknown_retained(&self) -> bool {
         !self.unknown_retained.is_empty()
+    }
+
+    pub(super) fn unknown_retained(&self) -> &[String] {
+        &self.unknown_retained
+    }
+
+    pub(super) fn retained_service_groups(&self) -> &[String] {
+        &self.retained_service_groups
+    }
+
+    pub(super) fn recorded_roles(&self) -> &[OwnedRoleRecord] {
+        &self.roles
+    }
+
+    pub(super) fn recorded_dbs(&self) -> &[OwnedDbRecord] {
+        &self.dbs
     }
 
     pub(super) fn cleanup_all(&mut self) {
@@ -357,6 +404,62 @@ impl PgFixtureLedger {
 impl Drop for PgFixtureLedger {
     fn drop(&mut self) {
         self.cleanup_all();
+    }
+}
+
+pub(super) struct AcquisitionObserverGuard {
+    id: u64,
+}
+
+impl Drop for AcquisitionObserverGuard {
+    fn drop(&mut self) {
+        test_hooks::unregister_acq_observer(self.id);
+    }
+}
+
+pub(super) fn attach_pg_observer(
+    database: &str,
+    role_prefix: &str,
+    ledger: &Arc<Mutex<PgFixtureLedger>>,
+) -> AcquisitionObserverGuard {
+    let target = Arc::clone(ledger);
+    let id = test_hooks::register_acq_observer(
+        database.to_owned(),
+        role_prefix.to_owned(),
+        Box::new(move |ev| {
+            if let Ok(mut guard) = target.lock() {
+                match ev {
+                    AcquisitionEvent::Roles(batch) => guard.record_created_roles(&batch),
+                    AcquisitionEvent::Database(db) => guard.record_created_db(&db),
+                }
+            }
+        }),
+    );
+    AcquisitionObserverGuard { id }
+}
+
+pub(super) struct OwnedPgFixture {
+    pub ledger: Arc<Mutex<PgFixtureLedger>>,
+    guard: Option<AcquisitionObserverGuard>,
+}
+
+impl OwnedPgFixture {
+    pub(super) fn attach(container: &str, database: &str, role_prefix: &str) -> Self {
+        let ledger = Arc::new(Mutex::new(PgFixtureLedger::new(container.to_owned())));
+        let guard = attach_pg_observer(database, role_prefix, &ledger);
+        Self {
+            ledger,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for OwnedPgFixture {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(mut guard) = self.ledger.lock() {
+            guard.cleanup_all();
+        }
     }
 }
 

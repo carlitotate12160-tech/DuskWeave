@@ -2,6 +2,8 @@
 
 #[path = "deployment_catalog.rs"]
 pub(super) mod deployment_catalog;
+#[path = "deployment_cleanup.rs"]
+mod deployment_cleanup;
 #[path = "deployment_files.rs"]
 mod deployment_files;
 #[path = "deployment_fixture.rs"]

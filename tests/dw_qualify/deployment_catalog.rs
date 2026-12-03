@@ -9,7 +9,9 @@ use super::super::probe_worker::{
 };
 use super::super::process::{OperationBudget, run_bounded_cmd};
 use super::super::process_io::SubprocessOut;
-use super::super::provision::{apply_single_migration, build_roles_and_closed_db_sql};
+use super::super::provision::{
+    apply_single_migration, build_create_closed_db_sql, build_role_transaction_sql,
+};
 use super::super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc, build_custody_doc};
 use super::super::{run_prepare, test_hooks};
 use super::deployment_fixture::TestWorkspace;
@@ -145,7 +147,10 @@ fn secret_logging_preamble_and_signature_parser_reject_unsupported_shapes() {
     let ws = TestWorkspace::create("logsql", false, false);
     let env = ws.deploy_env(false);
     let doc = build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "ab12").unwrap();
-    let sql = build_roles_and_closed_db_sql(&doc, &BTreeSet::new()).unwrap();
+    let (role_sql, new_groups) =
+        build_role_transaction_sql(&doc, &BTreeSet::new(), "dw_pdc_op:test:ab12").unwrap();
+    assert_eq!(new_groups.len(), 6);
+    let db_sql = build_create_closed_db_sql(&doc);
     for needle in [
         "SET log_statement = 'none';",
         "SET log_min_error_statement = 'panic';",
@@ -153,10 +158,15 @@ fn secret_logging_preamble_and_signature_parser_reject_unsupported_shapes() {
         "SET log_min_duration_sample = -1;",
         "SET log_statement_sample_rate = 0;",
         "SET log_transaction_sample_rate = 0;",
-        "ALLOW_CONNECTIONS false;",
+        "BEGIN;",
+        "COMMENT ON ROLE",
+        "COMMIT;",
+        "role_tx_committed:ok",
     ] {
-        assert!(sql.contains(needle), "missing {needle} in bootstrap SQL");
+        assert!(role_sql.contains(needle), "missing {needle} in role SQL");
     }
+    assert!(db_sql.contains("ALLOW_CONNECTIONS false;"));
+    assert!(db_sql.contains("SET log_statement = 'none';"));
     let bad_out = "execution.bad_fn(OUT x text) RETURNS void LANGUAGE sql SET search_path = pg_catalog AS $$ SELECT 1; $$";
     assert!(
         parse_one_proc(bad_out, 0)

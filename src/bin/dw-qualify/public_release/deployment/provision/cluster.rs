@@ -1,8 +1,12 @@
-//! Fixed cluster/role/closed-DB bootstrap and session-local secret-log controls.
+//! Fixed cluster/role transaction, closed-DB bootstrap, and session-local secret-log controls.
 
 use super::super::input::{DRes, DeployEnv, DeployError};
 use super::super::process::{OperationBudget, run_psql_protected_stdin};
 use super::super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
+use super::acquisition::{
+    CreatedRolesBatch, DbAcquisition, build_role_operation_marker,
+    parse_and_validate_db_acquisition, parse_and_validate_role_acquisitions,
+};
 use std::collections::BTreeSet;
 
 pub(super) const SECRET_LOG_PREAMBLE: &str = concat!(
@@ -74,7 +78,7 @@ fn apply_precondition_line(line: &str, existing_groups: &mut BTreeSet<String>) -
     }
 }
 
-pub(super) fn check_pg_preconditions(
+pub(in super::super) fn check_pg_preconditions(
     env: &DeployEnv,
     suffix: &str,
     budget: OperationBudget,
@@ -137,18 +141,21 @@ fn password_from_dsn(dsn: &str) -> DRes<&str> {
     Ok(pw)
 }
 
-fn append_group_roles_sql(sql: &mut String, existing_groups: &BTreeSet<String>) {
+fn append_group_roles_sql(sql: &mut String, existing_groups: &BTreeSet<String>) -> Vec<String> {
+    let mut created_groups = Vec::new();
     for spec in &CANONICAL_ROLE_SPECS {
         if !existing_groups.contains(spec.group) {
             sql.push_str(&format!(
                 "CREATE ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;\n",
                 spec.group
             ));
+            created_groups.push(spec.group.to_owned());
         }
     }
+    created_groups
 }
 
-fn append_login_roles_sql(sql: &mut String, doc: &OwnerCustodyDoc) -> DRes<()> {
+fn append_login_roles_sql(sql: &mut String, doc: &OwnerCustodyDoc, marker: &str) -> DRes<()> {
     for spec in &CANONICAL_ROLE_SPECS {
         let login = doc
             .logins
@@ -159,29 +166,69 @@ fn append_login_roles_sql(sql: &mut String, doc: &OwnerCustodyDoc) -> DRes<()> {
             "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT NOBYPASSRLS PASSWORD '{}';\n",
             login.role, pw
         ));
+        sql.push_str(&format!("COMMENT ON ROLE {} IS '{marker}';\n", login.role));
         sql.push_str(&format!("GRANT {} TO {};\n", spec.group, login.role));
     }
     Ok(())
 }
 
-pub(in super::super) fn build_roles_and_closed_db_sql(
+fn build_scoped_roles_csv(doc: &OwnerCustodyDoc) -> DRes<String> {
+    let mut roles = Vec::with_capacity(7);
+    roles.push(format!("'{}'", doc.admin_role));
+    for spec in &CANONICAL_ROLE_SPECS {
+        let login = doc
+            .logins
+            .get(spec.key)
+            .ok_or_else(|| DeployError::incomplete("missing_login"))?;
+        roles.push(format!("'{}'", login.role));
+    }
+    Ok(roles.join(","))
+}
+
+pub(in super::super) fn build_role_transaction_sql(
     doc: &OwnerCustodyDoc,
     existing_groups: &BTreeSet<String>,
-) -> DRes<String> {
-    let mut sql = String::from(SECRET_LOG_PREAMBLE);
+    marker: &str,
+) -> DRes<(String, Vec<String>)> {
+    let mut sql = String::from("\\set QUIET on\n");
+    sql.push_str(SECRET_LOG_PREAMBLE);
     sql.push_str(SECRET_LOG_ASSERT_SQL);
-    append_group_roles_sql(&mut sql, existing_groups);
+    sql.push_str("BEGIN;\n");
+    let created_groups = append_group_roles_sql(&mut sql, existing_groups);
     let admin_pw = password_from_dsn(&doc.admin_dsn)?;
     sql.push_str(&format!(
         "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT NOBYPASSRLS PASSWORD '{}';\n",
         doc.admin_role, admin_pw
     ));
-    append_login_roles_sql(&mut sql, doc)?;
+    sql.push_str(&format!(
+        "COMMENT ON ROLE {} IS '{marker}';\n",
+        doc.admin_role
+    ));
+    append_login_roles_sql(&mut sql, doc, marker)?;
+    let roles_csv = build_scoped_roles_csv(doc)?;
+    sql.push_str(&format!(
+        "SELECT 'role_acq|' || rolname || '|' || oid::text || '|' || COALESCE(shobj_description(oid, 'pg_authid'), '') FROM pg_roles WHERE rolname IN ({roles_csv}) ORDER BY rolname;\n"
+    ));
+    sql.push_str("COMMIT;\nSELECT 'role_tx_committed:ok';\n");
+    Ok((sql, created_groups))
+}
+
+pub(in super::super) fn build_create_closed_db_sql(doc: &OwnerCustodyDoc) -> String {
+    let mut sql = String::from(SECRET_LOG_PREAMBLE);
+    sql.push_str(SECRET_LOG_ASSERT_SQL);
     sql.push_str(&format!(
         "CREATE DATABASE {} OWNER {} ENCODING 'UTF8' TEMPLATE template0 ALLOW_CONNECTIONS false;\n",
         doc.database, doc.admin_role
     ));
-    Ok(sql)
+    sql
+}
+
+fn build_db_identity_probe_sql(database: &str) -> String {
+    format!(
+        "\\set QUIET on\n{SECRET_LOG_PREAMBLE}\
+         SELECT 'db_acq|' || datname || '|' || oid::text || '|' || datdba::text \
+         FROM pg_database WHERE datname = '{database}';\n"
+    )
 }
 
 fn build_scoped_connect_list(doc: &OwnerCustodyDoc) -> DRes<String> {
@@ -247,26 +294,79 @@ fn fence_and_open_database(
     Ok(())
 }
 
-pub(super) fn create_roles_and_closed_db(
+fn create_and_observe_roles(
     env: &DeployEnv,
     doc: &OwnerCustodyDoc,
     existing_groups: &BTreeSet<String>,
+    scratch: &std::path::Path,
     budget: OperationBudget,
-) -> DRes<()> {
-    let scratch = env
-        .lock_path
-        .parent()
-        .ok_or_else(|| DeployError::incomplete("lock_missing_parent"))?;
-    let sql = build_roles_and_closed_db_sql(doc, existing_groups)?;
-    run_psql_protected_stdin(
+) -> DRes<CreatedRolesBatch> {
+    let marker = build_role_operation_marker(&doc.qualification_ref, &doc.suffix)?;
+    let (role_sql, new_groups) = build_role_transaction_sql(doc, existing_groups, &marker)?;
+    let out = run_psql_protected_stdin(
         &env.pg_container,
         "postgres",
-        &sql,
+        &role_sql,
         scratch,
         &env.expected_uids,
         &env.stop_at,
         budget,
     )
-    .map_err(|e| DeployError::incomplete(format!("pg_create_roles_db_failed:{}", e.reason)))?;
-    fence_and_open_database(env, doc, scratch, budget)
+    .map_err(|e| DeployError::unknown(format!("pg_role_tx_failed:{}", e.reason)))?;
+    super::super::check_test_unknown("after_role_tx_before_ack")?;
+    let batch = parse_and_validate_role_acquisitions(&out, doc, &marker, new_groups)?;
+    super::super::observe_roles_acquired(env, &batch);
+    Ok(batch)
+}
+
+fn create_and_observe_closed_db(
+    env: &DeployEnv,
+    doc: &OwnerCustodyDoc,
+    admin_oid: u32,
+    scratch: &std::path::Path,
+    budget: OperationBudget,
+) -> DRes<DbAcquisition> {
+    let db_sql = build_create_closed_db_sql(doc);
+    run_psql_protected_stdin(
+        &env.pg_container,
+        "postgres",
+        &db_sql,
+        scratch,
+        &env.expected_uids,
+        &env.stop_at,
+        budget,
+    )
+    .map_err(|e| DeployError::unknown(format!("pg_create_db_unacknowledged:{}", e.reason)))?;
+    super::super::check_test_unknown("after_db_create_before_observe")?;
+    let probe_sql = build_db_identity_probe_sql(&doc.database);
+    let db_out = run_psql_protected_stdin(
+        &env.pg_container,
+        "postgres",
+        &probe_sql,
+        scratch,
+        &env.expected_uids,
+        &env.stop_at,
+        budget,
+    )
+    .map_err(|e| DeployError::unknown(format!("pg_observe_db_failed:{}", e.reason)))?;
+    let db_acq = parse_and_validate_db_acquisition(&db_out, &doc.database, admin_oid)?;
+    super::super::observe_db_acquired(env, &db_acq);
+    Ok(db_acq)
+}
+
+pub(in super::super) fn create_roles_and_closed_db(
+    env: &DeployEnv,
+    doc: &OwnerCustodyDoc,
+    existing_groups: &BTreeSet<String>,
+    budget: OperationBudget,
+) -> DRes<(CreatedRolesBatch, DbAcquisition)> {
+    let scratch = env
+        .lock_path
+        .parent()
+        .ok_or_else(|| DeployError::incomplete("lock_missing_parent"))?;
+    let roles_batch = create_and_observe_roles(env, doc, existing_groups, scratch, budget)?;
+    super::super::check_test_fail("before_create_db")?;
+    let db_acq = create_and_observe_closed_db(env, doc, roles_batch.admin_oid, scratch, budget)?;
+    fence_and_open_database(env, doc, scratch, budget)?;
+    Ok((roles_batch, db_acq))
 }

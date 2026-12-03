@@ -4,11 +4,18 @@ use super::super::input::{
     DeployStatus, new_random_uuid_v4, os_random_hex, sanitize_reason, valid_pg_ident,
     validate_window_bounds,
 };
-use super::super::process::{OperationBudget, run_bounded_cmd};
+use super::super::process::{OperationBudget, REAP_GRACE, run_bounded_cmd};
+use super::deployment_harness::{
+    ChildRunSpec, canonical_test_name, emit_completion_witness, run_exact_child_with_witness,
+};
 use super::deployment_resources::OwnedTempDir;
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+const HARNESS_PROBE_MODE_ENV: &str = "TEST_PDC_HARNESS_PROBE";
+const HARNESS_PROBE_PID_ENV: &str = "TEST_PDC_HARNESS_PID_FILE";
+const HARNESS_PROBE_READY_ENV: &str = "TEST_PDC_HARNESS_READY_FILE";
 
 #[test]
 fn subprocess_timeout_kills_process_group_and_reaps() {
@@ -298,4 +305,155 @@ fn internal_pg_probe_cli_as_root_emits_refused_frame_on_unprotected_stdin() {
             assert_eq!(run_internal_probe_cli(&[]), ExitCode::from(1));
         },
     );
+}
+
+fn spawn_descendant_holding_pipes() {
+    let pid_file = std::env::var(HARNESS_PROBE_PID_ENV).expect("pid file env");
+    let ready_file = std::env::var(HARNESS_PROBE_READY_ENV).expect("ready file env");
+    let script = format!(
+        "sh -c 'echo $$ > \"{pid_file}\"; printf ready > \"{ready_file}\"; exec sleep 2' &"
+    );
+    let status = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .expect("spawn descendant pipe holder");
+    assert!(status.success());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if fs::read(&ready_file).is_ok_and(|b| b == b"ready") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("descendant failed to signal readiness");
+}
+
+#[test]
+fn internal_harness_probe_entrypoint() {
+    let Ok(mode) = std::env::var(HARNESS_PROBE_MODE_ENV) else {
+        return;
+    };
+    let exact = canonical_test_name(module_path!(), "internal_harness_probe_entrypoint");
+    match mode.as_str() {
+        "descendant_pipe" => {
+            emit_completion_witness(&exact);
+            spawn_descendant_holding_pipes();
+        }
+        "over_cap" => {
+            use std::io::Write;
+            emit_completion_witness(&exact);
+            println!("{}", "x".repeat(80_000));
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        "complete" => {
+            println!("harness_probe_complete_ok");
+            emit_completion_witness(&exact);
+        }
+        other => panic!("unexpected harness probe mode: {other}"),
+    }
+}
+
+fn assert_descendant_dead(pid_file: &std::path::Path) {
+    let raw = fs::read_to_string(pid_file).expect("descendant pid file must exist");
+    let desc_pid: i32 = raw.trim().parse().expect("valid descendant pid");
+    let pid = rustix::process::Pid::from_raw(desc_pid).expect("nonzero pid");
+    let mut gone = false;
+    for _ in 0..30 {
+        if matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        ) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(gone, "descendant {desc_pid} must be killed and disposed");
+}
+
+#[test]
+fn harness_adapter_bounds_descendant_pipes_output_cap_and_complete_witness() {
+    let exact = canonical_test_name(module_path!(), "internal_harness_probe_entrypoint");
+    let tmp = OwnedTempDir::new("h_probe");
+    let pid_file = tmp.path().join("desc.pid");
+    let ready_file = tmp.path().join("desc.ready");
+    let pid_s = pid_file.to_string_lossy().into_owned();
+    let ready_s = ready_file.to_string_lossy().into_owned();
+    let timeout = Duration::from_millis(250);
+    let pipe_spec = ChildRunSpec {
+        exact_name: &exact,
+        label: "h_pipe",
+        use_sudo: false,
+        extra_env: &[
+            (HARNESS_PROBE_MODE_ENV, "descendant_pipe"),
+            (HARNESS_PROBE_PID_ENV, &pid_s),
+            (HARNESS_PROBE_READY_ENV, &ready_s),
+        ],
+        timeout,
+    };
+    let start = Instant::now();
+    let pipe_res = run_exact_child_with_witness(&pipe_spec, true);
+    let elapsed = start.elapsed();
+    let pipe_err = pipe_res.expect_err("leader exit with open descendant pipes must time out");
+    assert!(
+        pipe_err.contains("timeout"),
+        "expected bounded timeout error, got: {pipe_err}"
+    );
+    assert!(
+        elapsed < timeout + REAP_GRACE + Duration::from_millis(500),
+        "harness exceeded bounded deadline+grace: {elapsed:?}"
+    );
+    assert_descendant_dead(&pid_file);
+
+    let cap_spec = ChildRunSpec {
+        exact_name: &exact,
+        label: "h_cap",
+        use_sudo: false,
+        extra_env: &[(HARNESS_PROBE_MODE_ENV, "over_cap")],
+        timeout: Duration::from_secs(5),
+    };
+    let cap_err = run_exact_child_with_witness(&cap_spec, true)
+        .expect_err("oversized stdout must be rejected before witness acceptance");
+    assert!(
+        cap_err.contains("output_exceeded"),
+        "expected output_exceeded error, got: {cap_err}"
+    );
+
+    let ok_spec = ChildRunSpec {
+        exact_name: &exact,
+        label: "h_ok",
+        use_sudo: false,
+        extra_env: &[(HARNESS_PROBE_MODE_ENV, "complete")],
+        timeout: Duration::from_secs(5),
+    };
+    let (stdout, child_pid) =
+        run_exact_child_with_witness(&ok_spec, true).expect("complete bounded child must pass");
+    assert!(stdout.contains("harness_probe_complete_ok"), "{stdout}");
+    assert!(child_pid > 0);
+
+    // Direct harness adapter check for leader exit with stdout-only and stderr-only descendant holds
+    for (tag, redir) in [("h_out", "2>/dev/null"), ("h_err", "1>/dev/null")] {
+        let p_file = tmp.path().join(format!("{tag}.pid"));
+        let r_file = tmp.path().join(format!("{tag}.ready"));
+        let script = format!(
+            "sh -c 'echo $$ > \"{}\"; printf ready > \"{}\"; exec sleep 2' {redir} & \
+             i=0; while [ ! -s \"{}\" ] && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.01; done; exit 0",
+            p_file.display(),
+            r_file.display(),
+            r_file.display(),
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let t0 = Instant::now();
+        let err = super::deployment_harness::run_harness_command(cmd, timeout, tag)
+            .expect_err("open descendant pipe must fail bounded harness command");
+        let dt = t0.elapsed();
+        assert!(err.contains("timeout"), "unexpected err: {err}");
+        assert!(dt < timeout + REAP_GRACE + Duration::from_millis(500));
+        assert_descendant_dead(&p_file);
+    }
 }

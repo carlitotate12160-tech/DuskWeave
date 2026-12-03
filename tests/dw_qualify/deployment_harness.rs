@@ -232,65 +232,31 @@ fn build_child_command(
     cmd
 }
 
-fn kill_child_group_and_reap(child: &mut std::process::Child, pgid: u32) {
-    if let Some(pid) = i32::try_from(pgid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn run_test_child_bounded(
-    mut cmd: Command,
+pub(super) fn run_harness_command(
+    cmd: Command,
     timeout: Duration,
     label: &str,
-) -> Result<(Option<i32>, String, String), String> {
-    use std::os::unix::process::CommandExt;
-    use std::time::Instant;
-    cmd.process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("child_spawn_failed:{label}:{e}"))?;
-    let pgid = child.id();
-    let deadline = Instant::now() + timeout;
-    loop {
-        if child
-            .try_wait()
-            .map_err(|e| format!("child_wait_failed:{label}:{e}"))?
-            .is_some()
-        {
-            let out = child
-                .wait_with_output()
-                .map_err(|e| format!("child_output_failed:{label}:{e}"))?;
-            return Ok((
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-        if Instant::now() >= deadline {
-            kill_child_group_and_reap(&mut child, pgid);
-            return Err(format!("child_timeout:{label}"));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+) -> Result<(Option<i32>, String), String> {
+    let out = run_bounded_cmd(cmd, Stdio::null(), timeout, REAP_GRACE, label).map_err(|e| {
+        format!(
+            "child_run_failed:{label}:{}:{}",
+            e.status.as_str(),
+            e.reason
+        )
+    })?;
+    let stdout =
+        String::from_utf8(out.stdout).map_err(|_| format!("child_output_non_utf8:{label}"))?;
+    Ok((out.code, stdout))
 }
 
 fn verify_child_exit_and_summary(
     exact_name: &str,
     code: Option<i32>,
     stdout: &str,
-    stderr: &str,
 ) -> Result<(), String> {
     if code != Some(0) {
         return Err(format!(
-            "child_nonzero:{exact_name}:exit={code:?}:stdout={stdout}:stderr={stderr}"
+            "child_nonzero:{exact_name}:exit={code:?}:stdout={stdout}"
         ));
     }
     if !stdout.contains("test result: ok. 1 passed; 0 failed;") {
@@ -319,12 +285,11 @@ fn verify_child_completion(
     exact_name: &str,
     code: Option<i32>,
     stdout: &str,
-    stderr: &str,
     witness_path: &Path,
     token: &str,
     prof: Option<&(PathBuf, PathBuf, String)>,
 ) -> Result<u32, String> {
-    verify_child_exit_and_summary(exact_name, code, stdout, stderr)?;
+    verify_child_exit_and_summary(exact_name, code, stdout)?;
     let child_pid = verify_completion_witness(witness_path, exact_name, token)?;
     verify_child_profile(prof)?;
     Ok(child_pid)
@@ -342,12 +307,11 @@ pub(super) fn run_exact_child_with_witness(
     let prof = derive_child_profile_path(spec.label);
     let prof_ref = prof.as_ref().map(|(p, _, _)| p.as_path());
     let cmd = build_child_command(&exe, spec, &witness_path, &token, prof_ref);
-    let (code, stdout, stderr) = run_test_child_bounded(cmd, spec.timeout, spec.label)?;
+    let (code, stdout) = run_harness_command(cmd, spec.timeout, spec.label)?;
     let child_pid = verify_child_completion(
         spec.exact_name,
         code,
         &stdout,
-        &stderr,
         &witness_path,
         &token,
         prof.as_ref(),

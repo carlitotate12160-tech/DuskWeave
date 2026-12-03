@@ -11,7 +11,7 @@ use super::super::input::{DeployEnv, os_random_hex};
 use super::deployment_image_fixture::{
     build_and_load_oci_arm64_image, detect_pg_container_or_fail, make_elf64_aarch64_bytes,
 };
-use super::deployment_resources::{OwnedDockerImage, OwnedTempDir, PgFixtureLedger};
+use super::deployment_resources::{OwnedDockerImage, OwnedPgFixture, OwnedTempDir};
 use rustix::process::{getegid, geteuid};
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,17 +39,16 @@ pub(super) struct TestWorkspace {
     pub descriptor_sha256: String,
     pub image_digest: String,
     pub loaded_image: Option<OwnedDockerImage>,
-    pub pg_ledger: Option<PgFixtureLedger>,
+    pub pg_ledger: Option<OwnedPgFixture>,
     pub pg_container: Option<String>,
     pub pg_log_driver_none: bool,
+    pub database: String,
+    pub role_prefix: String,
 }
 
 impl Drop for TestWorkspace {
     fn drop(&mut self) {
-        if let Some(ledger) = self.pg_ledger.as_mut() {
-            ledger.observe_custody_owned_objects(&self.config_root);
-            ledger.cleanup_all();
-        }
+        self.pg_ledger.take();
         if let Some(img) = self.loaded_image.as_mut() {
             let _ = img.dispose_confirmed();
         }
@@ -384,10 +383,13 @@ impl TestWorkspace {
         );
         init_host_dirs_and_proc(&root, &op_dir, &src_dir);
         init_host_accounts_and_bins(&root);
+        let rand = os_random_hex(3).expect("db rand");
+        let database = format!("dw_native_pdc_fix2_{rand}");
+        let role_prefix = format!("dw_pdc_fix2_{rand}");
         let (pg_container, pg_log_driver_none, pg_ledger) = if needs_pg {
             let (ctr, log_none) = detect_pg_container_or_fail();
-            let ledger = PgFixtureLedger::new(ctr.clone());
-            (Some(ctr), log_none, Some(ledger))
+            let pg = OwnedPgFixture::attach(&ctr, &database, &role_prefix);
+            (Some(ctr), log_none, Some(pg))
         } else {
             (None, true, None)
         };
@@ -415,6 +417,8 @@ impl TestWorkspace {
             pg_ledger,
             pg_container,
             pg_log_driver_none,
+            database,
+            role_prefix,
         }
     }
 
@@ -454,9 +458,8 @@ impl TestWorkspace {
         env.retained_dbs = Vec::new();
         env.allow_synthetic_bundle = true;
         env.require_root_euid = geteuid().as_raw() == 0;
-        let rand = os_random_hex(3).expect("db rand");
-        env.database = format!("dw_native_pdc_fix1_{rand}");
-        env.role_prefix = format!("dw_pdc_fix1_{rand}");
+        env.database = self.database.clone();
+        env.role_prefix = self.role_prefix.clone();
         env
     }
 

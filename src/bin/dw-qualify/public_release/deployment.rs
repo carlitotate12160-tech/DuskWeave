@@ -31,10 +31,26 @@ use std::process::ExitCode;
 
 #[cfg(test)]
 mod test_hooks {
+    use super::provision::acquisition::{CreatedRolesBatch, DbAcquisition};
     use super::{DRes, DeployEnv, DeployError};
     use std::cell::RefCell;
 
     pub(super) type AfterVerifyPkgHook = Box<dyn FnOnce(&std::path::Path)>;
+
+    #[derive(Clone)]
+    pub(super) enum AcquisitionEvent {
+        Roles(CreatedRolesBatch),
+        Database(DbAcquisition),
+    }
+
+    pub(super) type AcqObserverFn = Box<dyn FnMut(AcquisitionEvent)>;
+
+    pub(super) struct ScopedAcqObserver {
+        pub id: u64,
+        pub database: String,
+        pub role_prefix: String,
+        pub cb: AcqObserverFn,
+    }
 
     #[derive(Default)]
     pub(super) struct Hooks {
@@ -42,7 +58,10 @@ mod test_hooks {
         pub now_ms: Option<i64>,
         pub pre_commit_now_ms: Option<i64>,
         pub fail_stage: Option<String>,
+        pub unknown_fail_stage: Option<String>,
         pub after_verify_pkg: Option<AfterVerifyPkgHook>,
+        pub next_observer_id: u64,
+        pub acq_observers: Vec<ScopedAcqObserver>,
     }
 
     thread_local! {
@@ -62,8 +81,42 @@ mod test_hooks {
     pub(super) fn set_fail_stage(stage: Option<String>) {
         STATE.with(|s| s.borrow_mut().fail_stage = stage);
     }
+    pub(super) fn set_unknown_fail_stage(stage: Option<String>) {
+        STATE.with(|s| s.borrow_mut().unknown_fail_stage = stage);
+    }
     pub(super) fn set_after_verify_pkg(cb: Option<AfterVerifyPkgHook>) {
         STATE.with(|s| s.borrow_mut().after_verify_pkg = cb);
+    }
+    pub(super) fn register_acq_observer(
+        database: String,
+        role_prefix: String,
+        cb: AcqObserverFn,
+    ) -> u64 {
+        STATE.with(|s| {
+            let mut b = s.borrow_mut();
+            b.next_observer_id = b.next_observer_id.wrapping_add(1).max(1);
+            let id = b.next_observer_id;
+            b.acq_observers.push(ScopedAcqObserver {
+                id,
+                database,
+                role_prefix,
+                cb,
+            });
+            id
+        })
+    }
+    pub(super) fn unregister_acq_observer(id: u64) {
+        STATE.with(|s| s.borrow_mut().acq_observers.retain(|o| o.id != id));
+    }
+    pub(super) fn notify_acq_observers(database: &str, role_prefix: &str, event: AcquisitionEvent) {
+        STATE.with(|s| {
+            let mut b = s.borrow_mut();
+            for obs in &mut b.acq_observers {
+                if obs.database == database && obs.role_prefix == role_prefix {
+                    (obs.cb)(event.clone());
+                }
+            }
+        });
     }
     pub(super) fn run_after_verify_pkg(pkg_dir: &std::path::Path) {
         let cb = STATE.with(|s| s.borrow_mut().after_verify_pkg.take());
@@ -86,6 +139,14 @@ mod test_hooks {
         let hit = STATE.with(|s| s.borrow().fail_stage.as_deref() == Some(stage));
         if hit {
             Err(DeployError::incomplete(format!("injected_fault:{stage}")))
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn check_unknown_fail(stage: &str) -> DRes<()> {
+        let hit = STATE.with(|s| s.borrow().unknown_fail_stage.as_deref() == Some(stage));
+        if hit {
+            Err(DeployError::unknown(format!("injected_fault:{stage}")))
         } else {
             Ok(())
         }
@@ -134,6 +195,37 @@ fn check_test_fail(stage: &str) -> DRes<()> {
 fn check_test_fail(_stage: &str) -> DRes<()> {
     Ok(())
 }
+
+#[cfg(test)]
+fn check_test_unknown(stage: &str) -> DRes<()> {
+    test_hooks::check_unknown_fail(stage)
+}
+#[cfg(not(test))]
+fn check_test_unknown(_stage: &str) -> DRes<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn observe_roles_acquired(env: &DeployEnv, batch: &provision::acquisition::CreatedRolesBatch) {
+    test_hooks::notify_acq_observers(
+        &env.database,
+        &env.role_prefix,
+        test_hooks::AcquisitionEvent::Roles(batch.clone()),
+    );
+}
+#[cfg(not(test))]
+fn observe_roles_acquired(_env: &DeployEnv, _batch: &provision::acquisition::CreatedRolesBatch) {}
+
+#[cfg(test)]
+fn observe_db_acquired(env: &DeployEnv, db: &provision::acquisition::DbAcquisition) {
+    test_hooks::notify_acq_observers(
+        &env.database,
+        &env.role_prefix,
+        test_hooks::AcquisitionEvent::Database(db.clone()),
+    );
+}
+#[cfg(not(test))]
+fn observe_db_acquired(_env: &DeployEnv, _db: &provision::acquisition::DbAcquisition) {}
 
 fn emit_deploy_error(err: &DeployError) -> ExitCode {
     emit_json(&ErrorReport {

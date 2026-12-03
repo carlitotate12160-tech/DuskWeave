@@ -407,5 +407,28 @@ fn prepare_then_reconcile_end_to_end_root_docker_pg0041() {
             run_reconcile(&rec_args, &env).unwrap_err().reason,
             "operation_lock_missing"
         );
+
+        let ctr_owned = pg_ctr.to_owned();
+        let db_owned = env.database.clone();
+        let pfx_owned = env.role_prefix.clone();
+        let ledger_arc = ws.pg_ledger.as_ref().unwrap().ledger.clone();
+        assert_eq!(ledger_arc.lock().unwrap().recorded_roles().len(), 7);
+        assert_eq!(ledger_arc.lock().unwrap().recorded_dbs().len(), 1);
+        drop(ws);
+        assert!(!ledger_arc.lock().unwrap().has_unknown_retained());
+        let leftover_db = run_psql_admin_strict(
+            &ctr_owned,
+            "postgres",
+            &format!("SELECT count(*) FROM pg_database WHERE datname = '{db_owned}';"),
+        )
+        .unwrap();
+        assert_eq!(leftover_db, "0");
+        let leftover_roles = run_psql_admin_strict(
+            &ctr_owned,
+            "postgres",
+            &format!("SELECT count(*) FROM pg_roles WHERE rolname LIKE '{pfx_owned}_%';"),
+        )
+        .unwrap();
+        assert_eq!(leftover_roles, "0");
     });
 }
