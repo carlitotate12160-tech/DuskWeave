@@ -230,6 +230,22 @@ fn verify_protected_custody_before_db(
     Ok(custody)
 }
 
+fn verify_reconciled_database(
+    env: &DeployEnv,
+    intent: &PreparationIntent,
+    receipt: &PreparationReceipt,
+    custody: &OwnerCustodyDoc,
+    budget: OperationBudget,
+) -> DRes<()> {
+    verify_reconcile_services(env, intent, budget)?;
+    check_quiescence(env, true, budget)?;
+    let probed = verify_catalog_and_logins(env, custody, DeployStatus::Refused, budget)?;
+    if probed != receipt.probed_roles {
+        return Err(DeployError::refused("reconcile_probed_roles_mismatch"));
+    }
+    Ok(())
+}
+
 fn verify_reconcile_host_and_db(
     env: &DeployEnv,
     report_dir: &OwnedFd,
@@ -245,12 +261,7 @@ fn verify_reconcile_host_and_db(
     }
     verify_backup_preserved(report_dir, receipt, env)?;
     let custody = verify_protected_custody_before_db(env, &host, intent, receipt)?;
-    verify_reconcile_services(env, intent, budget)?;
-    check_quiescence(env, true, budget)?;
-    let probed = verify_catalog_and_logins(env, &custody, DeployStatus::Refused, budget)?;
-    if probed != receipt.probed_roles {
-        return Err(DeployError::refused("reconcile_probed_roles_mismatch"));
-    }
+    verify_reconciled_database(env, intent, receipt, &custody, budget)?;
     Ok((host, installed_hashes))
 }
 

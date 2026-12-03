@@ -79,10 +79,8 @@ fn normalize_arg_name(raw: &str, qual: &str) -> DRes<String> {
 }
 
 fn select_arg_name_and_type<'a>(tokens: &[&'a str], qual: &str) -> DRes<(Option<String>, &'a str)> {
-    let rest = match tokens.first() {
-        Some(t) if t.eq_ignore_ascii_case("IN") => &tokens[1..],
-        _ => tokens,
-    };
+    let input_mode = tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("IN"));
+    let rest = &tokens[usize::from(input_mode)..];
     match rest {
         [only] => Ok((None, *only)),
         [name, ty] => Ok((Some(normalize_arg_name(name, qual)?), *ty)),

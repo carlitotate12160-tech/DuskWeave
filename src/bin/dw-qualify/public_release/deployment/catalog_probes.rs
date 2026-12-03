@@ -49,17 +49,14 @@ fn qualify_runtime_owner(client: &mut Client, key: &str, err_status: DeployStatu
     Ok(())
 }
 
-pub(super) fn probe_single_login(
-    doc: &OwnerCustodyDoc,
+fn verify_login_session(
+    client: &mut Client,
+    role: &str,
+    database: &str,
     key: &str,
     err_status: DeployStatus,
-) -> DRes<String> {
-    let login = doc
-        .logins
-        .get(key)
-        .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
-    let mut c = connect_login(&login.dsn, key, err_status)?;
-    let id_row = c
+) -> DRes<()> {
+    let id_row = client
         .query_one(
             "SELECT session_user::text, current_user::text, current_database()::text",
             &[],
@@ -74,12 +71,26 @@ pub(super) fn probe_single_login(
     let db: String = id_row
         .try_get(2)
         .map_err(|_| DeployError::at(err_status, format!("login_identity_probe_failed:{key}")))?;
-    if (su, cu, db) != (login.role.clone(), login.role.clone(), doc.database.clone()) {
+    if (su.as_str(), cu.as_str(), db.as_str()) != (role, role, database) {
         return Err(DeployError::at(
             err_status,
             format!("login_session_mismatch:{key}"),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn probe_single_login(
+    doc: &OwnerCustodyDoc,
+    key: &str,
+    err_status: DeployStatus,
+) -> DRes<String> {
+    let login = doc
+        .logins
+        .get(key)
+        .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
+    let mut c = connect_login(&login.dsn, key, err_status)?;
+    verify_login_session(&mut c, &login.role, &doc.database, key, err_status)?;
     qualify_runtime_owner(&mut c, key, err_status)?;
     probe_one_role_acl(&mut c, key, err_status)?;
     Ok(login.role.clone())

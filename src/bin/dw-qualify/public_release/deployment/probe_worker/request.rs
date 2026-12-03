@@ -81,9 +81,14 @@ pub(in super::super) fn validate_loopback_dsn(
             format!("{prefix}_dsn_hostaddr_forbidden"),
         ));
     }
-    let endpoint_ok =
-        host_matches_loopback_tcp(&cfg, expected_host) && cfg.get_ports() == [expected_port];
-    if !(endpoint_ok && dsn_credentials_and_db_match(&cfg, expected_user, expected_db)) {
+    let identity_ok = [
+        host_matches_loopback_tcp(&cfg, expected_host),
+        cfg.get_ports() == [expected_port],
+        dsn_credentials_and_db_match(&cfg, expected_user, expected_db),
+    ]
+    .into_iter()
+    .all(|matches| matches);
+    if !identity_ok {
         return Err(DeployError::at(
             err_status,
             format!("{prefix}_dsn_scope_invalid"),
@@ -131,10 +136,14 @@ fn validate_custody_header(
             format!("{prefix}_endpoint_mismatch"),
         ));
     }
-    let scope_ok = doc.database == exp.database
-        && doc.role_prefix == exp.role_prefix
-        && valid_pg_ident(&doc.admin_role)
-        && doc.logins.len() == CANONICAL_ROLE_SPECS.len();
+    let scope_ok = [
+        doc.database == exp.database,
+        doc.role_prefix == exp.role_prefix,
+        valid_pg_ident(&doc.admin_role),
+        doc.logins.len() == CANONICAL_ROLE_SPECS.len(),
+    ]
+    .into_iter()
+    .all(|matches| matches);
     if !scope_ok {
         return Err(DeployError::at(
             err_status,

@@ -168,13 +168,21 @@ fn verify_runtime_login_membership(
             format!("role_membership_mismatch:{key}"),
         ));
     }
-    let grp: String = rows[0]
+    verify_membership_row(&rows[0], key, expected_group, err_status)
+}
+
+fn verify_membership_row(
+    row: &postgres::Row,
+    key: &str,
+    expected_group: &str,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let grp: String = row
         .try_get(0)
         .map_err(|_| DeployError::at(err_status, "role_membership_query_failed"))?;
-    let admin_opt = extract_required_bool(&rows[0], 1, err_status, "role_membership_query_failed")?;
-    let inherit_opt =
-        extract_required_bool(&rows[0], 2, err_status, "role_membership_query_failed")?;
-    let set_opt = extract_required_bool(&rows[0], 3, err_status, "role_membership_query_failed")?;
+    let admin_opt = extract_required_bool(row, 1, err_status, "role_membership_query_failed")?;
+    let inherit_opt = extract_required_bool(row, 2, err_status, "role_membership_query_failed")?;
+    let set_opt = extract_required_bool(row, 3, err_status, "role_membership_query_failed")?;
     if grp != expected_group {
         return Err(DeployError::at(
             err_status,
@@ -188,6 +196,26 @@ fn verify_runtime_login_membership(
         ));
     }
     Ok(())
+}
+
+fn verify_runtime_principal(
+    client: &mut Client,
+    doc: &OwnerCustodyDoc,
+    spec: &super::provision_custody::CanonicalRoleSpec,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let login = doc
+        .logins
+        .get(spec.key)
+        .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
+    verify_login_attributes(client, &login.role, spec.key, err_status)?;
+    verify_runtime_login_membership(client, &login.role, spec.key, spec.group, err_status)?;
+    verify_no_direct_memberships(
+        client,
+        spec.group,
+        err_status,
+        &format!("canonical_group_parent_membership:{}", spec.group),
+    )
 }
 
 fn verify_roles_and_object_owners(
@@ -204,18 +232,7 @@ fn verify_roles_and_object_owners(
         "admin_membership_unexpected",
     )?;
     for spec in &CANONICAL_ROLE_SPECS {
-        let login = doc
-            .logins
-            .get(spec.key)
-            .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
-        verify_login_attributes(client, &login.role, spec.key, err_status)?;
-        verify_runtime_login_membership(client, &login.role, spec.key, spec.group, err_status)?;
-        verify_no_direct_memberships(
-            client,
-            spec.group,
-            err_status,
-            &format!("canonical_group_parent_membership:{}", spec.group),
-        )?;
+        verify_runtime_principal(client, doc, spec, err_status)?;
     }
     Ok(())
 }
@@ -239,8 +256,11 @@ fn verify_zero_rows(client: &mut Client, err_status: DeployStatus) -> DRes<()> {
     Ok(())
 }
 
-fn verify_admin_catalog(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<()> {
-    let mut admin = connect_login(&doc.admin_dsn, "admin", err_status)?;
+fn verify_admin_session(
+    admin: &mut Client,
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+) -> DRes<()> {
     let row = admin
         .query_one("SELECT session_user::text, current_database()::text", &[])
         .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
@@ -253,6 +273,12 @@ fn verify_admin_catalog(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes
     if (su, db) != (doc.admin_role.clone(), doc.database.clone()) {
         return Err(DeployError::at(err_status, "admin_identity_mismatch"));
     }
+    Ok(())
+}
+
+fn verify_admin_catalog(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<()> {
+    let mut admin = connect_login(&doc.admin_dsn, "admin", err_status)?;
+    verify_admin_session(&mut admin, doc, err_status)?;
     verify_roles_and_object_owners(&mut admin, doc, err_status)?;
     verify_zero_rows(&mut admin, err_status)?;
     verify_29_procs_and_acls(&mut admin, doc, err_status)

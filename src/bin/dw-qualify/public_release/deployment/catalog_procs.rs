@@ -112,24 +112,33 @@ fn row_field<'a, T: postgres::types::FromSql<'a>>(
         .map_err(|_| DeployError::at(err_status, reason))
 }
 
+fn proc_call_shape_matches(
+    row: &postgres::Row,
+    exp: &ExpectedProc,
+    qual: &str,
+    err_status: DeployStatus,
+) -> DRes<bool> {
+    let tag = format!("proc_signature_decode_failed:{qual}");
+    let prokind: String = row_field(row, 8, err_status, &tag)?;
+    let proretset: bool = row_field(row, 9, err_status, &tag)?;
+    let pronargdefaults: i16 = row_field(row, 10, err_status, &tag)?;
+    Ok((prokind.as_str(), proretset, pronargdefaults) == ("f", exp.returns_set, 0))
+}
+
 fn verify_proc_signature(
     row: &postgres::Row,
     exp: &ExpectedProc,
     qual: &str,
     err_status: DeployStatus,
 ) -> DRes<()> {
+    let shape_ok = proc_call_shape_matches(row, exp, qual, err_status)?;
     let tag = format!("proc_signature_decode_failed:{qual}");
-    let prokind: String = row_field(row, 8, err_status, &tag)?;
-    let proretset: bool = row_field(row, 9, err_status, &tag)?;
-    let pronargdefaults: i16 = row_field(row, 10, err_status, &tag)?;
     let return_type: String = row_field(row, 11, err_status, &tag)?;
     let arg_types: Vec<String> = row_field(row, 12, err_status, &tag)?;
     let arg_modes: Option<Vec<String>> = row_field(row, 13, err_status, &tag)?;
     let arg_names: Option<Vec<String>> = row_field(row, 14, err_status, &tag)?;
     let sig_ok = [
-        prokind == "f",
-        proretset == exp.returns_set,
-        pronargdefaults == 0,
+        shape_ok,
         return_type == exp.return_type,
         arg_types == exp.arg_types,
         modes_match(arg_modes, &exp.arg_modes),
@@ -146,6 +155,37 @@ fn verify_proc_signature(
     Ok(())
 }
 
+fn verify_proc_definition(
+    row: &postgres::Row,
+    exp: &ExpectedProc,
+    qual: &str,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let tag = format!("proc_metadata_decode_failed:{qual}");
+    let lang: String = row_field(row, 1, err_status, &tag)?;
+    let secdef: bool = row_field(row, 2, err_status, &tag)?;
+    let vol: String = row_field(row, 3, err_status, &tag)?;
+    let proconfig: Option<Vec<String>> = row_field(row, 4, err_status, &tag)?;
+    let prosrc: String = row_field(row, 5, err_status, &tag)?;
+    let sp_ok = exact_proconfig_matches(proconfig, &exp.search_path);
+    let body_sha = sha256_hex(prosrc.replace("\r\n", "\n").as_bytes());
+    let actual = (lang, secdef, vol, sp_ok, body_sha);
+    let expected = (
+        exp.lang.clone(),
+        exp.prosecdef,
+        exp.provolatile.to_string(),
+        true,
+        exp.body_sha256.clone(),
+    );
+    if actual != expected {
+        return Err(DeployError::at(
+            err_status,
+            format!("proc_definition_mismatch:{qual}"),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_proc_metadata(
     row: &postgres::Row,
     exp: &ExpectedProc,
@@ -155,26 +195,10 @@ fn verify_proc_metadata(
 ) -> DRes<u32> {
     let tag = format!("proc_metadata_decode_failed:{qual}");
     let oid: u32 = row_field(row, 0, err_status, &tag)?;
-    let lang: String = row_field(row, 1, err_status, &tag)?;
-    let secdef: bool = row_field(row, 2, err_status, &tag)?;
-    let vol: String = row_field(row, 3, err_status, &tag)?;
-    let proconfig: Option<Vec<String>> = row_field(row, 4, err_status, &tag)?;
-    let prosrc: String = row_field(row, 5, err_status, &tag)?;
+    verify_proc_definition(row, exp, qual, err_status)?;
     let nargs: i16 = row_field(row, 6, err_status, &tag)?;
     let owner: String = row_field(row, 7, err_status, &tag)?;
-    let sp_ok = exact_proconfig_matches(proconfig, &exp.search_path);
-    let body_sha = sha256_hex(prosrc.replace("\r\n", "\n").as_bytes());
-    let actual = (lang, secdef, vol, sp_ok, nargs, owner, body_sha);
-    let expected = (
-        exp.lang.clone(),
-        exp.prosecdef,
-        exp.provolatile.to_string(),
-        true,
-        exp.arg_count,
-        admin_role.to_owned(),
-        exp.body_sha256.clone(),
-    );
-    if actual != expected {
+    if (nargs, owner.as_str()) != (exp.arg_count, admin_role) {
         return Err(DeployError::at(
             err_status,
             format!("proc_definition_mismatch:{qual}"),
@@ -216,24 +240,18 @@ fn check_proc_role_exec(
         err_status,
         &format!("proc_schema_usage_null:{qual}"),
     )?;
-    if can_grant {
-        return Err(DeployError::at(
-            err_status,
-            format!("proc_execute_grant_option_exposed:{qual}"),
-        ));
-    }
     let should_exec = allowed_group == Some(role_grp);
-    if can_exec != should_exec {
-        return Err(DeployError::at(
-            err_status,
-            format!("proc_acl_mismatch:{qual}"),
-        ));
-    }
-    if should_exec && !has_usage {
-        return Err(DeployError::at(
-            err_status,
-            format!("proc_schema_usage_missing:{qual}"),
-        ));
+    for (refused, reason) in [
+        (can_grant, "proc_execute_grant_option_exposed"),
+        (can_exec != should_exec, "proc_acl_mismatch"),
+        (
+            (should_exec, has_usage) == (true, false),
+            "proc_schema_usage_missing",
+        ),
+    ] {
+        if refused {
+            return Err(DeployError::at(err_status, format!("{reason}:{qual}")));
+        }
     }
     Ok(())
 }
@@ -264,7 +282,7 @@ fn verify_proc_public_and_grant_options(
             format!("proc_public_execute_exposed:{qual}"),
         ));
     }
-    if pub_grant || any_grant {
+    if [pub_grant, any_grant].contains(&true) {
         return Err(DeployError::at(
             err_status,
             format!("proc_execute_grant_option_exposed:{qual}"),
