@@ -106,7 +106,9 @@ document or owner direction is proposed, not accepted.
 ## 6. Current slices and next action
 
 **Active work:** [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
-(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1` / `FIX1`) extends opt-in
+(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`, active root-cause recovery increment
+`DW-PR180-ROOT-CAUSE-IDENTITY-INCREMENT-R1`; remaining effect/lifetime findings
+still block PR closure) extends opt-in
 `dw-qualify public-release` (`--features operator-tooling`, Linux) with
 `prepare-deployment` (`PREPARED_UNAPPLIED`) and fresh-process read-only
 `reconcile-deployment` (`CONSISTENT_UNAPPLIED`) over the

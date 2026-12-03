@@ -8,18 +8,26 @@ mod deployment_cleanup;
 mod deployment_files;
 #[path = "deployment_fixture.rs"]
 mod deployment_fixture;
+#[path = "deployment_git_fixture.rs"]
+mod deployment_git_fixture;
 #[path = "deployment_harness.rs"]
 mod deployment_harness;
 #[path = "deployment_host.rs"]
 mod deployment_host;
+#[path = "deployment_identity.rs"]
+mod deployment_identity;
 #[path = "deployment_image_fixture.rs"]
 mod deployment_image_fixture;
 #[path = "deployment_postgres.rs"]
 mod deployment_postgres;
+#[path = "deployment_privileges.rs"]
+mod deployment_privileges;
 #[path = "deployment_process.rs"]
 mod deployment_process;
 #[path = "deployment_reconcile.rs"]
 mod deployment_reconcile;
+#[path = "deployment_reconcile_fixture.rs"]
+mod deployment_reconcile_fixture;
 #[path = "deployment_resources.rs"]
 mod deployment_resources;
 #[path = "deployment_source.rs"]

@@ -147,6 +147,10 @@ fn probe_request_validation_and_frame_parser_reject_malformed_and_out_of_scope()
     let mk = |status: &str, doc| ProbeRequest {
         qualification_ref: "11111111-1111-4111-8111-111111111111".to_owned(),
         err_status: status.to_owned(),
+        expected_pg_host: env.pg_host.clone(),
+        expected_pg_port: env.pg_port,
+        expected_database: env.database.clone(),
+        expected_role_prefix: env.role_prefix.clone(),
         custody: doc,
     };
     for st in ["REFUSED", "INCOMPLETE", "UNKNOWN", "BLOCKED"] {
@@ -165,6 +169,12 @@ fn probe_request_validation_and_frame_parser_reject_malformed_and_out_of_scope()
         validate_probe_request(&mk("REFUSED", bad_host))
             .unwrap_err()
             .reason,
+        "probe_request_endpoint_mismatch"
+    );
+    let mut bad_expected = mk("REFUSED", base_doc.clone());
+    bad_expected.expected_pg_host = "10.0.0.1".to_owned();
+    assert_eq!(
+        validate_probe_request(&bad_expected).unwrap_err().reason,
         "probe_request_scope_invalid"
     );
 
@@ -262,6 +272,10 @@ fn probe_child_rejects_bad_stdin_custody_size_json_and_scope() {
     let bad_req = serde_json::to_vec(&ProbeRequest {
         qualification_ref: doc.qualification_ref.clone(),
         err_status: "BOGUS".to_owned(),
+        expected_pg_host: env.pg_host.clone(),
+        expected_pg_port: env.pg_port,
+        expected_database: env.database.clone(),
+        expected_role_prefix: env.role_prefix.clone(),
         custody: doc.clone(),
     })
     .unwrap();

@@ -1,11 +1,11 @@
 //! Read-only cluster ownership checks and worker-side PostgreSQL 0041 catalog + 7-login probes.
 
 use super::catalog_probes::{connect_login, probe_login_capabilities};
-use super::catalog_procs::verify_29_procs_and_acls;
+use super::catalog_procs::{extract_required_bool, verify_29_procs_and_acls};
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
 use super::probe_worker::run_bounded_pg_probe;
 use super::process::{OperationBudget, ReadonlyPsqlQuery, run_psql_readonly_query};
-use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
+use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc, validate_custody_binding};
 use postgres::Client;
 use std::collections::BTreeMap;
 
@@ -86,71 +86,106 @@ fn verify_object_owners(
     let row = client
         .query_one(&owner_sql, &[&admin_role])
         .map_err(|_| DeployError::at(err_status, "catalog_owner_query_failed"))?;
-    let ok: bool = row
-        .try_get(0)
-        .map_err(|_| DeployError::at(err_status, "catalog_owner_query_failed"))?;
+    let ok = extract_required_bool(&row, 0, err_status, "catalog_owner_query_failed")?;
     if !ok {
         return Err(DeployError::at(err_status, "catalog_object_owner_mismatch"));
     }
     Ok(())
 }
 
-fn check_role_membership(
+fn verify_login_attributes(
     client: &mut Client,
     role: &str,
-    grp: &str,
-    expected: bool,
-    err_status: DeployStatus,
-    fail_tag: &str,
-) -> DRes<()> {
-    let mem: bool = client
-        .query_one(
-            "SELECT pg_catalog.pg_has_role($1, $2, 'MEMBER')",
-            &[&role, &grp],
-        )
-        .map_err(|_| DeployError::at(err_status, "role_membership_query_failed"))?
-        .get(0);
-    if mem != expected {
-        return Err(DeployError::at(err_status, fail_tag.to_owned()));
-    }
-    Ok(())
-}
-
-fn verify_one_custody_login(
-    client: &mut Client,
-    doc: &OwnerCustodyDoc,
     key: &str,
-    expected_group: &str,
-    groups: &[&str],
     err_status: DeployStatus,
 ) -> DRes<()> {
-    let login = doc
-        .logins
-        .get(key)
-        .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
-    let r = client
+    let row = client
         .query_one(
-            "SELECT NOT rolsuper AND rolcanlogin AND NOT rolcreatedb AND NOT rolcreaterole \
-             AND NOT rolreplication AND NOT rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = $1",
-            &[&login.role],
+            "SELECT NOT rolsuper AND rolcanlogin AND rolinherit \
+             AND NOT rolcreatedb AND NOT rolcreaterole \
+             AND NOT rolreplication AND NOT rolbypassrls \
+             FROM pg_catalog.pg_roles WHERE rolname = $1",
+            &[&role],
         )
         .map_err(|_| DeployError::at(err_status, format!("role_attr_query_failed:{key}")))?;
-    if !r.get::<_, bool>(0) {
+    let ok = extract_required_bool(
+        &row,
+        0,
+        err_status,
+        &format!("role_attr_query_failed:{key}"),
+    )?;
+    if !ok {
         return Err(DeployError::at(
             err_status,
             format!("role_privileges_unsafe:{key}"),
         ));
     }
-    for grp in groups {
-        let tag = format!("role_membership_mismatch:{key}");
-        check_role_membership(
-            client,
-            &login.role,
-            grp,
-            *grp == expected_group,
+    Ok(())
+}
+
+fn verify_no_direct_memberships(
+    client: &mut Client,
+    role: &str,
+    err_status: DeployStatus,
+    fail_reason: &str,
+) -> DRes<()> {
+    let rows = client
+        .query(
+            "SELECT r.rolname \
+             FROM pg_catalog.pg_auth_members m \
+             JOIN pg_catalog.pg_roles r ON r.oid = m.roleid \
+             JOIN pg_catalog.pg_roles mem ON mem.oid = m.member \
+             WHERE mem.rolname = $1",
+            &[&role],
+        )
+        .map_err(|_| DeployError::at(err_status, "role_membership_query_failed"))?;
+    if !rows.is_empty() {
+        return Err(DeployError::at(err_status, fail_reason));
+    }
+    Ok(())
+}
+
+fn verify_runtime_login_membership(
+    client: &mut Client,
+    role: &str,
+    key: &str,
+    expected_group: &str,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let rows = client
+        .query(
+            "SELECT r.rolname, m.admin_option, m.inherit_option, m.set_option \
+             FROM pg_catalog.pg_auth_members m \
+             JOIN pg_catalog.pg_roles r ON r.oid = m.roleid \
+             JOIN pg_catalog.pg_roles mem ON mem.oid = m.member \
+             WHERE mem.rolname = $1",
+            &[&role],
+        )
+        .map_err(|_| DeployError::at(err_status, "role_membership_query_failed"))?;
+    if rows.len() != 1 {
+        return Err(DeployError::at(
             err_status,
-            &tag,
-        )?;
+            format!("role_membership_mismatch:{key}"),
+        ));
+    }
+    let grp: String = rows[0]
+        .try_get(0)
+        .map_err(|_| DeployError::at(err_status, "role_membership_query_failed"))?;
+    let admin_opt = extract_required_bool(&rows[0], 1, err_status, "role_membership_query_failed")?;
+    let inherit_opt =
+        extract_required_bool(&rows[0], 2, err_status, "role_membership_query_failed")?;
+    let set_opt = extract_required_bool(&rows[0], 3, err_status, "role_membership_query_failed")?;
+    if grp != expected_group {
+        return Err(DeployError::at(
+            err_status,
+            format!("role_membership_mismatch:{key}"),
+        ));
+    }
+    if (admin_opt, inherit_opt, set_opt) != (false, true, true) {
+        return Err(DeployError::at(
+            err_status,
+            format!("role_membership_options_mismatch:{key}"),
+        ));
     }
     Ok(())
 }
@@ -161,18 +196,25 @@ fn verify_roles_and_object_owners(
     err_status: DeployStatus,
 ) -> DRes<()> {
     verify_object_owners(client, &doc.admin_role, err_status)?;
-    let groups: Vec<&str> = CANONICAL_ROLE_SPECS.iter().map(|s| s.group).collect();
+    verify_login_attributes(client, &doc.admin_role, "admin", err_status)?;
+    verify_no_direct_memberships(
+        client,
+        &doc.admin_role,
+        err_status,
+        "admin_membership_unexpected",
+    )?;
     for spec in &CANONICAL_ROLE_SPECS {
-        verify_one_custody_login(client, doc, spec.key, spec.group, &groups, err_status)?;
-    }
-    for grp in &groups {
-        check_role_membership(
+        let login = doc
+            .logins
+            .get(spec.key)
+            .ok_or_else(|| DeployError::at(err_status, "missing_custody_login"))?;
+        verify_login_attributes(client, &login.role, spec.key, err_status)?;
+        verify_runtime_login_membership(client, &login.role, spec.key, spec.group, err_status)?;
+        verify_no_direct_memberships(
             client,
-            &doc.admin_role,
-            grp,
-            false,
+            spec.group,
             err_status,
-            "admin_has_canonical_group",
+            &format!("canonical_group_parent_membership:{}", spec.group),
         )?;
     }
     Ok(())
@@ -181,9 +223,11 @@ fn verify_roles_and_object_owners(
 fn verify_zero_rows(client: &mut Client, err_status: DeployStatus) -> DRes<()> {
     for tbl in EMPTY_TABLES {
         let q = format!("SELECT count(*) FROM {tbl}");
-        let cnt: i64 = client
+        let row = client
             .query_one(&q, &[])
-            .map(|r| r.get(0))
+            .map_err(|_| DeployError::at(err_status, format!("empty_table_check_failed:{tbl}")))?;
+        let cnt: i64 = row
+            .try_get(0)
             .map_err(|_| DeployError::at(err_status, format!("empty_table_check_failed:{tbl}")))?;
         if cnt != 0 {
             return Err(DeployError::at(
@@ -200,8 +244,13 @@ fn verify_admin_catalog(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes
     let row = admin
         .query_one("SELECT session_user::text, current_database()::text", &[])
         .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
-    let su: (String, String) = (row.get(0), row.get(1));
-    if su != (doc.admin_role.clone(), doc.database.clone()) {
+    let su: String = row
+        .try_get(0)
+        .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
+    let db: String = row
+        .try_get(1)
+        .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
+    if (su, db) != (doc.admin_role.clone(), doc.database.clone()) {
         return Err(DeployError::at(err_status, "admin_identity_mismatch"));
     }
     verify_roles_and_object_owners(&mut admin, doc, err_status)?;
@@ -233,6 +282,7 @@ pub(super) fn verify_catalog_and_logins(
     err_status: DeployStatus,
     budget: OperationBudget,
 ) -> DRes<BTreeMap<String, String>> {
+    validate_custody_binding(env, doc, None, err_status)?;
     verify_cluster_and_ownership_via_psql(env, doc, err_status, budget)?;
-    run_bounded_pg_probe(doc, err_status, budget)
+    run_bounded_pg_probe(env, doc, err_status, budget)
 }

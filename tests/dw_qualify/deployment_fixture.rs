@@ -8,6 +8,7 @@ use super::super::super::descriptor::{
     sha256_hex,
 };
 use super::super::input::{DeployEnv, os_random_hex};
+use super::deployment_git_fixture::init_git_repo;
 use super::deployment_image_fixture::{
     build_and_load_oci_arm64_image, detect_pg_container_or_fail, make_elf64_aarch64_bytes,
 };
@@ -17,7 +18,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(super) struct TestWorkspace {
     pub _temp_dir: OwnedTempDir,
@@ -53,69 +53,6 @@ impl Drop for TestWorkspace {
             let _ = img.dispose_confirmed();
         }
     }
-}
-
-fn run_git(dir: &Path, args: &[&str], date: &str) -> String {
-    let out = Command::new("/usr/bin/git")
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "dw-test")
-        .env("GIT_AUTHOR_EMAIL", "dw@test.local")
-        .env("GIT_COMMITTER_NAME", "dw-test")
-        .env("GIT_COMMITTER_EMAIL", "dw@test.local")
-        .env("GIT_AUTHOR_DATE", date)
-        .env("GIT_COMMITTER_DATE", date)
-        .args(args)
-        .output()
-        .expect("git invocation");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
-fn init_git_repo(
-    dir: &Path,
-    flavor: &str,
-    base_date: &str,
-    cand_date: &str,
-) -> (String, String, String) {
-    fs::create_dir_all(dir.join("src/bin/dw-qualify")).expect("mkdir src");
-    fs::write(
-        dir.join("Cargo.toml"),
-        format!("[package]\nname=\"dw-test-{flavor}\"\nversion=\"0.0.0\"\n"),
-    )
-    .expect("cargo toml");
-    fs::write(
-        dir.join("src/bin/dw-qualify/main.rs"),
-        format!("fn main() {{ /* {flavor}-base */ }}\n"),
-    )
-    .expect("main.rs");
-    run_git(dir, &["init", "-q"], base_date);
-    run_git(dir, &["add", "."], base_date);
-    run_git(
-        dir,
-        &["commit", "-q", "-m", &format!("{flavor}-base")],
-        base_date,
-    );
-    let base_commit = run_git(dir, &["rev-parse", "HEAD"], base_date);
-    fs::write(
-        dir.join("src/bin/dw-qualify/main.rs"),
-        format!("fn main() {{ /* {flavor}-cand */ }}\n"),
-    )
-    .expect("update main");
-    run_git(dir, &["add", "src/bin/dw-qualify/main.rs"], cand_date);
-    run_git(
-        dir,
-        &["commit", "-q", "-m", &format!("{flavor}-cand")],
-        cand_date,
-    );
-    let head_commit = run_git(dir, &["rev-parse", "HEAD"], cand_date);
-    let head_tree = run_git(dir, &["rev-parse", "HEAD^{tree}"], cand_date);
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    (base_commit, head_commit, head_tree)
 }
 
 fn chmod_dirs_0755(dir: &Path) {

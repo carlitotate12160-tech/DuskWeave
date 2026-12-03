@@ -19,7 +19,7 @@ use super::input::{
 use super::install::verify_installed_binaries;
 use super::prepare::load_verified_package_fd;
 use super::process::{OperationBudget, docker_available_check};
-use super::provision_custody::verify_config_custody_readonly;
+use super::provision_custody::{OwnerCustodyDoc, verify_config_custody_readonly};
 use super::reconcile_checks::{verify_backup_preserved, verify_candidate_files};
 use duskweave::m1_inference_profile::resolver_binding;
 use rustix::fd::OwnedFd;
@@ -141,8 +141,13 @@ fn verify_reconcile_source(args: &[&str], env: &DeployEnv) -> DRes<ReconcileInpu
     Ok(input)
 }
 
-fn verify_reconcile_services(env: &DeployEnv, budget: OperationBudget) -> DRes<()> {
+fn verify_reconcile_services(
+    env: &DeployEnv,
+    intent: &PreparationIntent,
+    budget: OperationBudget,
+) -> DRes<()> {
     docker_available_check(budget)?;
+    inspect_image_metadata(&intent.image_digest, budget)?;
     qualify_pg_service(env, budget)
 }
 
@@ -199,15 +204,19 @@ fn load_reconcile_package(
     Ok(desc)
 }
 
-fn verify_custody_and_catalog(
+fn verify_protected_custody_before_db(
     env: &DeployEnv,
     host: &HostSinks,
     intent: &PreparationIntent,
     receipt: &PreparationReceipt,
-    budget: OperationBudget,
-) -> DRes<()> {
+) -> DRes<OwnerCustodyDoc> {
     let (custody, env_sha) =
         verify_config_custody_readonly(env, &host.core, None, DeployStatus::Refused)?;
+    if custody.qualification_ref != intent.qualification_ref {
+        return Err(DeployError::refused(
+            "reconcile_custody_qualification_ref_mismatch",
+        ));
+    }
     if env_sha != receipt.environment_sha256 {
         return Err(DeployError::refused(
             "reconcile_environment_sha256_mismatch",
@@ -218,12 +227,7 @@ fn verify_custody_and_catalog(
     {
         return Err(DeployError::refused("reconcile_custody_metadata_mismatch"));
     }
-    check_quiescence(env, true, budget)?;
-    let probed = verify_catalog_and_logins(env, &custody, DeployStatus::Refused, budget)?;
-    if probed != receipt.probed_roles {
-        return Err(DeployError::refused("reconcile_probed_roles_mismatch"));
-    }
-    Ok(())
+    Ok(custody)
 }
 
 fn verify_reconcile_host_and_db(
@@ -240,8 +244,13 @@ fn verify_reconcile_host_and_db(
         return Err(DeployError::refused("reconcile_installed_hashes_mismatch"));
     }
     verify_backup_preserved(report_dir, receipt, env)?;
-    inspect_image_metadata(&intent.image_digest, budget)?;
-    verify_custody_and_catalog(env, &host, intent, receipt, budget)?;
+    let custody = verify_protected_custody_before_db(env, &host, intent, receipt)?;
+    verify_reconcile_services(env, intent, budget)?;
+    check_quiescence(env, true, budget)?;
+    let probed = verify_catalog_and_logins(env, &custody, DeployStatus::Refused, budget)?;
+    if probed != receipt.probed_roles {
+        return Err(DeployError::refused("reconcile_probed_roles_mismatch"));
+    }
     Ok((host, installed_hashes))
 }
 
@@ -300,7 +309,6 @@ fn run_reconcile_locked(
 pub(super) fn run_reconcile(args: &[&str], env: &DeployEnv) -> DRes<ReconcileSummary> {
     let input = verify_reconcile_source(args, env)?;
     let budget = OperationBudget::new();
-    verify_reconcile_services(env, budget)?;
     let _lock = open_existing_reconcile_lock(env)?;
     run_reconcile_locked(env, &input, budget)
 }

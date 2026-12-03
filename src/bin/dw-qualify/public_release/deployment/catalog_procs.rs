@@ -14,12 +14,23 @@ const PROC_QUERY_SQL: &str = concat!(
     "p.pronargs, pg_catalog.pg_get_userbyid(p.proowner), p.prokind::text, p.proretset, ",
     "p.pronargdefaults, pg_catalog.format_type(p.prorettype, NULL), ",
     "ARRAY(SELECT pg_catalog.format_type(t, NULL) FROM unnest(p.proargtypes) WITH ORDINALITY AS a(t, ord) ORDER BY ord), ",
-    "p.proargmodes::text[] ",
+    "p.proargmodes::text[], p.proargnames ",
     "FROM pg_catalog.pg_proc p ",
     "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ",
     "JOIN pg_catalog.pg_language l ON l.oid = p.prolang ",
     "WHERE n.nspname = $1 AND p.proname = $2"
 );
+
+pub(super) fn extract_required_bool(
+    row: &postgres::Row,
+    col: usize,
+    err_status: DeployStatus,
+    reason: &str,
+) -> DRes<bool> {
+    row.try_get::<_, Option<bool>>(col)
+        .map_err(|_| DeployError::at(err_status, reason))?
+        .ok_or_else(|| DeployError::at(err_status, reason))
+}
 
 fn expected_exec_group(qual: &str) -> DRes<Option<&'static str>> {
     if BROKER_FUNCS.contains(&qual) {
@@ -76,24 +87,56 @@ fn modes_match(actual: Option<Vec<String>>, expected: &[char]) -> bool {
     }
 }
 
+fn names_match(actual: Option<Vec<String>>, expected: &[Option<String>]) -> bool {
+    let all_unnamed = expected.iter().all(Option::is_none);
+    match actual {
+        None => all_unnamed,
+        Some(names) => {
+            !all_unnamed
+                && names.len() == expected.len()
+                && names.iter().zip(expected.iter()).all(|(a, exp)| match exp {
+                    Some(name) => a == name,
+                    None => a.is_empty(),
+                })
+        }
+    }
+}
+
+fn row_field<'a, T: postgres::types::FromSql<'a>>(
+    row: &'a postgres::Row,
+    col: usize,
+    err_status: DeployStatus,
+    reason: &str,
+) -> DRes<T> {
+    row.try_get(col)
+        .map_err(|_| DeployError::at(err_status, reason))
+}
+
 fn verify_proc_signature(
     row: &postgres::Row,
     exp: &ExpectedProc,
     qual: &str,
     err_status: DeployStatus,
 ) -> DRes<()> {
-    let prokind: String = row.get(8);
-    let proretset: bool = row.get(9);
-    let pronargdefaults: i16 = row.get(10);
-    let return_type: String = row.get(11);
-    let arg_types: Vec<String> = row.get(12);
-    let arg_modes: Option<Vec<String>> = row.get(13);
-    let sig_ok = prokind == "f"
-        && proretset == exp.returns_set
-        && pronargdefaults == 0
-        && return_type == exp.return_type
-        && arg_types == exp.arg_types
-        && modes_match(arg_modes, &exp.arg_modes);
+    let tag = format!("proc_signature_decode_failed:{qual}");
+    let prokind: String = row_field(row, 8, err_status, &tag)?;
+    let proretset: bool = row_field(row, 9, err_status, &tag)?;
+    let pronargdefaults: i16 = row_field(row, 10, err_status, &tag)?;
+    let return_type: String = row_field(row, 11, err_status, &tag)?;
+    let arg_types: Vec<String> = row_field(row, 12, err_status, &tag)?;
+    let arg_modes: Option<Vec<String>> = row_field(row, 13, err_status, &tag)?;
+    let arg_names: Option<Vec<String>> = row_field(row, 14, err_status, &tag)?;
+    let sig_ok = [
+        prokind == "f",
+        proretset == exp.returns_set,
+        pronargdefaults == 0,
+        return_type == exp.return_type,
+        arg_types == exp.arg_types,
+        modes_match(arg_modes, &exp.arg_modes),
+        names_match(arg_names, &exp.arg_names),
+    ]
+    .into_iter()
+    .all(|v| v);
     if !sig_ok {
         return Err(DeployError::at(
             err_status,
@@ -110,14 +153,15 @@ fn verify_proc_metadata(
     qual: &str,
     err_status: DeployStatus,
 ) -> DRes<u32> {
-    let oid: u32 = row.get(0);
-    let lang: String = row.get(1);
-    let secdef: bool = row.get(2);
-    let vol: String = row.get(3);
-    let proconfig: Option<Vec<String>> = row.get(4);
-    let prosrc: String = row.get(5);
-    let nargs: i16 = row.get(6);
-    let owner: String = row.get(7);
+    let tag = format!("proc_metadata_decode_failed:{qual}");
+    let oid: u32 = row_field(row, 0, err_status, &tag)?;
+    let lang: String = row_field(row, 1, err_status, &tag)?;
+    let secdef: bool = row_field(row, 2, err_status, &tag)?;
+    let vol: String = row_field(row, 3, err_status, &tag)?;
+    let proconfig: Option<Vec<String>> = row_field(row, 4, err_status, &tag)?;
+    let prosrc: String = row_field(row, 5, err_status, &tag)?;
+    let nargs: i16 = row_field(row, 6, err_status, &tag)?;
+    let owner: String = row_field(row, 7, err_status, &tag)?;
     let sp_ok = exact_proconfig_matches(proconfig, &exp.search_path);
     let body_sha = sha256_hex(prosrc.replace("\r\n", "\n").as_bytes());
     let actual = (lang, secdef, vol, sp_ok, nargs, owner, body_sha);
@@ -140,26 +184,90 @@ fn verify_proc_metadata(
     Ok(oid)
 }
 
+struct ProcAclTarget<'a> {
+    oid: u32,
+    schema: &'a str,
+    qual: &'a str,
+}
+
 fn check_proc_role_exec(
     client: &mut Client,
-    oid: u32,
-    qual: &str,
+    target: &ProcAclTarget<'_>,
     role_name: &str,
     role_grp: &str,
     allowed_group: Option<&str>,
     err_status: DeployStatus,
 ) -> DRes<()> {
-    let can_exec: bool = client
+    let row = client
         .query_one(
-            "SELECT pg_catalog.has_function_privilege($1, $2::oid, 'EXECUTE')",
-            &[&role_name, &oid],
+            "SELECT pg_catalog.has_function_privilege($1, $2::oid, 'EXECUTE'), \
+                    pg_catalog.has_function_privilege($1, $2::oid, 'EXECUTE WITH GRANT OPTION'), \
+                    pg_catalog.has_schema_privilege($1, $3, 'USAGE')",
+            &[&role_name, &target.oid, &target.schema],
         )
-        .map_err(|_| DeployError::at(err_status, "proc_role_acl_failed"))?
-        .get(0);
-    if can_exec != (allowed_group == Some(role_grp)) {
+        .map_err(|_| DeployError::at(err_status, "proc_role_acl_failed"))?;
+    let qual = target.qual;
+    let null_tag = format!("proc_acl_null:{qual}");
+    let can_exec = extract_required_bool(&row, 0, err_status, &null_tag)?;
+    let can_grant = extract_required_bool(&row, 1, err_status, &null_tag)?;
+    let has_usage = extract_required_bool(
+        &row,
+        2,
+        err_status,
+        &format!("proc_schema_usage_null:{qual}"),
+    )?;
+    if can_grant {
+        return Err(DeployError::at(
+            err_status,
+            format!("proc_execute_grant_option_exposed:{qual}"),
+        ));
+    }
+    let should_exec = allowed_group == Some(role_grp);
+    if can_exec != should_exec {
         return Err(DeployError::at(
             err_status,
             format!("proc_acl_mismatch:{qual}"),
+        ));
+    }
+    if should_exec && !has_usage {
+        return Err(DeployError::at(
+            err_status,
+            format!("proc_schema_usage_missing:{qual}"),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_proc_public_and_grant_options(
+    client: &mut Client,
+    oid: u32,
+    qual: &str,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.has_function_privilege('public', $1::oid, 'EXECUTE'), \
+                    pg_catalog.has_function_privilege('public', $1::oid, 'EXECUTE WITH GRANT OPTION'), \
+                    (SELECT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a \
+                                    WHERE a.is_grantable AND a.grantee <> p.proowner) \
+                     FROM pg_catalog.pg_proc p WHERE p.oid = $1::oid)",
+            &[&oid],
+        )
+        .map_err(|_| DeployError::at(err_status, "proc_public_acl_failed"))?;
+    let null_tag = format!("proc_public_acl_null:{qual}");
+    let pub_exec = extract_required_bool(&row, 0, err_status, &null_tag)?;
+    let pub_grant = extract_required_bool(&row, 1, err_status, &null_tag)?;
+    let any_grant = extract_required_bool(&row, 2, err_status, &null_tag)?;
+    if pub_exec {
+        return Err(DeployError::at(
+            err_status,
+            format!("proc_public_execute_exposed:{qual}"),
+        ));
+    }
+    if pub_grant || any_grant {
+        return Err(DeployError::at(
+            err_status,
+            format!("proc_execute_grant_option_exposed:{qual}"),
         ));
     }
     Ok(())
@@ -168,29 +276,18 @@ fn check_proc_role_exec(
 fn verify_proc_acls(
     client: &mut Client,
     oid: u32,
+    schema: &str,
     qual: &str,
     roles_to_check: &[(String, String)],
     err_status: DeployStatus,
 ) -> DRes<()> {
-    let pub_exec: bool = client
-        .query_one(
-            "SELECT pg_catalog.has_function_privilege('public', $1::oid, 'EXECUTE')",
-            &[&oid],
-        )
-        .map_err(|_| DeployError::at(err_status, "proc_public_acl_failed"))?
-        .get(0);
-    if pub_exec {
-        return Err(DeployError::at(
-            err_status,
-            format!("proc_public_execute_exposed:{qual}"),
-        ));
-    }
+    verify_proc_public_and_grant_options(client, oid, qual, err_status)?;
+    let target = ProcAclTarget { oid, schema, qual };
     let allowed_group = expected_exec_group(qual)?;
     for (role_name, role_grp) in roles_to_check {
         check_proc_role_exec(
             client,
-            oid,
-            qual,
+            &target,
             role_name,
             role_grp,
             allowed_group,
@@ -218,7 +315,7 @@ fn verify_one_proc(
         ));
     }
     let oid = verify_proc_metadata(&rows[0], exp, admin_role, qual, err_status)?;
-    verify_proc_acls(client, oid, qual, roles_to_check, err_status)
+    verify_proc_acls(client, oid, &exp.schema, qual, roles_to_check, err_status)
 }
 
 pub(super) fn verify_29_procs_and_acls(

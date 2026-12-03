@@ -7,6 +7,7 @@ use super::super::descriptor::{ErrorStatus, sha256_hex};
 use super::files::{read_strict_json_in, write_exclusive_owned_bytes_in};
 use super::host::CoreAccount;
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus, os_random_hex, valid_pg_ident};
+use super::probe_worker::{ExpectedCustodyScope, validate_custody_identity};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fstat, fsync};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,7 @@ pub(super) const CANONICAL_ROLE_SPECS: [CanonicalRoleSpec; 6] = [
     },
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CustodyLogin {
     pub role: String,
@@ -67,7 +68,7 @@ pub(super) struct CustodyLogin {
     pub dsn: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OwnerCustodyDoc {
     pub qualification_ref: String,
@@ -215,6 +216,22 @@ fn open_and_check_custody_dir(
     Ok(cfg_dir)
 }
 
+pub(super) fn validate_custody_binding(
+    env: &DeployEnv,
+    doc: &OwnerCustodyDoc,
+    expected_qref: Option<&str>,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let exp = ExpectedCustodyScope {
+        qualification_ref: expected_qref,
+        pg_host: &env.pg_host,
+        pg_port: env.pg_port,
+        database: &env.database,
+        role_prefix: &env.role_prefix,
+    };
+    validate_custody_identity(doc, &exp, err_status, "custody")
+}
+
 fn check_expected_custody_doc(
     doc: &OwnerCustodyDoc,
     expected_doc: Option<&OwnerCustodyDoc>,
@@ -223,7 +240,7 @@ fn check_expected_custody_doc(
     let Some(exp) = expected_doc else {
         return Ok(());
     };
-    if (&doc.admin_role, &doc.database) != (&exp.admin_role, &exp.database) {
+    if doc != exp {
         return Err(DeployError::at(err_status, "owner_custody_mismatch"));
     }
     Ok(())
@@ -271,6 +288,8 @@ pub(super) fn verify_config_custody_readonly(
         err_status,
     )?;
     check_expected_custody_doc(&doc, expected_doc, err_status)?;
+    let expected_qref = expected_doc.map(|exp| exp.qualification_ref.as_str());
+    validate_custody_binding(env, &doc, expected_qref, err_status)?;
     let core_uids = [core.uid];
     verify_custody_dsns(&cfg_dir, &doc, &core_uids, e_stat, err_status)?;
     let env_sha = verify_environment_json(&cfg_dir, env, &core_uids, &doc, err_status)?;

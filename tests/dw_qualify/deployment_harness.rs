@@ -44,9 +44,12 @@ pub(super) fn canonical_test_name(module_path_str: &str, fn_name: &str) -> Strin
 }
 
 pub(super) fn list_libtest_inventory(exe: &Path) -> Result<Vec<String>, String> {
+    let prof_dir = OwnedTempDir::new("list_prof");
+    let prof_file = prof_dir.path().join("inventory-%p.profraw");
     let mut cmd = Command::new(exe);
     cmd.env_clear()
         .env("PATH", FIXED_PATH)
+        .env("LLVM_PROFILE_FILE", &prof_file)
         .args(["--list", "--format", "terse"]);
     let out = run_bounded_cmd(cmd, Stdio::null(), LIST_TIMEOUT, REAP_GRACE, "libtest_list")
         .map_err(|e| format!("inventory_list_failed:{}", e.reason))?;

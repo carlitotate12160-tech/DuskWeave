@@ -4,6 +4,7 @@ use super::super::input::{DRes, DeployError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedSignature {
+    pub arg_names: Vec<Option<String>>,
     pub arg_types: Vec<String>,
     pub arg_modes: Vec<char>,
     pub return_type: String,
@@ -60,21 +61,38 @@ fn is_forbidden_arg_keyword(tok: &str) -> bool {
     )
 }
 
-fn select_arg_type_token<'a>(tokens: &[&'a str], qual: &str) -> DRes<&'a str> {
+fn normalize_arg_name(raw: &str, qual: &str) -> DRes<String> {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let ok = !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_lowercase() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
+    if !ok {
+        return Err(DeployError::unknown(format!(
+            "migration_func_unsupported_arg_name:{qual}"
+        )));
+    }
+    Ok(lower)
+}
+
+fn select_arg_name_and_type<'a>(tokens: &[&'a str], qual: &str) -> DRes<(Option<String>, &'a str)> {
     let rest = match tokens.first() {
         Some(t) if t.eq_ignore_ascii_case("IN") => &tokens[1..],
         _ => tokens,
     };
     match rest {
-        [only] => Ok(*only),
-        [_name, ty] => Ok(*ty),
+        [only] => Ok((None, *only)),
+        [name, ty] => Ok((Some(normalize_arg_name(name, qual)?), *ty)),
         _ => Err(DeployError::unknown(format!(
             "migration_func_unsupported_arg_shape:{qual}"
         ))),
     }
 }
 
-fn parse_single_arg(raw_arg: &str, qual: &str) -> DRes<(char, String)> {
+fn parse_single_arg(raw_arg: &str, qual: &str) -> DRes<(Option<String>, char, String)> {
     if raw_arg.is_empty() || raw_arg.contains('=') {
         return Err(DeployError::unknown(format!(
             "migration_func_unsupported_arg:{qual}"
@@ -86,8 +104,8 @@ fn parse_single_arg(raw_arg: &str, qual: &str) -> DRes<(char, String)> {
             "migration_func_unsupported_arg_mode:{qual}"
         )));
     }
-    let type_tok = select_arg_type_token(&tokens, qual)?;
-    Ok(('i', normalize_pg_type(type_tok, qual)?))
+    let (name, type_tok) = select_arg_name_and_type(&tokens, qual)?;
+    Ok((name, 'i', normalize_pg_type(type_tok, qual)?))
 }
 
 fn parse_return_type(hdr: &str, qual: &str) -> DRes<(String, bool)> {
@@ -113,15 +131,18 @@ pub(super) fn parse_function_signature(
     hdr: &str,
     qual: &str,
 ) -> DRes<ParsedSignature> {
+    let mut arg_names = Vec::new();
     let mut arg_types = Vec::new();
     let mut arg_modes = Vec::new();
     for part in split_top_level_commas(args_raw) {
-        let (mode, ty) = parse_single_arg(part, qual)?;
+        let (name, mode, ty) = parse_single_arg(part, qual)?;
+        arg_names.push(name);
         arg_modes.push(mode);
         arg_types.push(ty);
     }
     let (return_type, returns_set) = parse_return_type(hdr, qual)?;
     Ok(ParsedSignature {
+        arg_names,
         arg_types,
         arg_modes,
         return_type,

@@ -4,90 +4,50 @@ use super::super::super::descriptor::sha256_hex;
 use super::super::binding::{CandidateSqlRow, PreparationReceipt, QualificationManifest};
 use super::super::files::PhaseJournal;
 use super::super::host_pg::qualify_pg_service;
-use super::super::input::{DeployEnv, PreparationIntent, system_now_ms};
+use super::super::input::{PreparationIntent, system_now_ms};
 use super::super::process::OperationBudget;
 use super::super::reconcile::run_reconcile;
 use super::super::test_hooks;
 use super::deployment_fixture::TestWorkspace;
-use super::deployment_harness::{
-    canonical_test_name, emit_completion_witness, run_as_root_with_witness,
-    run_fresh_phase_child_with_witness,
+use super::deployment_harness::{canonical_test_name, run_as_root_with_witness};
+use super::deployment_reconcile_fixture::{
+    ExpectedReconcileOutcome, ReconcileCtx, maybe_run_reconcile_child, run_fresh_reconcile,
 };
 use super::deployment_resources::run_psql_admin_strict;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
-#[derive(Serialize, Deserialize)]
-struct ReconcileCtx {
-    ws_root: PathBuf,
-    report_root: PathBuf,
-    config_root: PathBuf,
-    install_bin_dir: PathBuf,
-    active_manifest: PathBuf,
-    lock_path: PathBuf,
-    op_dir: PathBuf,
-    op_exe: PathBuf,
-    op_commit: String,
-    op_tree: String,
-    op_sha256: String,
-    baseline_commit: String,
-    database: String,
-    role_prefix: String,
-    pg_container: String,
-    require_log_driver_none: bool,
-    expected_preparation_sha256: String,
+#[derive(Debug, PartialEq, Eq)]
+enum CoreAccessOutcome {
+    Allowed,
+    Denied,
 }
 
-impl ReconcileCtx {
-    fn to_env(&self) -> DeployEnv {
-        let mut env = DeployEnv::production();
-        env.stop_at = self.ws_root.clone();
-        env.expected_uids = vec![0];
-        env.operator_exe_uids = vec![0];
-        env.operator_source_root = self.op_dir.clone();
-        env.operator_baseline_commit = Some(self.baseline_commit.clone());
-        env.operator_exe_override = Some(self.op_exe.clone());
-        env.report_root = self.report_root.clone();
-        env.config_root = self.config_root.clone();
-        env.install_bin_dir = self.install_bin_dir.clone();
-        env.active_manifest_path = self.active_manifest.clone();
-        env.lock_path = self.lock_path.clone();
-        env.core_uid_path = self.ws_root.join("srv/duskweave/.core-account-uid");
-        env.sudoers_path = self.ws_root.join("sudoers");
-        env.expected_sudoers =
-            "nobody ALL=(root) NOPASSWD: /usr/local/libexec/duskweave/dw-boundary-launcher \"\"\n"
-                .to_owned();
-        env.verify_visudo = false;
-        env.live_dns_owner_path = self.ws_root.join("etc/duskweave/m1/.live-dns-owner");
-        env.control_root = self.ws_root.join("run/duskweave/m1");
-        env.launcher_root = self.ws_root.join("run/duskweave/launcher");
-        env.netns_dir = self.ws_root.join("run/netns");
-        env.proc_root = self.ws_root.join("proc");
-        env.passwd_path = self.ws_root.join("passwd");
-        env.group_path = self.ws_root.join("group");
-        env.core_account_name = "nobody".to_owned();
-        env.pg_container = self.pg_container.clone();
-        env.require_log_driver_none = self.require_log_driver_none;
-        env.expected_pg_image = None;
-        env.retained_dbs = Vec::new();
-        env.allow_synthetic_bundle = true;
-        env.require_root_euid = true;
-        env.database = self.database.clone();
-        env.role_prefix = self.role_prefix.clone();
-        env
-    }
-}
-
-fn runuser_test(op: &str, path: &Path) -> bool {
-    Command::new("/usr/sbin/runuser")
-        .args(["-u", "nobody", "--", "/usr/bin/test", op])
+fn evaluate_core_access(op: &str, path: &Path) -> CoreAccessOutcome {
+    const SCRIPT: &str = "if [ \"$(id -u)\" != \"65534\" ]; then exit 43; fi; \
+                          if [ \"$1\" \"$2\" ]; then printf 'DW_ACCESS_ALLOW\\n'; exit 0; \
+                          else printf 'DW_ACCESS_DENY\\n'; exit 42; fi";
+    let out = Command::new("/usr/sbin/runuser")
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .args(["-u", "nobody", "--", "/bin/sh", "-c", SCRIPT, "_", op])
         .arg(path)
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .expect("spawn runuser access probe");
+    match (out.status.code(), out.stdout.as_slice()) {
+        (Some(0), b"DW_ACCESS_ALLOW\n") => CoreAccessOutcome::Allowed,
+        (Some(42), b"DW_ACCESS_DENY\n") => CoreAccessOutcome::Denied,
+        (code, stdout) => panic!(
+            "ambiguous runuser probe for {op} {}: exit={code:?} stdout={:?} stderr={:?}",
+            path.display(),
+            String::from_utf8_lossy(stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
 }
 
 fn check_core_isolation_and_sentinels(
@@ -95,7 +55,10 @@ fn check_core_isolation_and_sentinels(
     secrets: &[String],
     public_blobs: &[&str],
 ) {
-    assert!(runuser_test("-r", &ws.config_root.join("environment.json")));
+    assert_eq!(
+        evaluate_core_access("-r", &ws.config_root.join("environment.json")),
+        CoreAccessOutcome::Allowed
+    );
     for leaf in [
         "core.dsn",
         "broker.dsn",
@@ -104,17 +67,20 @@ fn check_core_isolation_and_sentinels(
         "terrain.dsn",
         "stop.dsn",
     ] {
-        assert!(
-            runuser_test("-r", &ws.config_root.join(leaf)),
+        assert_eq!(
+            evaluate_core_access("-r", &ws.config_root.join(leaf)),
+            CoreAccessOutcome::Allowed,
             "nobody cannot read {leaf}"
         );
     }
-    assert!(
-        !runuser_test("-r", &ws.config_root.join("owner-custody.json")),
+    assert_eq!(
+        evaluate_core_access("-r", &ws.config_root.join("owner-custody.json")),
+        CoreAccessOutcome::Denied,
         "nobody read owner-custody"
     );
-    assert!(
-        !runuser_test("-w", &ws.config_root),
+    assert_eq!(
+        evaluate_core_access("-w", &ws.config_root),
+        CoreAccessOutcome::Denied,
         "nobody can write config_root"
     );
 
@@ -163,36 +129,11 @@ fn collect_custody_secrets(custody_path: &Path) -> (Vec<String>, String) {
     (secrets, admin_role)
 }
 
-fn run_reconcile_child_body(ctx_path: &str, expected_scenario: &str) {
-    rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o022));
-    let raw = fs::read_to_string(ctx_path).expect("read reconcile ctx");
-    let ctx: ReconcileCtx = serde_json::from_str(&raw).expect("parse reconcile ctx");
-    test_hooks::set_env(Some(ctx.to_env()));
-    test_hooks::set_clocks(None, None);
-    test_hooks::set_fail_stage(None);
-    let args = [
-        "reconcile-deployment",
-        "--operator-commit",
-        &ctx.op_commit,
-        "--operator-tree",
-        &ctx.op_tree,
-        "--operator-sha256",
-        &ctx.op_sha256,
-        "--expected-preparation-sha256",
-        &ctx.expected_preparation_sha256,
-    ];
-    let code = super::super::super::run(&args);
-    test_hooks::set_env(None);
-    assert_eq!(code, ExitCode::SUCCESS);
-    emit_completion_witness(expected_scenario);
-}
-
 #[test]
 fn prepare_then_reconcile_end_to_end_root_docker_pg0041() {
     let fn_name = "prepare_then_reconcile_end_to_end_root_docker_pg0041";
     let exact_name = canonical_test_name(module_path!(), fn_name);
-    if let Ok(ctx_path) = std::env::var("TEST_PDC_RECONCILE_CTX") {
-        run_reconcile_child_body(&ctx_path, &exact_name);
+    if maybe_run_reconcile_child(&exact_name) {
         return;
     }
     run_as_root_with_witness(module_path!(), fn_name, || {
@@ -298,52 +239,66 @@ fn prepare_then_reconcile_end_to_end_root_docker_pg0041() {
         .expect("live_qualifications count");
         assert_eq!(live_q_cnt, "0");
 
-        let ctx_path = ws.root.join("reconcile-ctx.json");
-        let ctx = ReconcileCtx {
-            ws_root: ws.root.clone(),
-            report_root: ws.report_root.clone(),
-            config_root: ws.config_root.clone(),
-            install_bin_dir: ws.install_bin_dir.clone(),
-            active_manifest: ws.active_manifest.clone(),
-            lock_path: ws.lock_path.clone(),
-            op_dir: ws.op_dir.clone(),
-            op_exe: ws.op_exe.clone(),
-            op_commit: ws.op_commit.clone(),
-            op_tree: ws.op_tree.clone(),
-            op_sha256: ws.op_sha256.clone(),
-            baseline_commit: ws.op_baseline_commit.clone(),
-            database: env.database.clone(),
-            role_prefix: env.role_prefix.clone(),
-            pg_container: env.pg_container.clone(),
-            require_log_driver_none: env.require_log_driver_none,
-            expected_preparation_sha256: intent_sha.clone(),
-        };
-        fs::write(&ctx_path, serde_json::to_vec(&ctx).unwrap()).unwrap();
-        fs::set_permissions(&ctx_path, fs::Permissions::from_mode(0o400)).unwrap();
-        let ctx_str = ctx_path.to_string_lossy().into_owned();
-        let child_out = run_fresh_phase_child_with_witness(
+        let ctx = ReconcileCtx::from_workspace(&ws, &env, intent_sha.clone());
+        let rec_json = run_fresh_reconcile(
             module_path!(),
             fn_name,
             "reconcile",
-            &[("TEST_PDC_RECONCILE_CTX", &ctx_str)],
+            &ctx,
+            ExpectedReconcileOutcome::ConsistentUnapplied,
         );
-        let rec_line = child_out
-            .lines()
-            .find_map(|l| {
-                let idx = l.find('{')?;
-                let slice = &l[idx..];
-                slice.contains("\"CONSISTENT_UNAPPLIED\"").then_some(slice)
-            })
-            .unwrap_or_else(|| panic!("missing reconcile JSON line in stdout:\n{child_out}"));
-        let rec_json: serde_json::Value = serde_json::from_str(rec_line).expect("parse rec json");
-        assert_eq!(rec_json["status"], "CONSISTENT_UNAPPLIED");
         assert_eq!(rec_json["qualification_ref"], receipt.qualification_ref);
         assert_eq!(rec_json["preparation_sha256"], intent_sha);
-        assert_eq!(rec_json["current_qualified"], false);
-        assert_eq!(rec_json["native_qualification"], "UNVERIFIED");
-        assert_eq!(rec_json["pilot_ready"], false);
-        assert_eq!(rec_json["applied_manifest"], false);
-        assert_eq!(rec_json["applied_sql_row"], false);
+
+        // First proof: changing ONLY custody qualification_ref is refused in a fresh process before any PG connection
+        let custody_path = ws.config_root.join("owner-custody.json");
+        let orig_custody_bytes = fs::read(&custody_path).unwrap();
+        let mut drifted_custody: serde_json::Value =
+            serde_json::from_slice(&orig_custody_bytes).unwrap();
+        drifted_custody["qualification_ref"] =
+            serde_json::json!("99999999-9999-4999-8999-999999999999");
+        fs::set_permissions(&custody_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &custody_path,
+            serde_json::to_vec_pretty(&drifted_custody).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&custody_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let xact_before = run_psql_admin_strict(
+            pg_ctr,
+            "postgres",
+            &format!(
+                "SELECT (xact_commit + xact_rollback)::text FROM pg_stat_database WHERE datname = '{}';",
+                env.database
+            ),
+        )
+        .unwrap();
+        run_fresh_reconcile(
+            module_path!(),
+            fn_name,
+            "reconcile_qref_drift",
+            &ctx,
+            ExpectedReconcileOutcome::Error {
+                status: super::super::input::DeployStatus::Refused,
+                reason: "reconcile_custody_qualification_ref_mismatch",
+            },
+        );
+        let xact_after = run_psql_admin_strict(
+            pg_ctr,
+            "postgres",
+            &format!(
+                "SELECT (xact_commit + xact_rollback)::text FROM pg_stat_database WHERE datname = '{}';",
+                env.database
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            xact_before, xact_after,
+            "qref mismatch must be refused before any candidate PostgreSQL connection"
+        );
+        fs::set_permissions(&custody_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&custody_path, &orig_custody_bytes).unwrap();
+        fs::set_permissions(&custody_path, fs::Permissions::from_mode(0o400)).unwrap();
 
         let rec_args_str = vec![
             "--operator-commit".to_owned(),

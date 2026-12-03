@@ -1,5 +1,6 @@
-//! Direct TCP login capability and sibling 42501 refusal probes over postgres::Client.
+//! Direct TCP login capability, runtime owner qualification, and sibling 42501 refusal probes.
 
+use super::catalog_procs::extract_required_bool;
 use super::input::{DRes, DeployError, DeployStatus};
 use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
 use postgres::error::SqlState;
@@ -15,6 +16,37 @@ pub(super) fn connect_login(dsn: &str, role_key: &str, err_status: DeployStatus)
     cfg.options("-c statement_timeout=15000 -c lock_timeout=5000");
     cfg.connect(NoTls)
         .map_err(|_| DeployError::at(err_status, format!("pg_login_connect_failed:{role_key}")))
+}
+
+fn owner_role_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        "broker" => Some("dw_m1_broker"),
+        "cognition" => Some("dw_m1_cognition"),
+        "history" => Some("dw_m1_trajectory"),
+        "stop" => Some("dw_m1_stop_writer"),
+        _ => None,
+    }
+}
+
+fn qualify_runtime_owner(client: &mut Client, key: &str, err_status: DeployStatus) -> DRes<()> {
+    if key == "core" {
+        return duskweave::postgres_mission::qualify_runtime(client)
+            .map_err(|_| DeployError::at(err_status, "runtime_qualify_failed:core"));
+    }
+    if key == "terrain" {
+        return duskweave::postgres_m1_terrain::qualify_terrain(client)
+            .map_err(|_| DeployError::at(err_status, "runtime_qualify_failed:terrain"));
+    }
+    let owner = owner_role_for_key(key).ok_or_else(|| {
+        DeployError::at(err_status, format!("runtime_qualify_unknown_role:{key}"))
+    })?;
+    duskweave::m1_reasoning::postgres::qualify_owner(client, owner)
+        .map_err(|_| DeployError::at(err_status, format!("runtime_qualify_failed:{key}")))?;
+    if key == "history" {
+        duskweave::postgres_terrain_history::qualify_terrain_trajectory(client)
+            .map_err(|_| DeployError::at(err_status, "runtime_qualify_failed:history_terrain"))?;
+    }
+    Ok(())
 }
 
 pub(super) fn probe_single_login(
@@ -33,13 +65,22 @@ pub(super) fn probe_single_login(
             &[],
         )
         .map_err(|_| DeployError::at(err_status, format!("login_identity_probe_failed:{key}")))?;
-    let actual: (String, String, String) = (id_row.get(0), id_row.get(1), id_row.get(2));
-    if actual != (login.role.clone(), login.role.clone(), doc.database.clone()) {
+    let su: String = id_row
+        .try_get(0)
+        .map_err(|_| DeployError::at(err_status, format!("login_identity_probe_failed:{key}")))?;
+    let cu: String = id_row
+        .try_get(1)
+        .map_err(|_| DeployError::at(err_status, format!("login_identity_probe_failed:{key}")))?;
+    let db: String = id_row
+        .try_get(2)
+        .map_err(|_| DeployError::at(err_status, format!("login_identity_probe_failed:{key}")))?;
+    if (su, cu, db) != (login.role.clone(), login.role.clone(), doc.database.clone()) {
         return Err(DeployError::at(
             err_status,
             format!("login_session_mismatch:{key}"),
         ));
     }
+    qualify_runtime_owner(&mut c, key, err_status)?;
     probe_one_role_acl(&mut c, key, err_status)?;
     Ok(login.role.clone())
 }
@@ -108,10 +149,45 @@ fn check_broker_probe(
     }
     let row = res
         .map_err(|e| DeployError::at(err_status, format!("broker_probe_failed:{:?}", e.code())))?;
-    if row.get::<_, bool>(0) {
+    if extract_required_bool(&row, 0, err_status, "broker_probe_null")? {
         return Err(DeployError::at(err_status, "broker_probe_unexpected_true"));
     }
     Ok(())
+}
+
+fn check_broker_terrain_view_probe<T>(
+    key: &str,
+    res: Result<T, postgres::Error>,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    if key != "broker" {
+        return expect_acl_denied(
+            res,
+            &format!("sibling_terrain_view_allowed:{key}"),
+            key,
+            err_status,
+        );
+    }
+    let Err(e) = res else {
+        return Err(DeployError::at(
+            err_status,
+            "broker_terrain_view_probe_unexpected_ok",
+        ));
+    };
+    let Some(db) = e.as_db_error() else {
+        return Err(DeployError::at(
+            err_status,
+            "broker_terrain_view_probe_non_db_error",
+        ));
+    };
+    if *db.code() == SqlState::RAISE_EXCEPTION && db.message() == "terrain_view_query_refused" {
+        return Ok(());
+    }
+    let code = db.code().code();
+    Err(DeployError::at(
+        err_status,
+        format!("broker_terrain_view_probe_unexpected_error:{code}"),
+    ))
 }
 
 fn check_terrain_probe<T>(
@@ -167,6 +243,10 @@ fn probe_one_role_acl(client: &mut Client, key: &str, err_status: DeployStatus) 
             &[],
         );
         check_broker_probe(key, res, err_status)
+    })?;
+    run_ro_probe_tx(client, "broker_terrain_view", err_status, |tx| {
+        let res = tx.query_one("SELECT terrain.current_dns_context_view('{}'::jsonb)", &[]);
+        check_broker_terrain_view_probe(key, res, err_status)
     })?;
     run_ro_probe_tx(client, "priv", err_status, |tx| {
         let res = tx.query_one(

@@ -1,37 +1,35 @@
 //! Fixed bounded internal PG probe phase isolating all direct synchronous PostgreSQL client work.
 
+mod request;
+
+pub(super) use request::{
+    ExpectedCustodyScope, MAX_PROBE_REQUEST_BYTES, ProbeRequest, parse_err_status,
+    validate_custody_identity, validate_probe_request,
+};
+
 use super::super::sanitize_process_env;
 use super::catalog::execute_direct_pg_probe;
-use super::input::{DRes, DeployError, DeployStatus, os_random_hex, valid_pg_ident};
+use super::input::{DRes, DeployEnv, DeployError, DeployStatus, os_random_hex};
 use super::process::OperationBudget;
 #[cfg(not(test))]
 use super::process::run_bounded_cmd;
-use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
-use rustix::fs::{FileType, MemfdFlags, Mode, fchmod, fstat, memfd_create};
+use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc, validate_custody_binding};
+use request::read_protected_stdin_request;
+use rustix::fs::{MemfdFlags, Mode, fchmod, memfd_create};
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
-use std::str::FromStr;
 
 pub(super) const PROBE_FRAME_PREFIX: &str = "DW_PROBE_FRAME:";
-const MAX_PROBE_REQUEST_BYTES: usize = 32_768;
 #[cfg(not(test))]
 const FIXED_PROBE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const EXPECTED_ROLE_KEYS_CSV: &str = "admin,core,broker,cognition,history,terrain,stop";
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ProbeRequest {
-    pub qualification_ref: String,
-    pub err_status: String,
-    pub custody: OwnerCustodyDoc,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -42,134 +40,6 @@ pub(super) struct ProbeResponse {
     pub probed_roles: BTreeMap<String, String>,
     pub error_status: Option<String>,
     pub error_reason: Option<String>,
-}
-
-fn parse_err_status(raw: &str) -> DRes<DeployStatus> {
-    match raw {
-        "REFUSED" => Ok(DeployStatus::Refused),
-        "INCOMPLETE" => Ok(DeployStatus::Incomplete),
-        "UNKNOWN" => Ok(DeployStatus::Unknown),
-        "BLOCKED" => Ok(DeployStatus::Blocked),
-        _ => Err(DeployError::refused("probe_request_status_invalid")),
-    }
-}
-
-fn host_matches_tcp(cfg: &postgres::Config, expected_host: &str) -> bool {
-    match cfg.get_hosts() {
-        [postgres::config::Host::Tcp(h)] => h == expected_host,
-        _ => false,
-    }
-}
-
-fn validate_loopback_dsn(
-    dsn: &str,
-    expected_user: &str,
-    expected_host: &str,
-    expected_port: u16,
-    expected_db: &str,
-) -> DRes<()> {
-    let cfg = postgres::Config::from_str(dsn)
-        .map_err(|_| DeployError::refused("probe_request_dsn_invalid"))?;
-    let expected_ports = [expected_port];
-    let expected = (
-        true,
-        expected_ports.as_slice(),
-        Some(expected_user),
-        Some(expected_db),
-    );
-    let actual = (
-        host_matches_tcp(&cfg, expected_host),
-        cfg.get_ports(),
-        cfg.get_user(),
-        cfg.get_dbname(),
-    );
-    if actual != expected {
-        return Err(DeployError::refused("probe_request_dsn_scope_invalid"));
-    }
-    Ok(())
-}
-
-fn validate_probe_header(req: &ProbeRequest) -> DRes<()> {
-    let doc = &req.custody;
-    let ok = [
-        doc.qualification_ref == req.qualification_ref,
-        valid_pg_ident(&doc.database),
-        valid_pg_ident(&doc.admin_role),
-        matches!(doc.pg_host.as_str(), "127.0.0.1" | "::1"),
-        doc.pg_port != 0,
-        doc.logins.len() == CANONICAL_ROLE_SPECS.len(),
-    ]
-    .into_iter()
-    .all(|v| v);
-    if !ok {
-        return Err(DeployError::refused("probe_request_scope_invalid"));
-    }
-    validate_loopback_dsn(
-        &doc.admin_dsn,
-        &doc.admin_role,
-        &doc.pg_host,
-        doc.pg_port,
-        &doc.database,
-    )
-}
-
-fn validate_probe_login(doc: &OwnerCustodyDoc, key: &str, group: &str) -> DRes<()> {
-    let login = doc
-        .logins
-        .get(key)
-        .ok_or_else(|| DeployError::refused("probe_request_login_missing"))?;
-    if (!valid_pg_ident(&login.role), login.group != group) != (false, false) {
-        return Err(DeployError::refused("probe_request_login_invalid"));
-    }
-    validate_loopback_dsn(
-        &login.dsn,
-        &login.role,
-        &doc.pg_host,
-        doc.pg_port,
-        &doc.database,
-    )
-}
-
-pub(super) fn validate_probe_request(req: &ProbeRequest) -> DRes<DeployStatus> {
-    let err_status = parse_err_status(&req.err_status)?;
-    validate_probe_header(req)?;
-    for spec in &CANONICAL_ROLE_SPECS {
-        validate_probe_login(&req.custody, spec.key, spec.group)?;
-    }
-    Ok(err_status)
-}
-
-fn verify_stdin_fd_custody(stdin: &std::io::Stdin) -> DRes<()> {
-    let st = fstat(stdin).map_err(|_| DeployError::refused("probe_stdin_stat_failed"))?;
-    let meta = (
-        FileType::from_raw_mode(st.st_mode),
-        st.st_uid,
-        st.st_mode & 0o7777,
-    );
-    if meta != (FileType::RegularFile, geteuid().as_raw(), 0o400) {
-        return Err(DeployError::refused("probe_stdin_custody_invalid"));
-    }
-    if usize::try_from(st.st_size).is_err_and(|_| true)
-        || (st.st_size as usize) > MAX_PROBE_REQUEST_BYTES
-    {
-        return Err(DeployError::refused("probe_stdin_size_invalid"));
-    }
-    Ok(())
-}
-
-fn read_protected_stdin_request() -> DRes<ProbeRequest> {
-    let stdin = std::io::stdin();
-    verify_stdin_fd_custody(&stdin)?;
-    let mut raw = Vec::new();
-    stdin
-        .lock()
-        .take((MAX_PROBE_REQUEST_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| DeployError::refused("probe_stdin_read_failed"))?;
-    if !(1..=MAX_PROBE_REQUEST_BYTES).contains(&raw.len()) {
-        return Err(DeployError::refused("probe_stdin_size_invalid"));
-    }
-    serde_json::from_slice(&raw).map_err(|_| DeployError::refused("probe_request_malformed"))
 }
 
 fn probe_err_resp(qualification_ref: String, database: String, err: DeployError) -> ProbeResponse {
@@ -190,18 +60,18 @@ pub(super) fn execute_probe_from_stdin() -> ProbeResponse {
     };
     let err_status = match validate_probe_request(&req) {
         Ok(st) => st,
-        Err(err) => return probe_err_resp(req.qualification_ref, req.custody.database, err),
+        Err(err) => return probe_err_resp(req.qualification_ref, req.expected_database, err),
     };
     match execute_direct_pg_probe(&req.custody, err_status) {
         Ok(probed_roles) => ProbeResponse {
             ok: true,
             qualification_ref: req.qualification_ref,
-            database: req.custody.database,
+            database: req.expected_database,
             probed_roles,
             error_status: None,
             error_reason: None,
         },
-        Err(err) => probe_err_resp(req.qualification_ref, req.custody.database, err),
+        Err(err) => probe_err_resp(req.qualification_ref, req.expected_database, err),
     }
 }
 
@@ -287,6 +157,19 @@ fn extract_single_probe_frame(stdout: &[u8]) -> DRes<ProbeResponse> {
         .map_err(|_| DeployError::unknown("pg_probe_frame_malformed"))
 }
 
+fn expected_probed_roles(doc: &OwnerCustodyDoc) -> DRes<BTreeMap<String, String>> {
+    let mut expected = BTreeMap::new();
+    expected.insert("admin".to_owned(), doc.admin_role.clone());
+    for spec in &CANONICAL_ROLE_SPECS {
+        let login = doc
+            .logins
+            .get(spec.key)
+            .ok_or_else(|| DeployError::unknown("pg_probe_expected_login_missing"))?;
+        expected.insert(spec.key.to_owned(), login.role.clone());
+    }
+    Ok(expected)
+}
+
 pub(super) fn parse_and_validate_probe_frame(
     stdout: &[u8],
     doc: &OwnerCustodyDoc,
@@ -313,6 +196,9 @@ pub(super) fn parse_and_validate_probe_frame(
     let actual_keys: BTreeSet<&str> = resp.probed_roles.keys().map(String::as_str).collect();
     if actual_keys != expected_keys {
         return Err(DeployError::unknown("pg_probe_roles_incomplete"));
+    }
+    if resp.probed_roles != expected_probed_roles(doc)? {
+        return Err(DeployError::unknown("pg_probe_roles_mismatch"));
     }
     Ok(resp.probed_roles)
 }
@@ -364,16 +250,30 @@ fn spawn_probe_command(
     super::tests::deployment_catalog::run_test_probe_child_command(req_file, prof_path, budget)
 }
 
+pub(super) fn build_probe_request(
+    env: &DeployEnv,
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+) -> ProbeRequest {
+    ProbeRequest {
+        qualification_ref: doc.qualification_ref.clone(),
+        err_status: err_status.as_str().to_owned(),
+        expected_pg_host: env.pg_host.clone(),
+        expected_pg_port: env.pg_port,
+        expected_database: env.database.clone(),
+        expected_role_prefix: env.role_prefix.clone(),
+        custody: doc.clone(),
+    }
+}
+
 pub(super) fn run_bounded_pg_probe(
+    env: &DeployEnv,
     doc: &OwnerCustodyDoc,
     err_status: DeployStatus,
     budget: OperationBudget,
 ) -> DRes<BTreeMap<String, String>> {
-    let req = ProbeRequest {
-        qualification_ref: doc.qualification_ref.clone(),
-        err_status: err_status.as_str().to_owned(),
-        custody: doc.clone(),
-    };
+    validate_custody_binding(env, doc, None, err_status)?;
+    let req = build_probe_request(env, doc, err_status);
     let req_file = create_protected_request_memfd(&req)?;
     let prof = derive_probe_profile_path();
     let prof_ref = prof.as_ref().map(|(p, _, _)| p.as_path());

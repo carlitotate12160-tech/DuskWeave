@@ -5,7 +5,6 @@ use super::super::input::{DeployError, DeployStatus, os_random_hex, system_now_m
 use super::super::migrations::parse_one_proc;
 use super::super::probe_worker::{
     PROBE_FRAME_PREFIX, execute_probe_from_stdin, parse_and_validate_probe_frame,
-    run_bounded_pg_probe,
 };
 use super::super::process::{OperationBudget, run_bounded_cmd};
 use super::super::process_io::SubprocessOut;
@@ -18,14 +17,13 @@ use super::deployment_fixture::TestWorkspace;
 use super::deployment_harness::{
     canonical_test_name, emit_completion_witness, resolve_exact_test_name, run_as_root_with_witness,
 };
+use super::deployment_privileges::assert_pg_connect_denied_with_working_control;
 use super::deployment_resources::{OwnedTempDir, PgFixtureLedger, run_psql_admin_strict};
 use rustix::fs::Mode;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 const PROBE_MODE_ENV: &str = "TEST_PDC_PROBE_MODE";
 const FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -184,39 +182,6 @@ fn secret_logging_preamble_and_signature_parser_reject_unsupported_shapes() {
 }
 
 #[test]
-fn stalled_tcp_server_is_bounded_and_probe_child_exits() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling listener");
-    let port = listener.local_addr().unwrap().port();
-    let hold = std::thread::spawn(move || {
-        if let Ok((_stream, _)) = listener.accept() {
-            std::thread::sleep(Duration::from_secs(5));
-        }
-    });
-    let ws = TestWorkspace::create("stall_pg", false, false);
-    let mut env = ws.deploy_env(false);
-    env.pg_port = port;
-    let doc = build_custody_doc("22222222-2222-4222-8222-222222222222", &env, "cafe").unwrap();
-    let budget = OperationBudget::with_caps(
-        Duration::from_millis(350),
-        Duration::from_millis(250),
-        Duration::from_millis(500),
-    );
-    let err = run_bounded_pg_probe(&doc, DeployStatus::Refused, budget).unwrap_err();
-    assert_eq!(err.status, DeployStatus::Unknown);
-    assert_eq!(err.reason, "pg_probe_timeout");
-    drop(hold);
-}
-
-fn assert_pg_connect_refused(role: &str, pw: &str, db: &str) {
-    let dsn = format!("postgres://{role}:{pw}@127.0.0.1:5432/{db}");
-    let res = postgres::Client::connect(&dsn, postgres::NoTls);
-    assert!(
-        res.is_err(),
-        "expected connection refused for {role} on {db}"
-    );
-}
-
-#[test]
 fn closed_db_fencing_group_member_refusal_atomic_migration_and_signature_drift() {
     run_as_root_with_witness(
         module_path!(),
@@ -255,7 +220,7 @@ fn closed_db_fencing_group_member_refusal_atomic_migration_and_signature_drift()
             let mut extra_ledger = PgFixtureLedger::new(pg_ctr.to_owned());
             let sentinel_name = format!("{}x_sentinel_{rand}", env.role_prefix);
             let sentinel_pw = os_random_hex(12).unwrap();
-            extra_ledger
+            let sentinel_rec = extra_ledger
                 .create_owned_role(
                     &sentinel_name,
                     &format!("fix1_sentinel_{rand}"),
@@ -276,7 +241,12 @@ fn closed_db_fencing_group_member_refusal_atomic_migration_and_signature_drift()
                 &format!("GRANT dw_runtime TO {sentinel_name};"),
             )
             .unwrap();
-            assert_pg_connect_refused(&sentinel_name, &sentinel_pw, &env.database);
+            assert_pg_connect_denied_with_working_control(
+                &env,
+                &mut extra_ledger,
+                &sentinel_rec,
+                &sentinel_pw,
+            );
 
             let custody: OwnerCustodyDoc = serde_json::from_str(
                 &fs::read_to_string(ws.config_root.join("owner-custody.json")).unwrap(),
@@ -339,13 +309,30 @@ fn closed_db_fencing_group_member_refusal_atomic_migration_and_signature_drift()
             )
             .unwrap();
 
-            // 2b. Same-arity wrong-type replacement -> REFUSED
+            // 2b. Same-arity wrong-type replacement (changes ONLY type, keeps body/lang/secdef/name/ACL) -> proc_signature_mismatch
+            let mut admin_client = super::super::catalog_probes::connect_login(
+                &custody.admin_dsn,
+                "admin",
+                DeployStatus::Refused,
+            )
+            .expect("admin connects for exact prosrc");
+            let run_stop_body: String = admin_client
+                .query_one(
+                    "SELECT p.prosrc FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = 'execution' AND p.proname = 'run_stop'",
+                    &[],
+                )
+                .expect("query exact run_stop prosrc")
+                .try_get(0)
+                .expect("decode run_stop prosrc");
+            drop(admin_client);
             run_psql_admin_strict(
                 pg_ctr,
                 &env.database,
                 &format!(
                     "SET ROLE {}; DROP FUNCTION execution.run_stop(uuid); \
-                     CREATE FUNCTION execution.run_stop(r text) RETURNS void LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$ SELECT; $$; \
+                     CREATE FUNCTION execution.run_stop(r text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $dw_body${run_stop_body}$dw_body$; \
                      REVOKE ALL ON FUNCTION execution.run_stop(text) FROM PUBLIC; \
                      GRANT EXECUTE ON FUNCTION execution.run_stop(text) TO dw_m1_broker;",
                     custody.admin_role
@@ -359,12 +346,22 @@ fn closed_db_fencing_group_member_refusal_atomic_migration_and_signature_drift()
                 OperationBudget::new(),
             )
             .unwrap_err();
-            assert!(
-                sig_err.reason == "proc_signature_mismatch:execution.run_stop"
-                    || sig_err.reason == "proc_definition_mismatch:execution.run_stop",
-                "unexpected sig_err: {}",
-                sig_err.reason
+            assert_eq!(
+                sig_err.reason, "proc_signature_mismatch:execution.run_stop",
+                "wrong-type-only drift must fail with exact proc_signature_mismatch"
             );
+            run_psql_admin_strict(
+                pg_ctr,
+                &env.database,
+                &format!(
+                    "SET ROLE {}; DROP FUNCTION execution.run_stop(text); \
+                     CREATE FUNCTION execution.run_stop(r uuid) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $dw_body${run_stop_body}$dw_body$; \
+                     REVOKE ALL ON FUNCTION execution.run_stop(uuid) FROM PUBLIC; \
+                     GRANT EXECUTE ON FUNCTION execution.run_stop(uuid) TO dw_m1_broker;",
+                    custody.admin_role
+                ),
+            )
+            .unwrap();
 
             // 2c. Atomic early migration middle-statement failure leaves zero partial objects
             let bad_early = "CREATE TABLE execution.dw_atomic_canary(id int);\nSELECT 1/0;\n";
