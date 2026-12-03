@@ -109,7 +109,9 @@ fn check_child_profile_path(
     Ok(())
 }
 
-fn verify_child_profile(prof: Option<&(PathBuf, PathBuf, String)>) -> Result<(), String> {
+pub(super) fn verify_child_profile(
+    prof: Option<&(PathBuf, PathBuf, String)>,
+) -> Result<(), String> {
     let Some((child_path, expected_dir, expected_prefix)) = prof else {
         return Ok(());
     };

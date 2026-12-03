@@ -245,6 +245,7 @@ fn probe_child_rejects_bad_stdin_custody_size_json_and_scope() {
     use super::super::provision_custody::build_custody_doc;
     use super::deployment_catalog::run_test_probe_child_command;
     use super::deployment_fixture::TestWorkspace;
+    use super::deployment_harness::{derive_child_profile_path, verify_child_profile};
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = OwnedTempDir::new("probe_stdin");
@@ -274,9 +275,27 @@ fn probe_child_rejects_bad_stdin_custody_size_json_and_scope() {
         fs::write(&p, bytes).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
         let file = fs::File::open(&p).unwrap();
-        let out = run_test_probe_child_command(file, None, OperationBudget::new()).unwrap();
+        let prof = derive_child_profile_path("probe_neg");
+        let prof_ref = prof.as_ref().map(|(pp, _, _)| pp.as_path());
+        let out = run_test_probe_child_command(file, prof_ref, OperationBudget::new()).unwrap();
+        verify_child_profile(prof.as_ref()).expect("probe negative child profile");
         let err =
             parse_and_validate_probe_frame(&out.stdout, &doc, DeployStatus::Refused).unwrap_err();
         assert_eq!(err.reason, expected_reason);
     }
+}
+
+#[test]
+fn internal_pg_probe_cli_as_root_emits_refused_frame_on_unprotected_stdin() {
+    use super::super::probe_worker::run_internal_probe_cli;
+    use super::deployment_harness::run_as_root_with_witness;
+    use std::process::ExitCode;
+
+    run_as_root_with_witness(
+        module_path!(),
+        "internal_pg_probe_cli_as_root_emits_refused_frame_on_unprotected_stdin",
+        || {
+            assert_eq!(run_internal_probe_cli(&[]), ExitCode::from(1));
+        },
+    );
 }
