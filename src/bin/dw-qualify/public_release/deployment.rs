@@ -102,11 +102,16 @@ mod test_hooks {
         STATE.with(|s| s.borrow_mut().container_created = cb);
     }
     pub(super) fn notify_container_created(op_ref: &str, cname: &str, cid: &str) {
-        STATE.with(|s| {
-            if let Some(cb) = s.borrow_mut().container_created.as_mut() {
-                cb(op_ref, cname, cid);
-            }
-        });
+        let cb = STATE.with(|s| s.borrow_mut().container_created.take());
+        if let Some(mut f) = cb {
+            f(op_ref, cname, cid);
+            STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                if b.container_created.is_none() {
+                    b.container_created = Some(f);
+                }
+            });
+        }
     }
     pub(super) fn register_acq_observer(
         database: String,
