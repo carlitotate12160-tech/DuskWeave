@@ -320,3 +320,41 @@ fn probe_frame_rejects_forged_role_values_and_request_size_bounds_hold() {
         "probe_request_qref_mismatch"
     );
 }
+
+#[test]
+fn oversized_probe_request_is_rejected_before_tcp_connect() {
+    let listener = GuardedTcpListener::start();
+    let ws = TestWorkspace::create("probe_oversize", false, false);
+    let mut env = ws.deploy_env(false);
+    env.pg_port = listener.port();
+    let mut doc = build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "abcd").unwrap();
+    doc.admin_dsn.push_str(&format!(
+        "?application_name={}",
+        "x".repeat(MAX_PROBE_REQUEST_BYTES)
+    ));
+    let req = build_probe_request(&env, &doc, DeployStatus::Refused);
+    assert!(validate_probe_request(&req).is_ok());
+    let err = run_bounded_pg_probe(&env, &doc, DeployStatus::Refused, OperationBudget::new())
+        .unwrap_err();
+    assert_eq!(err.status, DeployStatus::Unknown);
+    assert_eq!(err.reason, "probe_request_exceeds_limit");
+    assert_eq!(
+        listener.shutdown(),
+        0,
+        "oversized request must never connect"
+    );
+}
+
+#[test]
+fn failed_probe_child_preserves_the_original_refusal() {
+    let ws = TestWorkspace::create("probe_refusal", false, false);
+    let mut env = ws.deploy_env(false);
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    env.pg_port = unused.local_addr().unwrap().port();
+    drop(unused);
+    let doc = build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "abcd").unwrap();
+    let err = run_bounded_pg_probe(&env, &doc, DeployStatus::Refused, OperationBudget::new())
+        .unwrap_err();
+    assert_eq!(err.status, DeployStatus::Refused);
+    assert_eq!(err.reason, "pg_login_connect_failed:admin");
+}

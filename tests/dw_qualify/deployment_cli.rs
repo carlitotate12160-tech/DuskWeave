@@ -7,6 +7,9 @@ fn run_bin(args: &[&str], extra_env: &[(&str, &str)]) -> (Option<i32>, String, S
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dw-qualify"));
     cmd.env_clear();
     cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

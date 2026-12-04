@@ -92,9 +92,7 @@ pub(in super::super) fn run_test_probe_child_command(
         budget.reap_grace(),
         "pg_probe",
     )?;
-    if out.code == Some(0) {
-        verify_probe_witness_file(&witness_path, &exact, &token)?;
-    }
+    verify_probe_witness_file(&witness_path, &exact, &token)?;
     Ok(out)
 }
 
@@ -107,6 +105,10 @@ fn internal_pg_probe_child_entrypoint() {
         let line = serde_json::to_string(&resp).expect("serialize probe response");
         println!("{PROBE_FRAME_PREFIX}{line}");
         emit_completion_witness(&exact);
+        if !resp.ok {
+            // Match the production CLI status while retaining its frame and profile.
+            std::process::exit(1);
+        }
         return;
     }
     let ws = TestWorkspace::create("probe_frame", false, false);

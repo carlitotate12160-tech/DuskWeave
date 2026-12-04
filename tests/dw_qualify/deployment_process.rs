@@ -300,6 +300,7 @@ fn probe_child_rejects_bad_stdin_custody_size_json_and_scope() {
         let prof_ref = prof.as_ref().map(|(pp, _, _)| pp.as_path());
         let out = run_test_probe_child_command(file, prof_ref, OperationBudget::new()).unwrap();
         verify_child_profile(prof.as_ref()).expect("probe negative child profile");
+        assert_eq!(out.code, Some(1), "refused probe must exit unsuccessfully");
         let err =
             parse_and_validate_probe_frame(&out.stdout, &doc, DeployStatus::Refused).unwrap_err();
         assert_eq!(err.reason, expected_reason);
