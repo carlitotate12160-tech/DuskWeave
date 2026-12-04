@@ -65,26 +65,24 @@ fn verify_probe_witness_file(
     Ok(())
 }
 
-fn resolve_probe_child_target() -> Result<(std::path::PathBuf, String), DeployError> {
-    let exe =
-        std::env::current_exe().map_err(|_| DeployError::unknown("pg_probe_current_exe_failed"))?;
+fn resolve_probe_child_target(exe: &Path) -> Result<String, DeployError> {
     let expected = canonical_test_name(module_path!(), "internal_pg_probe_child_entrypoint");
-    let exact = resolve_exact_test_name(&exe, &expected)
-        .map_err(|_| DeployError::unknown("pg_probe_inventory_mismatch"))?;
-    Ok((exe, exact))
+    resolve_exact_test_name(exe, &expected)
+        .map_err(|_| DeployError::unknown("pg_probe_inventory_mismatch"))
 }
 
 pub(in super::super) fn run_test_probe_child_command(
+    exe: &Path,
     req_file: File,
     prof_path: Option<&Path>,
     budget: OperationBudget,
 ) -> Result<SubprocessOut, DeployError> {
-    let (exe, exact) = resolve_probe_child_target()?;
+    let exact = resolve_probe_child_target(exe)?;
     let witness_dir = OwnedTempDir::new("probe_witness");
     let witness_path = witness_dir.path().join("witness.json");
     let token = os_random_hex(16)?;
     let timeout = budget.child_timeout()?;
-    let cmd = build_probe_child_cmd(&exe, &exact, &witness_path, &token, prof_path);
+    let cmd = build_probe_child_cmd(exe, &exact, &witness_path, &token, prof_path);
     let out = run_bounded_cmd(
         cmd,
         Stdio::from(req_file),

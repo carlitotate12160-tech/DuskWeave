@@ -203,7 +203,6 @@ pub(super) fn parse_and_validate_probe_frame(
     Ok(resp.probed_roles)
 }
 
-#[cfg(not(test))]
 fn resolve_verified_self_exe() -> DRes<PathBuf> {
     let exe = std::fs::read_link("/proc/self/exe")
         .map_err(|_| DeployError::unknown("pg_probe_self_exe_failed"))?;
@@ -218,11 +217,11 @@ fn resolve_verified_self_exe() -> DRes<PathBuf> {
 
 #[cfg(not(test))]
 fn spawn_probe_command(
+    exe: &Path,
     req_file: File,
     prof_path: Option<&Path>,
     budget: OperationBudget,
 ) -> DRes<super::process_io::SubprocessOut> {
-    let exe = resolve_verified_self_exe()?;
     let timeout = budget.child_timeout()?;
     let mut cmd = Command::new(exe);
     cmd.env_clear()
@@ -243,11 +242,12 @@ fn spawn_probe_command(
 
 #[cfg(test)]
 fn spawn_probe_command(
+    exe: &Path,
     req_file: File,
     prof_path: Option<&Path>,
     budget: OperationBudget,
 ) -> DRes<super::process_io::SubprocessOut> {
-    super::tests::deployment_catalog::run_test_probe_child_command(req_file, prof_path, budget)
+    super::tests::deployment_catalog::run_test_probe_child_command(exe, req_file, prof_path, budget)
 }
 
 pub(super) fn build_probe_request(
@@ -277,7 +277,8 @@ pub(super) fn run_bounded_pg_probe(
     let req_file = create_protected_request_memfd(&req)?;
     let prof = derive_probe_profile_path();
     let prof_ref = prof.as_ref().map(|(p, _, _)| p.as_path());
-    let out = spawn_probe_command(req_file, prof_ref, budget)?;
+    let exe = resolve_verified_self_exe()?;
+    let out = spawn_probe_command(&exe, req_file, prof_ref, budget)?;
     finalize_probe_profile(prof.as_ref());
     if let Some(0) = out.code {
         return parse_and_validate_probe_frame(&out.stdout, doc, err_status);

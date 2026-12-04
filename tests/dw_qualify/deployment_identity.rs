@@ -128,7 +128,13 @@ fn run_child_with_raw_request(req_bytes: &[u8], doc: &OwnerCustodyDoc) -> String
     let file = fs::File::open(&p).expect("open req");
     let prof = derive_child_profile_path("probe_id");
     let prof_ref = prof.as_ref().map(|(pp, _, _)| pp.as_path());
-    let out = run_test_probe_child_command(file, prof_ref, OperationBudget::new()).unwrap();
+    let out = run_test_probe_child_command(
+        &std::env::current_exe().unwrap(),
+        file,
+        prof_ref,
+        OperationBudget::new(),
+    )
+    .unwrap();
     verify_child_profile(prof.as_ref()).expect("probe child profile");
     parse_and_validate_probe_frame(&out.stdout, doc, DeployStatus::Refused)
         .unwrap_err()
