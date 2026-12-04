@@ -172,7 +172,7 @@ fn write_candidate_manifest(
     )
 }
 
-fn build_receipt(
+pub(super) fn build_receipt(
     inp: &BindingInputs<'_>,
     probed_roles: BTreeMap<String, String>,
     cand_manifest_sha: String,
@@ -257,7 +257,7 @@ fn run_final_pre_terminal_checks(
     budget.check_remaining()
 }
 
-fn publish_receipt_then_verify_then_terminal(
+pub(super) fn publish_receipt_then_verify_then_terminal(
     env: &DeployEnv,
     report_dir: &OwnedFd,
     inp: &BindingInputs<'_>,
@@ -313,7 +313,7 @@ fn publish_receipt_then_verify_then_terminal(
     sync_report_dirs(env, report_dir)
 }
 
-fn write_candidate_artifacts(
+pub(super) fn write_candidate_artifacts(
     env: &DeployEnv,
     report_dir: &OwnedFd,
     inp: &BindingInputs<'_>,

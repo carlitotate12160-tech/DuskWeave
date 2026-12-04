@@ -34,12 +34,22 @@ pub(super) fn run_docker_status(args: &[&str], budget: OperationBudget) -> DRes<
     run_command_window(clean_cmd(DOCKER_BIN, args), Stdio::null(), window, "docker")
 }
 
-pub(super) fn run_docker_text(args: &[&str], budget: OperationBudget) -> DRes<String> {
-    let out = run_docker_status(args, budget)?;
+pub(super) fn decode_docker_text(out: SubprocessOut) -> DRes<String> {
     if out.code != Some(0) {
         return Err(DeployError::refused("docker_command_nonzero"));
     }
     String::from_utf8(out.stdout).map_err(|_| DeployError::unknown("docker_output_non_utf8"))
+}
+
+pub(super) fn run_docker_text(args: &[&str], budget: OperationBudget) -> DRes<String> {
+    decode_docker_text(run_docker_status(args, budget)?)
+}
+
+pub(super) fn check_visudo_exit(out: SubprocessOut) -> DRes<()> {
+    if out.code != Some(0) {
+        return Err(DeployError::refused("sudoers_syntax_invalid"));
+    }
+    Ok(())
 }
 
 pub(super) fn run_visudo_check(sudoers_path: &Path, budget: OperationBudget) -> DRes<()> {
@@ -51,16 +61,19 @@ pub(super) fn run_visudo_check(sudoers_path: &Path, budget: OperationBudget) -> 
         window,
         "visudo",
     )?;
+    check_visudo_exit(out)
+}
+
+pub(super) fn check_docker_available_exit(out: SubprocessOut) -> DRes<()> {
     if out.code != Some(0) {
-        return Err(DeployError::refused("sudoers_syntax_invalid"));
+        return Err(DeployError::unknown("docker_daemon_unavailable"));
     }
     Ok(())
 }
 
 pub(super) fn docker_available_check(budget: OperationBudget) -> DRes<()> {
-    let out = run_docker_status(&["info", "--format", "{{.ServerVersion}}"], budget)?;
-    if out.code != Some(0) {
-        return Err(DeployError::unknown("docker_daemon_unavailable"));
-    }
-    Ok(())
+    check_docker_available_exit(run_docker_status(
+        &["info", "--format", "{{.ServerVersion}}"],
+        budget,
+    )?)
 }

@@ -247,3 +247,94 @@ fn subsecond_psql_and_terminal_budget_expiry_return_unknown_without_receipts() {
         },
     );
 }
+
+#[test]
+fn process_subprocess_helpers_and_expired_budgets_fail_closed() {
+    use super::super::process::{
+        check_docker_available_exit, check_visudo_exit, decode_docker_text, docker_available_check,
+        run_docker_text, run_visudo_check,
+    };
+
+    assert_eq!(
+        decode_docker_text(SubprocessOut {
+            code: Some(0),
+            stdout: b"ok\n".to_vec(),
+        })
+        .unwrap(),
+        "ok\n"
+    );
+    assert_eq!(
+        decode_docker_text(SubprocessOut {
+            code: Some(1),
+            stdout: Vec::new(),
+        })
+        .unwrap_err()
+        .reason,
+        "docker_command_nonzero"
+    );
+    assert_eq!(
+        decode_docker_text(SubprocessOut {
+            code: Some(0),
+            stdout: vec![0xff, 0xfe],
+        })
+        .unwrap_err()
+        .reason,
+        "docker_output_non_utf8"
+    );
+
+    check_visudo_exit(SubprocessOut {
+        code: Some(0),
+        stdout: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(
+        check_visudo_exit(SubprocessOut {
+            code: Some(1),
+            stdout: Vec::new(),
+        })
+        .unwrap_err()
+        .reason,
+        "sudoers_syntax_invalid"
+    );
+
+    check_docker_available_exit(SubprocessOut {
+        code: Some(0),
+        stdout: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(
+        check_docker_available_exit(SubprocessOut {
+            code: Some(1),
+            stdout: Vec::new(),
+        })
+        .unwrap_err()
+        .reason,
+        "docker_daemon_unavailable"
+    );
+
+    let expired = OperationBudget::with_caps(
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        run_docker_text(&["--version"], expired).unwrap_err().status,
+        DeployStatus::Unknown
+    );
+    assert_eq!(
+        run_visudo_check(std::path::Path::new("/nonexistent/sudoers"), expired)
+            .unwrap_err()
+            .status,
+        DeployStatus::Unknown
+    );
+    assert_eq!(
+        docker_available_check(expired).unwrap_err().status,
+        DeployStatus::Unknown
+    );
+    let _ = run_visudo_check(
+        std::path::Path::new("/nonexistent/sudoers"),
+        OperationBudget::new(),
+    );
+    let _ = docker_available_check(OperationBudget::new());
+}

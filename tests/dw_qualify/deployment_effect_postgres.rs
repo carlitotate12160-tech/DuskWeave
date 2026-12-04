@@ -251,3 +251,219 @@ fn fixture_custody_conserves_unresolved_pg_and_image_receipts_without_drop_retry
         },
     );
 }
+
+struct BindFixture {
+    env: super::super::input::DeployEnv,
+    rfd: rustix::fd::OwnedFd,
+    intent: super::super::input::PreparationIntent,
+    install: super::super::install::InstallOutcome,
+    host: super::super::host::HostSinks,
+    prev: super::super::install_observe::ActiveManifestRecord,
+    custody: super::super::provision_custody::OwnerCustodyDoc,
+}
+
+fn binding_fixture_data(
+    base: &super::deployment_resources::OwnedTempDir,
+    report_leaf: &str,
+) -> BindFixture {
+    use super::super::super::custody::open_dir_nofollow;
+    use super::super::super::descriptor::{BINARY_MEMBERS, PURPOSE, RUN_PROFILE, SCHEMA_REVISION};
+    use super::super::host::{CoreAccount, HostSinks};
+    use super::super::input::{DeployEnv, PreparationIntent};
+    use super::super::install::InstallOutcome;
+    use super::super::install_observe::ActiveManifestRecord;
+    use super::super::provision_custody::{CANONICAL_ROLE_SPECS, CustodyLogin, OwnerCustodyDoc};
+    use rustix::process::{getegid, geteuid};
+    use std::os::unix::fs::PermissionsExt;
+
+    let uid = geteuid().as_raw();
+    let mut env = DeployEnv::production();
+    env.stop_at = base.path().to_path_buf();
+    env.expected_uids = vec![uid];
+    env.operator_exe_uids = vec![uid];
+    env.lock_path = base.path().join("op.lock");
+    env.active_manifest_path = base.path().join("deployment.json");
+    env.report_root = base.path().join(report_leaf);
+    env.require_root_euid = false;
+    fs::create_dir_all(&env.report_root).unwrap();
+    fs::set_permissions(&env.report_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let rfd = open_dir_nofollow(&env.report_root, &[uid], base.path()).unwrap();
+    let h = "a".repeat(64);
+    let hashes = BINARY_MEMBERS
+        .iter()
+        .map(|&k| (k.to_owned(), h.clone()))
+        .collect();
+    let logins = CANONICAL_ROLE_SPECS
+        .iter()
+        .map(|s| {
+            let role = format!("dw_test_{}", s.key);
+            let login = CustodyLogin {
+                role,
+                group: s.group.to_owned(),
+                dsn_leaf: s.dsn_leaf.to_owned(),
+                dsn: "postgres://u:p@127.0.0.1:5432/db".to_owned(),
+            };
+            (s.key.to_owned(), login)
+        })
+        .collect();
+    let intent = PreparationIntent {
+        schema_version: 1,
+        qualification_ref: "22222222-2222-4222-8222-222222222222".to_owned(),
+        purpose: PURPOSE.to_owned(),
+        run_profile: RUN_PROFILE.to_owned(),
+        schema_revision: SCHEMA_REVISION.to_owned(),
+        package_dir: "/opt/pkg".to_owned(),
+        descriptor_sha256: h.clone(),
+        build_source_commit: "1".repeat(40),
+        build_source_tree: "2".repeat(40),
+        driver_commit: "3".repeat(40),
+        driver_tree: "4".repeat(40),
+        image_ref: "ghcr.io/duskweave/runtime:v1".to_owned(),
+        image_digest: format!("sha256:{h}"),
+        operator_commit: "5".repeat(40),
+        operator_tree: "6".repeat(40),
+        operator_sha256: h.clone(),
+        resolver_ipv4: "1.1.1.1".to_owned(),
+        valid_from_ms: 1_000,
+        valid_until_ms: 9_000_000_000_000,
+        database: "dw_test_db".to_owned(),
+        role_prefix: "dw_test".to_owned(),
+        pg_container: "dw-test-pg".to_owned(),
+        credential_plan_path: "/tmp/cred.json".to_owned(),
+        backup_dir: "/tmp/bak".to_owned(),
+        config_root: "/tmp/cfg".to_owned(),
+        install_bin_dir: "/tmp/bin".to_owned(),
+        active_manifest_path: env.active_manifest_path.to_string_lossy().into_owned(),
+    };
+    let install = InstallOutcome {
+        installed_hashes: hashes,
+        replaced_leaves: vec!["duskweave".to_owned()],
+        backup_manifest_sha256: h.clone(),
+    };
+    let core = CoreAccount {
+        uid,
+        gid: getegid().as_raw(),
+    };
+    let host = HostSinks {
+        core,
+        boot_id: uuid::Uuid::from_bytes([7; 16]),
+    };
+    let prev = ActiveManifestRecord {
+        present: false,
+        sha256: None,
+        size: None,
+        backup_leaf: None,
+    };
+    let custody = OwnerCustodyDoc {
+        qualification_ref: intent.qualification_ref.clone(),
+        database: intent.database.clone(),
+        role_prefix: intent.role_prefix.clone(),
+        suffix: "s1".to_owned(),
+        pg_host: "127.0.0.1".to_owned(),
+        pg_port: 5432,
+        admin_role: "dw_test_admin".to_owned(),
+        admin_dsn: "postgres://a:b@127.0.0.1:5432/dw_test_db".to_owned(),
+        logins,
+    };
+    BindFixture {
+        env,
+        rfd,
+        intent,
+        install,
+        host,
+        prev,
+        custody,
+    }
+}
+
+fn assert_phase_journal_status(report_root: &std::path::Path, status: &str, phase: &str) {
+    let raw = fs::read_to_string(report_root.join("phase-journal.json")).unwrap();
+    let j: PhaseJournal = serde_json::from_str(&raw).unwrap();
+    assert_eq!((j.status.as_str(), j.phase.as_str()), (status, phase));
+}
+
+fn run_binding_mode(
+    base: &super::deployment_resources::OwnedTempDir,
+    leaf: &str,
+    h: &str,
+    probed: &std::collections::BTreeMap<String, String>,
+    exp: super::super::process::OperationBudget,
+    mode: u8,
+) {
+    use super::super::binding::{
+        BindingInputs, build_receipt, finalize_unapplied_binding,
+        publish_receipt_then_verify_then_terminal, write_candidate_artifacts,
+    };
+    use super::super::process::OperationBudget;
+
+    let fx = binding_fixture_data(base, leaf);
+    let inp = BindingInputs {
+        intent: &fx.intent,
+        intent_sha256: h,
+        install: &fx.install,
+        host: &fx.host,
+        prev_manifest: &fx.prev,
+        custody: &fx.custody,
+        env_sha256: h,
+    };
+    if mode == 3 {
+        let err = finalize_unapplied_binding(&fx.env, &fx.rfd, &inp, exp).unwrap_err();
+        assert_eq!(err.status, DeployStatus::Incomplete);
+        assert_phase_journal_status(&fx.env.report_root, "INCOMPLETE", "binding_probe_failed");
+        return;
+    }
+    let (cm, cs) = write_candidate_artifacts(&fx.env, &fx.rfd, &inp).unwrap();
+    let rcpt = build_receipt(&inp, probed.clone(), cm, cs);
+    let clock = if mode == 1 {
+        fx.intent.valid_until_ms + 1
+    } else {
+        5_000
+    };
+    test_hooks::set_clocks(Some(5_000), Some(clock));
+    let budget = if mode == 0 {
+        exp
+    } else {
+        OperationBudget::new()
+    };
+    let res = publish_receipt_then_verify_then_terminal(&fx.env, &fx.rfd, &inp, &rcpt, budget);
+    test_hooks::set_clocks(None, None);
+    let (exp_status, exp_phase, exp_res) = match mode {
+        0 => (DeployStatus::Unknown, "binding_deadline_expired", "UNKNOWN"),
+        1 => (
+            DeployStatus::Blocked,
+            "receipt_written_unsealed",
+            "INCOMPLETE",
+        ),
+        _ => {
+            res.unwrap();
+            assert_phase_journal_status(
+                &fx.env.report_root,
+                "PREPARED_UNAPPLIED",
+                "prepared_unapplied",
+            );
+            return;
+        }
+    };
+    assert_eq!(res.unwrap_err().status, exp_status);
+    assert_phase_journal_status(&fx.env.report_root, exp_res, exp_phase);
+}
+
+#[test]
+fn binding_artifacts_and_terminal_journal_preserve_unknown_and_incomplete_without_root() {
+    use super::super::process::OperationBudget;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    let base = super::deployment_resources::OwnedTempDir::new("bind_nr");
+    let h = "b".repeat(64);
+    let probed = BTreeMap::from([("core".to_owned(), "dw_test_core".to_owned())]);
+    let exp = OperationBudget::with_caps(
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    for (leaf, mode) in [("r1", 0u8), ("r2", 1u8), ("r3", 2u8), ("r4", 3u8)] {
+        run_binding_mode(&base, leaf, &h, &probed, exp, mode);
+    }
+}
