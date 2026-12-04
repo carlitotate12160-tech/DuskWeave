@@ -63,11 +63,19 @@ fn split_parent_leaf<'a>(path: &'a Path, tag: &str) -> DRes<(&'a Path, &'a str)>
     Ok((parent, leaf))
 }
 
+fn status_to_deploy(status: ErrorStatus) -> DeployStatus {
+    match status {
+        ErrorStatus::Refused => DeployStatus::Refused,
+        ErrorStatus::Incomplete => DeployStatus::Incomplete,
+    }
+}
+
 pub(super) fn open_bin_dir(
     env: &DeployEnv,
     status: ErrorStatus,
 ) -> DRes<(OwnedFd, CustodyCtx<'_>)> {
-    let dir = open_dir_nofollow(&env.install_bin_dir, &env.expected_uids, &env.stop_at)?;
+    let dir = open_dir_nofollow(&env.install_bin_dir, &env.expected_uids, &env.stop_at)
+        .map_err(|e| DeployError::at(status_to_deploy(status), e.reason))?;
     Ok((dir, CustodyCtx::new(&env.expected_uids, status)))
 }
 
@@ -227,8 +235,10 @@ pub(super) fn verify_active_manifest_unchanged(
     expected: &ActiveManifestRecord,
     err_status: DeployStatus,
 ) -> DRes<()> {
-    let (parent, leaf) = split_parent_leaf(&env.active_manifest_path, "active_manifest")?;
-    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)?;
+    let (parent, leaf) = split_parent_leaf(&env.active_manifest_path, "active_manifest")
+        .map_err(|e| DeployError::at(err_status, e.reason))?;
+    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)
+        .map_err(|e| DeployError::at(err_status, e.reason))?;
     match statat(&dir, leaf.as_bytes(), AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => check_absent_manifest_expected(expected.present, err_status),
         Err(_) => Err(DeployError::at(err_status, "active_manifest_stat_failed")),

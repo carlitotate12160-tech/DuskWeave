@@ -1,8 +1,7 @@
 //! Verified streaming file copy and installed-binary integrity checks.
 
 use super::super::custody::{
-    CustodyCtx, ProtectedFile, confirm_unchanged, list_dir_entries, open_protected_file_in,
-    stream_hash_file,
+    CustodyCtx, ProtectedFile, confirm_unchanged, open_protected_file_in, stream_hash_file,
 };
 use super::super::descriptor::{
     BINARY_MEMBERS, ErrorStatus, MAX_MEMBER_BYTES, PublicReleaseDescriptor, format_hex,
@@ -11,7 +10,7 @@ use super::super::verify_elf64_aarch64;
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
 use super::install_observe::open_bin_dir;
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{Mode, OFlags, ResolveFlags, fchmod, fchown, fsync, openat2};
+use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, fchmod, fchown, fsync, openat2};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -132,13 +131,19 @@ pub(super) fn stream_copy_verified(
 }
 
 pub(super) fn ensure_no_stale_stage(bin_dir: &OwnedFd, err_status: DeployStatus) -> DRes<()> {
-    match list_dir_entries(bin_dir) {
-        Ok(_) => Ok(()),
-        Err(e) if e.reason.starts_with("hidden_package_entry:.dw_stage_") => {
-            Err(DeployError::at(err_status, "stale_stage_file_present"))
+    let mut dir = Dir::read_from(bin_dir)
+        .map_err(|_| DeployError::at(err_status, "install_dir_read_failed"))?;
+    for entry_res in &mut dir {
+        let ent = entry_res.map_err(|_| DeployError::at(err_status, "install_dir_read_failed"))?;
+        let name = ent.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
         }
-        Err(e) => Err(DeployError::at(err_status, e.reason)),
+        if name.starts_with(b".dw_stage_") {
+            return Err(DeployError::at(err_status, "stale_stage_file_present"));
+        }
     }
+    Ok(())
 }
 
 fn verify_one_installed_binary(

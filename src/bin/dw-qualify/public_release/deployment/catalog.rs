@@ -49,8 +49,14 @@ fn verify_cluster_and_ownership_via_psql(
         admin_role: &doc.admin_role,
         exact_roles: &exact_roles,
     };
-    let out = run_psql_readonly_query(&env.pg_container, &doc.database, query, budget)
-        .map_err(|e| DeployError::at(err_status, e.reason))?;
+    let out =
+        run_psql_readonly_query(&env.pg_container, &doc.database, query, budget).map_err(|e| {
+            if e.status == DeployStatus::Unknown {
+                e
+            } else {
+                DeployError::at(err_status, e.reason)
+            }
+        })?;
     let mut seen = 0usize;
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
         seen += 1;

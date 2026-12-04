@@ -144,6 +144,8 @@ pub(super) fn build_and_load_oci_arm64_image(
         "docker load failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Register ownership immediately after successful `docker load`, before post-load inspection.
+    let mut owned = OwnedDockerImage::new_loaded(repo_tag.clone());
     let insp = Command::new("/usr/bin/docker")
         .args(["image", "inspect", "--format", "{{.Id}}", &repo_tag])
         .output()
@@ -158,5 +160,6 @@ pub(super) fn build_and_load_oci_arm64_image(
         actual_id.starts_with("sha256:") && actual_id.len() == 71,
         "unexpected loaded image id: {actual_id}"
     );
-    OwnedDockerImage::new(repo_tag, actual_id)
+    owned.set_verified_digest(actual_id);
+    owned
 }

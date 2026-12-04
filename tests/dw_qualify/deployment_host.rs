@@ -182,3 +182,65 @@ fn host_and_schema_aware_quiescence_covers_pre0037_0041_missing_catalog_and_erro
         },
     );
 }
+
+#[test]
+fn host_rejects_forbidden_gid_alias_and_accepts_non_utf8_unrelated_proc_name() {
+    use super::super::host::resolve_core_account;
+    let ws = TestWorkspace::create("host_alias", false, false);
+    let mut env = ws.deploy_env(false);
+    let uid = rustix::process::geteuid().as_raw().max(1000);
+    let core_gid = 65534u32;
+    fs::write(
+        &env.passwd_path,
+        format!("nobody:x:{uid}:{core_gid}:core:/nonexistent:/bin/false\n"),
+    )
+    .unwrap();
+    // GID 998 is forbidden ("docker"), and "docker_alias" shares numeric GID 998 with nobody as member.
+    fs::write(
+        &env.group_path,
+        format!("nogroup:x:{core_gid}:\ndocker:x:998:\ndocker_alias:x:998:nobody\n"),
+    )
+    .unwrap();
+    let alias_err = resolve_core_account(&env)
+        .expect_err("supplementary membership via numeric GID alias of docker must be refused");
+    assert_eq!(alias_err.status, DeployStatus::Refused);
+    assert_eq!(alias_err.reason, "core_account_forbidden_group");
+
+    // Unrelated process with legal non-UTF8 Name in /proc/<pid>/status must not block quiescence.
+    let pid_dir = env.proc_root.join("7777");
+    fs::create_dir_all(&pid_dir).unwrap();
+    let mut status_bytes = b"Name:\tbad\xff\xfe\nState:\tS (sleeping)\nVmSize:\t1024 kB\n".to_vec();
+    status_bytes.extend_from_slice(b"Kthread:\t0\n");
+    fs::write(pid_dir.join("status"), &status_bytes).unwrap();
+    fs::write(pid_dir.join("cmdline"), b"/usr/bin/unrelated\0").unwrap();
+    std::os::unix::fs::symlink("/usr/bin/unrelated", pid_dir.join("exe")).unwrap();
+    // Point netns_dir to a file after proc check so we observe proc check passing into later checks,
+    // not failing with proc_status_read_failed.
+    env.netns_dir = ws.root.join("netns_file");
+    fs::write(&env.netns_dir, b"x").unwrap();
+    let err = check_quiescence(&env, false, OperationBudget::new()).unwrap_err();
+    assert_ne!(
+        err.reason, "proc_status_read_failed",
+        "non-UTF8 proc Name must not fail proc_status_read_failed: {err:?}"
+    );
+
+    // Bounded FD read rejects limit+1 bytes and symlinks without relying on pre-stat size.
+    use super::super::host::read_bounded_utf8_with_limit;
+    let exact_path = ws.root.join("exact16.txt");
+    fs::write(&exact_path, b"0123456789abcdef").unwrap();
+    assert_eq!(
+        read_bounded_utf8_with_limit(&exact_path, "test_lim", 16).unwrap(),
+        "0123456789abcdef"
+    );
+    let over_path = ws.root.join("over17.txt");
+    fs::write(&over_path, b"0123456789abcdefg").unwrap();
+    let over_err = read_bounded_utf8_with_limit(&over_path, "test_lim", 16).unwrap_err();
+    assert_eq!(over_err.status, DeployStatus::Refused);
+    assert_eq!(over_err.reason, "test_lim_oversize");
+
+    let sym_path = ws.root.join("sym_lim.txt");
+    symlink(&exact_path, &sym_path).unwrap();
+    let sym_err = read_bounded_utf8_with_limit(&sym_path, "test_lim", 16).unwrap_err();
+    assert_eq!(sym_err.status, DeployStatus::Refused);
+    assert_eq!(sym_err.reason, "test_lim_not_regular");
+}

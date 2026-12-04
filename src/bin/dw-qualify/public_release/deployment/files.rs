@@ -1,18 +1,23 @@
 //! Deployment-exclusive operation locks, staging/backup/journal, and owned credential files.
 
+mod journal;
+
 use super::super::custody::{
     CustodyCtx, open_dir_nofollow, open_protected_file_in, read_protected_file_bytes,
     stream_hash_file, validate_file_stat,
 };
 use super::super::descriptor::{ErrorStatus, sha256_hex};
-use super::input::{DRes, DeployEnv, DeployError, DeployStatus, os_random_hex};
+use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
+#[cfg(test)]
+pub(super) use journal::publish_phase_journal_with_stage;
+pub(super) use journal::{PhaseJournal, publish_phase_journal};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, ResolveFlags, fchmod, fchown, flock, fstat, fsync,
     openat2, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -91,14 +96,7 @@ pub(super) fn open_existing_reconcile_lock(env: &DeployEnv) -> DRes<OperationLoc
     )
 }
 
-pub(super) fn write_exclusive_owned_bytes_in(
-    dir: &OwnedFd,
-    leaf: &str,
-    data: &[u8],
-    mode: u32,
-    owner: (u32, u32),
-    verify_uids: &[u32],
-) -> DRes<String> {
+pub(super) fn create_exclusive_owned_stage(dir: &OwnedFd, leaf: &str) -> DRes<File> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     let fd = openat2(
         dir,
@@ -115,7 +113,18 @@ pub(super) fn write_exclusive_owned_bytes_in(
         };
         DeployError::incomplete(format!("{tag}:{leaf}"))
     })?;
-    let mut file = File::from(fd);
+    Ok(File::from(fd))
+}
+
+pub(super) fn finalize_exclusive_owned_file(
+    dir: &OwnedFd,
+    leaf: &str,
+    mut file: File,
+    data: &[u8],
+    mode: u32,
+    owner: (u32, u32),
+    verify_uids: &[u32],
+) -> DRes<String> {
     file.write_all(data)
         .map_err(|_| DeployError::incomplete(format!("custody_write_failed:{leaf}")))?;
     fchown(
@@ -130,6 +139,18 @@ pub(super) fn write_exclusive_owned_bytes_in(
         .map_err(|_| DeployError::incomplete(format!("custody_fsync_failed:{leaf}")))?;
     drop(file);
     verify_readback_owned(dir, leaf, data, mode, owner, verify_uids)
+}
+
+pub(super) fn write_exclusive_owned_bytes_in(
+    dir: &OwnedFd,
+    leaf: &str,
+    data: &[u8],
+    mode: u32,
+    owner: (u32, u32),
+    verify_uids: &[u32],
+) -> DRes<String> {
+    let file = create_exclusive_owned_stage(dir, leaf)?;
+    finalize_exclusive_owned_file(dir, leaf, file, data, mode, owner, verify_uids)
 }
 
 fn check_written_owner_size(
@@ -255,7 +276,7 @@ pub(super) fn remove_owned_leaf_confirmed(dir: &OwnedFd, leaf: &str) -> DRes<()>
     }
 }
 
-pub(super) fn write_root_json_exclusive<T: Serialize>(
+pub(super) fn write_root_json_exclusive<T: serde::Serialize>(
     dir: &OwnedFd,
     leaf: &str,
     value: &T,
@@ -271,67 +292,6 @@ pub(super) fn write_root_json_exclusive<T: Serialize>(
     );
     let sha = write_exclusive_owned_bytes_in(dir, leaf, &raw, mode, owner, uids)?;
     Ok((sha, raw))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PhaseJournal {
-    pub qualification_ref: String,
-    pub phase: String,
-    pub status: String,
-    pub replaced_leaves: Vec<String>,
-    pub database_custody_written: bool,
-    pub reason: Option<String>,
-}
-
-fn check_journal_test_fault(journal: &PhaseJournal) -> DRes<()> {
-    if journal.phase == "prepared_unapplied" {
-        super::check_test_fail("publish_terminal_journal")
-    } else if !journal.replaced_leaves.is_empty() {
-        super::check_test_fail("publish_install_journal")
-    } else {
-        Ok(())
-    }
-}
-
-fn commit_journal_stage(report_dir: &OwnedFd, tmp: &str) -> DRes<()> {
-    if renameat(
-        report_dir,
-        tmp.as_bytes(),
-        report_dir,
-        &b"phase-journal.json"[..],
-    )
-    .is_err()
-    {
-        let _ = remove_owned_leaf_confirmed(report_dir, tmp);
-        return Err(DeployError::unknown("phase_journal_rename_failed"));
-    }
-    fsync(report_dir).map_err(|_| DeployError::unknown("phase_journal_dir_fsync_failed"))
-}
-
-pub(super) fn publish_phase_journal(
-    report_dir: &OwnedFd,
-    journal: &PhaseJournal,
-    uids: &[u32],
-) -> DRes<()> {
-    check_journal_test_fault(journal)?;
-    let mut raw = serde_json::to_vec_pretty(journal)
-        .map_err(|_| DeployError::incomplete("phase_journal_serialize_failed"))?;
-    raw.push(b'\n');
-    let owner = (
-        rustix::process::geteuid().as_raw(),
-        rustix::process::getegid().as_raw(),
-    );
-    let tmp = format!(
-        ".phase-journal.stage.{}.{}",
-        std::process::id(),
-        os_random_hex(4)?
-    );
-    if let Err(err) = write_exclusive_owned_bytes_in(report_dir, &tmp, &raw, 0o400, owner, uids) {
-        let _ = remove_owned_leaf_confirmed(report_dir, &tmp);
-        return Err(err);
-    }
-    commit_journal_stage(report_dir, &tmp)
 }
 
 pub(super) fn read_strict_json_in<T: for<'de> Deserialize<'de>>(

@@ -128,7 +128,7 @@ fn input_validators_and_secret_reason_redaction() {
     );
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(
-        custom_budget.child_timeout().unwrap_err().reason,
+        custom_budget.command_window().err().unwrap().reason,
         "operation_deadline_exceeded"
     );
 }
@@ -302,7 +302,7 @@ fn probe_child_rejects_bad_stdin_custody_size_json_and_scope() {
             &std::env::current_exe().unwrap(),
             file,
             prof_ref,
-            OperationBudget::new(),
+            OperationBudget::new().command_window().unwrap(),
         )
         .unwrap();
         verify_child_profile(prof.as_ref()).expect("probe negative child profile");

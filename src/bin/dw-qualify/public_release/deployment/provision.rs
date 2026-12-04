@@ -89,7 +89,7 @@ pub(super) fn apply_single_migration(
         .parent()
         .ok_or_else(|| DeployError::incomplete("lock_missing_parent"))?;
     let sql = wrap_migration_sql(num, admin_role, body);
-    run_psql_protected_stdin(
+    match run_psql_protected_stdin(
         &env.pg_container,
         &env.database,
         &sql,
@@ -97,16 +97,51 @@ pub(super) fn apply_single_migration(
         &env.expected_uids,
         &env.stop_at,
         budget,
-    )
-    .map_err(|_| DeployError::incomplete(format!("migration_failed:{num}")))?;
-    Ok(())
+    ) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(match err.status {
+            DeployStatus::Incomplete => DeployError::incomplete(format!("migration_failed:{num}")),
+            DeployStatus::Unknown => {
+                DeployError::unknown(format!("migration_unknown:{num}:{}", err.reason))
+            }
+            status => DeployError::at(status, format!("migration_refused:{num}:{}", err.reason)),
+        }),
+    }
 }
 
 fn apply_0041_migrations(env: &DeployEnv, admin_role: &str, budget: OperationBudget) -> DRes<()> {
     for (num, body) in NATIVE_MIGRATIONS_0041 {
         apply_single_migration(env, admin_role, num, body, budget)?;
     }
+    super::check_test_unknown("after_0041_migration_commit")?;
     Ok(())
+}
+
+fn publish_provision_failure_journal(
+    env: &DeployEnv,
+    report_dir: &OwnedFd,
+    qref: &str,
+    replaced_leaves: &[String],
+    database_custody_written: bool,
+    err: DeployError,
+) -> DeployError {
+    let status = if err.status == DeployStatus::Unknown {
+        "UNKNOWN"
+    } else {
+        "INCOMPLETE"
+    };
+    let journal = PhaseJournal {
+        qualification_ref: qref.to_owned(),
+        phase: "provision_failed".to_owned(),
+        status: status.to_owned(),
+        replaced_leaves: replaced_leaves.to_vec(),
+        database_custody_written,
+        reason: Some(err.reason.clone()),
+    };
+    if publish_phase_journal(report_dir, &journal, &env.expected_uids).is_err() {
+        return DeployError::unknown(format!("phase_journal_custody_unresolved:{}", err.reason));
+    }
+    err
 }
 
 fn setup_custody_and_roles(
@@ -130,9 +165,21 @@ fn setup_custody_and_roles(
         reason: None,
     };
     publish_phase_journal(report_dir, &journal, &env.expected_uids)?;
-    let (roles_batch, db_acq) =
-        cluster::create_roles_and_closed_db(env, &doc, &existing_groups, budget)?;
-    acquisition::validate_bootstrap_principals(&doc, &roles_batch, &db_acq)?;
+    let res = cluster::create_roles_and_closed_db(env, &doc, &existing_groups, budget).and_then(
+        |(roles_batch, db_acq)| {
+            acquisition::validate_bootstrap_principals(&doc, &roles_batch, &db_acq)
+        },
+    );
+    if let Err(err) = res {
+        return Err(publish_provision_failure_journal(
+            env,
+            report_dir,
+            qref,
+            replaced_leaves,
+            true,
+            err,
+        ));
+    }
     Ok((cfg_dir, doc))
 }
 
@@ -144,6 +191,7 @@ fn finalize_provisioned_db(
     budget: OperationBudget,
 ) -> DRes<String> {
     apply_0041_migrations(env, &doc.admin_role, budget)?;
+    budget.check_remaining()?;
     let env_sha = write_core_runtime_files(env, cfg_dir, core, doc)?;
     let (_verified_doc, verified_env_sha) =
         verify_config_custody_readonly(env, core, Some(doc), DeployStatus::Incomplete)?;
@@ -180,6 +228,15 @@ pub(super) fn provision_database_0041(
         &suffix,
         budget,
     )?;
-    let env_sha = finalize_provisioned_db(env, &cfg_dir, core, &doc, budget)?;
-    Ok((doc, env_sha))
+    match finalize_provisioned_db(env, &cfg_dir, core, &doc, budget) {
+        Ok(env_sha) => Ok((doc, env_sha)),
+        Err(err) => Err(publish_provision_failure_journal(
+            env,
+            report_dir,
+            qref,
+            replaced_leaves,
+            true,
+            err,
+        )),
+    }
 }

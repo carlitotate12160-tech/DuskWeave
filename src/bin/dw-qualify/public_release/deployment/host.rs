@@ -5,16 +5,19 @@ use super::super::descriptor::ErrorStatus;
 use super::files::read_protected_path_bytes;
 use super::input::{DRes, DeployEnv, DeployError, EXPECTED_LIVE_DNS_OWNER};
 use super::process::{OperationBudget, run_visudo_check};
-use rustix::fs::{AtFlags, statat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat2, statat};
 use rustix::io::Errno;
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use uuid::Uuid;
 
 pub(super) struct HostPgBridge;
 
 const FORBIDDEN_CORE_GROUPS: [&str; 5] = ["root", "sudo", "docker", "adm", "lxd"];
-const MAX_PASSWD_GROUP_BYTES: usize = 1_048_576;
+pub(super) const MAX_PASSWD_GROUP_BYTES: usize = 1_048_576;
+pub(super) const MAX_PROC_HOST_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone)]
 pub(super) struct CoreAccount {
@@ -28,16 +31,38 @@ pub(super) struct HostSinks {
     pub boot_id: Uuid,
 }
 
-fn read_bounded_utf8(path: &Path, tag: &str) -> DRes<String> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|_| DeployError::refused(format!("{tag}_missing")))?;
-    if !meta.is_file() {
+pub(super) fn read_bounded_utf8_with_limit(path: &Path, tag: &str, limit: usize) -> DRes<String> {
+    let fd = openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    )
+    .map_err(|e| {
+        if e == Errno::LOOP {
+            DeployError::refused(format!("{tag}_not_regular"))
+        } else {
+            DeployError::refused(format!("{tag}_missing"))
+        }
+    })?;
+    let st = fstat(&fd).map_err(|_| DeployError::refused(format!("{tag}_read_failed")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(DeployError::refused(format!("{tag}_not_regular")));
     }
-    if meta.len() > MAX_PASSWD_GROUP_BYTES as u64 {
+    let mut buf = Vec::new();
+    File::from(fd)
+        .take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| DeployError::refused(format!("{tag}_read_failed")))?;
+    if buf.len() > limit {
         return Err(DeployError::refused(format!("{tag}_oversize")));
     }
-    fs::read_to_string(path).map_err(|_| DeployError::refused(format!("{tag}_read_failed")))
+    String::from_utf8(buf).map_err(|_| DeployError::refused(format!("{tag}_read_failed")))
+}
+
+fn read_bounded_utf8(path: &Path, tag: &str) -> DRes<String> {
+    read_bounded_utf8_with_limit(path, tag, MAX_PASSWD_GROUP_BYTES)
 }
 
 fn parse_passwd_entry<'a>(text: &'a str, name: &str) -> DRes<(u32, u32, &'a str)> {
@@ -61,23 +86,52 @@ fn parse_passwd_entry<'a>(text: &'a str, name: &str) -> DRes<(u32, u32, &'a str)
     Err(DeployError::refused("core_account_missing"))
 }
 
-fn check_core_groups(group_text: &str, core_name: &str, core_gid: u32) -> DRes<()> {
-    let mut saw_primary = false;
+fn collect_forbidden_gids(group_text: &str) -> BTreeSet<u32> {
+    let mut forbidden = BTreeSet::new();
     for line in group_text.lines() {
         let mut cols = line.split(':');
-        let (Some(gname), Some(_), Some(gid_s), Some(members)) =
+        let (Some(gname), Some(_), Some(gid_s), Some(_)) =
             (cols.next(), cols.next(), cols.next(), cols.next())
         else {
             continue;
         };
-        let is_primary = gid_s.parse::<u32>().ok() == Some(core_gid);
-        let is_member = members.split(',').any(|m| m == core_name);
-        if is_primary {
-            saw_primary = true;
+        if FORBIDDEN_CORE_GROUPS.contains(&gname)
+            && let Ok(gid) = gid_s.parse::<u32>()
+        {
+            forbidden.insert(gid);
         }
-        if (is_primary || is_member) && FORBIDDEN_CORE_GROUPS.contains(&gname) {
-            return Err(DeployError::refused("core_account_forbidden_group"));
-        }
+    }
+    forbidden
+}
+
+fn check_core_group_line(
+    line: &str,
+    core_name: &str,
+    core_gid: u32,
+    forbidden_gids: &BTreeSet<u32>,
+) -> DRes<bool> {
+    let mut cols = line.split(':');
+    let (Some(gname), Some(_), Some(gid_s), Some(members)) =
+        (cols.next(), cols.next(), cols.next(), cols.next())
+    else {
+        return Ok(false);
+    };
+    let gid = gid_s.parse::<u32>().ok();
+    let is_primary = gid == Some(core_gid);
+    let is_member = members.split(',').any(|m| m == core_name);
+    let is_forbidden =
+        FORBIDDEN_CORE_GROUPS.contains(&gname) || gid.is_some_and(|g| forbidden_gids.contains(&g));
+    if (is_primary || is_member) && is_forbidden {
+        return Err(DeployError::refused("core_account_forbidden_group"));
+    }
+    Ok(is_primary)
+}
+
+fn check_core_groups(group_text: &str, core_name: &str, core_gid: u32) -> DRes<()> {
+    let forbidden_gids = collect_forbidden_gids(group_text);
+    let mut saw_primary = false;
+    for line in group_text.lines() {
+        saw_primary |= check_core_group_line(line, core_name, core_gid, &forbidden_gids)?;
     }
     if !saw_primary {
         return Err(DeployError::refused("core_account_primary_group_missing"));
@@ -192,7 +246,11 @@ fn check_host_dir(
 }
 
 pub(super) fn observe_boot_id(env: &DeployEnv) -> DRes<Uuid> {
-    let boot_raw = read_bounded_utf8(&env.proc_root.join("sys/kernel/random/boot_id"), "boot_id")?;
+    let boot_raw = read_bounded_utf8_with_limit(
+        &env.proc_root.join("sys/kernel/random/boot_id"),
+        "boot_id",
+        MAX_PROC_HOST_BYTES,
+    )?;
     let id = Uuid::parse_str(boot_raw.trim())
         .map_err(|_| DeployError::refused("invalid_host_boot_id"))?;
     if id.is_nil() {
@@ -202,16 +260,24 @@ pub(super) fn observe_boot_id(env: &DeployEnv) -> DRes<Uuid> {
 }
 
 fn verify_proc_core_sinks(env: &DeployEnv) -> DRes<()> {
-    let swaps = read_bounded_utf8(&env.proc_root.join("swaps"), "proc_swaps")?;
+    let swaps = read_bounded_utf8_with_limit(
+        &env.proc_root.join("swaps"),
+        "proc_swaps",
+        MAX_PROC_HOST_BYTES,
+    )?;
     if swaps.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
         return Err(DeployError::refused("active_swap_detected"));
     }
-    let core_pat = read_bounded_utf8(
+    let core_pat = read_bounded_utf8_with_limit(
         &env.proc_root.join("sys/kernel/core_pattern"),
         "core_pattern",
+        MAX_PROC_HOST_BYTES,
     )?;
-    let suid_dump =
-        read_bounded_utf8(&env.proc_root.join("sys/fs/suid_dumpable"), "suid_dumpable")?;
+    let suid_dump = read_bounded_utf8_with_limit(
+        &env.proc_root.join("sys/fs/suid_dumpable"),
+        "suid_dumpable",
+        MAX_PROC_HOST_BYTES,
+    )?;
     if (core_pat.trim_end_matches('\n'), suid_dump.trim()) != ("|/bin/false", "0") {
         return Err(DeployError::refused("unsafe_host_core_sink"));
     }

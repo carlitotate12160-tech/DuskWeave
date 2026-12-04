@@ -11,8 +11,9 @@ use super::super::sanitize_process_env;
 use super::catalog::execute_direct_pg_probe;
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus, os_random_hex};
 use super::process::OperationBudget;
+use super::process_io::CommandWindow;
 #[cfg(not(test))]
-use super::process::run_bounded_cmd;
+use super::process_io::run_command_window;
 use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc, validate_custody_binding};
 use request::read_protected_stdin_request;
 use rustix::fs::{MemfdFlags, Mode, fchmod, memfd_create};
@@ -170,22 +171,47 @@ fn expected_probed_roles(doc: &OwnerCustodyDoc) -> DRes<BTreeMap<String, String>
     Ok(expected)
 }
 
-pub(super) fn parse_and_validate_probe_frame(
-    stdout: &[u8],
+const UNBOUND_ADMISSION_REASONS: [&str; 5] = [
+    "probe_stdin_stat_failed",
+    "probe_stdin_custody_invalid",
+    "probe_stdin_size_invalid",
+    "probe_stdin_read_failed",
+    "probe_request_malformed",
+];
+
+fn validate_probe_error_frame(resp: &ProbeResponse, doc: &OwnerCustodyDoc) -> DeployError {
+    if !resp.probed_roles.is_empty() {
+        return DeployError::unknown("pg_probe_frame_mixed");
+    }
+    let (Some(status_raw), Some(reason)) =
+        (resp.error_status.as_deref(), resp.error_reason.as_deref())
+    else {
+        return DeployError::unknown("pg_probe_frame_mixed");
+    };
+    let Ok(status) = parse_err_status(status_raw) else {
+        return DeployError::unknown("pg_probe_frame_status_invalid");
+    };
+    let scoped = (resp.qualification_ref.as_str(), resp.database.as_str())
+        == (doc.qualification_ref.as_str(), doc.database.as_str());
+    if scoped {
+        return DeployError::at(status, reason);
+    }
+    let unbound_admission = resp.qualification_ref.is_empty()
+        && resp.database.is_empty()
+        && status == DeployStatus::Refused
+        && UNBOUND_ADMISSION_REASONS.contains(&reason);
+    if unbound_admission {
+        return DeployError::refused(reason);
+    }
+    DeployError::unknown("pg_probe_error_scope_mismatch")
+}
+
+fn validate_ok_probe_frame(
+    resp: ProbeResponse,
     doc: &OwnerCustodyDoc,
-    default_err_status: DeployStatus,
 ) -> DRes<BTreeMap<String, String>> {
-    let resp = extract_single_probe_frame(stdout)?;
-    if !resp.ok {
-        let status = resp
-            .error_status
-            .as_deref()
-            .and_then(|s| parse_err_status(s).ok())
-            .unwrap_or(default_err_status);
-        let reason = resp
-            .error_reason
-            .unwrap_or_else(|| "pg_probe_failed".to_owned());
-        return Err(DeployError::at(status, reason));
+    if resp.error_status.is_some() || resp.error_reason.is_some() {
+        return Err(DeployError::unknown("pg_probe_frame_mixed"));
     }
     if (resp.qualification_ref.as_str(), resp.database.as_str())
         != (doc.qualification_ref.as_str(), doc.database.as_str())
@@ -203,6 +229,18 @@ pub(super) fn parse_and_validate_probe_frame(
     Ok(resp.probed_roles)
 }
 
+pub(super) fn parse_and_validate_probe_frame(
+    stdout: &[u8],
+    doc: &OwnerCustodyDoc,
+    _default_err_status: DeployStatus,
+) -> DRes<BTreeMap<String, String>> {
+    let resp = extract_single_probe_frame(stdout)?;
+    if !resp.ok {
+        return Err(validate_probe_error_frame(&resp, doc));
+    }
+    validate_ok_probe_frame(resp, doc)
+}
+
 fn resolve_verified_self_exe() -> DRes<PathBuf> {
     let exe = std::fs::read_link("/proc/self/exe")
         .map_err(|_| DeployError::unknown("pg_probe_self_exe_failed"))?;
@@ -218,18 +256,17 @@ fn resolve_verified_self_exe() -> DRes<PathBuf> {
 fn spawn_probe_command(
     req_file: File,
     prof_path: Option<&Path>,
-    budget: OperationBudget,
+    window: CommandWindow,
 ) -> DRes<super::process_io::SubprocessOut> {
     let exe = resolve_verified_self_exe()?;
     #[cfg(test)]
     {
         super::tests::deployment_catalog::run_test_probe_child_command(
-            &exe, req_file, prof_path, budget,
+            &exe, req_file, prof_path, window,
         )
     }
     #[cfg(not(test))]
     {
-        let timeout = budget.child_timeout()?;
         let mut cmd = Command::new(exe);
         cmd.env_clear()
             .env("PATH", FIXED_PROBE_PATH)
@@ -238,13 +275,7 @@ fn spawn_probe_command(
             cmd.env("LLVM_PROFILE_FILE", p);
         }
         cmd.args(["public-release", "__internal-pg-probe"]);
-        run_bounded_cmd(
-            cmd,
-            Stdio::from(req_file),
-            timeout,
-            budget.reap_grace(),
-            "pg_probe",
-        )
+        run_command_window(cmd, Stdio::from(req_file), window, "pg_probe")
     }
 }
 
@@ -264,6 +295,19 @@ pub(super) fn build_probe_request(
     }
 }
 
+fn classify_probe_exit(
+    out: super::process_io::SubprocessOut,
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+) -> DRes<BTreeMap<String, String>> {
+    let parsed = parse_and_validate_probe_frame(&out.stdout, doc, err_status);
+    match (out.code, parsed) {
+        (Some(0), res) => res,
+        (_, Err(e)) if e.reason != "pg_probe_frame_missing" => Err(e),
+        _ => Err(DeployError::unknown("pg_probe_child_failed")),
+    }
+}
+
 pub(super) fn run_bounded_pg_probe(
     env: &DeployEnv,
     doc: &OwnerCustodyDoc,
@@ -271,19 +315,12 @@ pub(super) fn run_bounded_pg_probe(
     budget: OperationBudget,
 ) -> DRes<BTreeMap<String, String>> {
     validate_custody_binding(env, doc, None, err_status)?;
+    let window = budget.command_window()?;
     let req = build_probe_request(env, doc, err_status);
     let req_file = create_protected_request_memfd(&req)?;
     let prof = derive_probe_profile_path();
     let prof_ref = prof.as_ref().map(|(p, _, _)| p.as_path());
-    let out = spawn_probe_command(req_file, prof_ref, budget)?;
+    let out = spawn_probe_command(req_file, prof_ref, window)?;
     finalize_probe_profile(prof.as_ref());
-    if let Some(0) = out.code {
-        return parse_and_validate_probe_frame(&out.stdout, doc, err_status);
-    }
-    if let Err(parsed_err) = parse_and_validate_probe_frame(&out.stdout, doc, err_status)
-        && parsed_err.reason != "pg_probe_frame_missing"
-    {
-        return Err(parsed_err);
-    }
-    Err(DeployError::unknown("pg_probe_child_failed"))
+    classify_probe_exit(out, doc, err_status)
 }

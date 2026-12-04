@@ -6,7 +6,7 @@ use super::super::migrations::parse_one_proc;
 use super::super::probe_worker::{
     PROBE_FRAME_PREFIX, execute_probe_from_stdin, parse_and_validate_probe_frame,
 };
-use super::super::process::{OperationBudget, run_bounded_cmd};
+use super::super::process::{CommandWindow, OperationBudget, run_command_window};
 use super::super::process_io::SubprocessOut;
 use super::super::provision::{
     apply_single_migration, build_create_closed_db_sql, build_role_transaction_sql,
@@ -75,21 +75,14 @@ pub(in super::super) fn run_test_probe_child_command(
     exe: &Path,
     req_file: File,
     prof_path: Option<&Path>,
-    budget: OperationBudget,
+    window: CommandWindow,
 ) -> Result<SubprocessOut, DeployError> {
     let exact = resolve_probe_child_target(exe)?;
     let witness_dir = OwnedTempDir::new("probe_witness");
     let witness_path = witness_dir.path().join("witness.json");
     let token = os_random_hex(16)?;
-    let timeout = budget.child_timeout()?;
     let cmd = build_probe_child_cmd(exe, &exact, &witness_path, &token, prof_path);
-    let out = run_bounded_cmd(
-        cmd,
-        Stdio::from(req_file),
-        timeout,
-        budget.reap_grace(),
-        "pg_probe",
-    )?;
+    let out = run_command_window(cmd, Stdio::from(req_file), window, "pg_probe")?;
     verify_probe_witness_file(&witness_path, &exact, &token)?;
     Ok(out)
 }

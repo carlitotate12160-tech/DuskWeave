@@ -132,7 +132,7 @@ fn run_child_with_raw_request(req_bytes: &[u8], doc: &OwnerCustodyDoc) -> String
         &std::env::current_exe().unwrap(),
         file,
         prof_ref,
-        OperationBudget::new(),
+        OperationBudget::new().command_window().unwrap(),
     )
     .unwrap();
     verify_child_profile(prof.as_ref()).expect("probe child profile");
@@ -363,4 +363,43 @@ fn failed_probe_child_preserves_the_original_refusal() {
         .unwrap_err();
     assert_eq!(err.status, DeployStatus::Refused);
     assert_eq!(err.reason, "pg_login_connect_failed:admin");
+}
+
+#[test]
+fn probe_frame_rejects_wrong_scope_and_mixed_error_frames_as_unknown() {
+    let ws = TestWorkspace::create("probe_scope_err", false, false);
+    let env = ws.deploy_env(false);
+    let doc = build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "abcd").unwrap();
+
+    let wrong_qref = format!(
+        "{PROBE_FRAME_PREFIX}{{\"ok\":false,\"qualification_ref\":\"99999999-9999-4999-8999-999999999999\",\"database\":\"{}\",\"probed_roles\":{{}},\"error_status\":\"REFUSED\",\"error_reason\":\"forged_refusal\"}}\n",
+        doc.database
+    );
+    let q_err = parse_and_validate_probe_frame(wrong_qref.as_bytes(), &doc, DeployStatus::Refused)
+        .unwrap_err();
+    assert_eq!(q_err.status, DeployStatus::Unknown);
+
+    let wrong_db = format!(
+        "{PROBE_FRAME_PREFIX}{{\"ok\":false,\"qualification_ref\":\"{}\",\"database\":\"other_db\",\"probed_roles\":{{}},\"error_status\":\"REFUSED\",\"error_reason\":\"forged_refusal\"}}\n",
+        doc.qualification_ref
+    );
+    let db_err = parse_and_validate_probe_frame(wrong_db.as_bytes(), &doc, DeployStatus::Refused)
+        .unwrap_err();
+    assert_eq!(db_err.status, DeployStatus::Unknown);
+
+    let unbound_bad_reason = format!(
+        "{PROBE_FRAME_PREFIX}{{\"ok\":false,\"qualification_ref\":\"\",\"database\":\"\",\"probed_roles\":{{}},\"error_status\":\"REFUSED\",\"error_reason\":\"forged_unbound\"}}\n"
+    );
+    let u_err =
+        parse_and_validate_probe_frame(unbound_bad_reason.as_bytes(), &doc, DeployStatus::Refused)
+            .unwrap_err();
+    assert_eq!(u_err.status, DeployStatus::Unknown);
+
+    let mixed_ok = format!(
+        "{PROBE_FRAME_PREFIX}{{\"ok\":true,\"qualification_ref\":\"{}\",\"database\":\"{}\",\"probed_roles\":{{}},\"error_status\":\"REFUSED\",\"error_reason\":\"mixed\"}}\n",
+        doc.qualification_ref, doc.database
+    );
+    let m_err = parse_and_validate_probe_frame(mixed_ok.as_bytes(), &doc, DeployStatus::Refused)
+        .unwrap_err();
+    assert_eq!(m_err.status, DeployStatus::Unknown);
 }

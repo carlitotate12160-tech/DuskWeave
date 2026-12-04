@@ -34,8 +34,10 @@ mod test_hooks {
     use super::provision::acquisition::{CreatedRolesBatch, DbAcquisition};
     use super::{DRes, DeployEnv, DeployError};
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
 
     pub(super) type AfterVerifyPkgHook = Box<dyn FnOnce(&std::path::Path)>;
+    pub(super) type ContainerCreatedHook = Box<dyn FnMut(&str, &str, &str)>;
 
     #[derive(Clone)]
     pub(super) enum AcquisitionEvent {
@@ -58,8 +60,9 @@ mod test_hooks {
         pub now_ms: Option<i64>,
         pub pre_commit_now_ms: Option<i64>,
         pub fail_stage: Option<String>,
-        pub unknown_fail_stage: Option<String>,
+        pub unknown_fail_stages: BTreeSet<String>,
         pub after_verify_pkg: Option<AfterVerifyPkgHook>,
+        pub container_created: Option<ContainerCreatedHook>,
         pub next_observer_id: u64,
         pub acq_observers: Vec<ScopedAcqObserver>,
     }
@@ -82,10 +85,28 @@ mod test_hooks {
         STATE.with(|s| s.borrow_mut().fail_stage = stage);
     }
     pub(super) fn set_unknown_fail_stage(stage: Option<String>) {
-        STATE.with(|s| s.borrow_mut().unknown_fail_stage = stage);
+        STATE.with(|s| {
+            let mut b = s.borrow_mut();
+            match stage {
+                Some(name) => {
+                    b.unknown_fail_stages.insert(name);
+                }
+                None => b.unknown_fail_stages.clear(),
+            }
+        });
     }
     pub(super) fn set_after_verify_pkg(cb: Option<AfterVerifyPkgHook>) {
         STATE.with(|s| s.borrow_mut().after_verify_pkg = cb);
+    }
+    pub(super) fn set_container_created_hook(cb: Option<ContainerCreatedHook>) {
+        STATE.with(|s| s.borrow_mut().container_created = cb);
+    }
+    pub(super) fn notify_container_created(op_ref: &str, cname: &str, cid: &str) {
+        STATE.with(|s| {
+            if let Some(cb) = s.borrow_mut().container_created.as_mut() {
+                cb(op_ref, cname, cid);
+            }
+        });
     }
     pub(super) fn register_acq_observer(
         database: String,
@@ -144,7 +165,7 @@ mod test_hooks {
         }
     }
     pub(super) fn check_unknown_fail(stage: &str) -> DRes<()> {
-        let hit = STATE.with(|s| s.borrow().unknown_fail_stage.as_deref() == Some(stage));
+        let hit = STATE.with(|s| s.borrow().unknown_fail_stages.contains(stage));
         if hit {
             Err(DeployError::unknown(format!("injected_fault:{stage}")))
         } else {
@@ -226,6 +247,13 @@ fn observe_db_acquired(env: &DeployEnv, db: &provision::acquisition::DbAcquisiti
 }
 #[cfg(not(test))]
 fn observe_db_acquired(_env: &DeployEnv, _db: &provision::acquisition::DbAcquisition) {}
+
+#[cfg(test)]
+fn observe_container_created(op_ref: &str, cname: &str, cid: &str) {
+    test_hooks::notify_container_created(op_ref, cname, cid);
+}
+#[cfg(not(test))]
+fn observe_container_created(_op_ref: &str, _cname: &str, _cid: &str) {}
 
 fn emit_deploy_error(err: &DeployError) -> ExitCode {
     emit_json(&ErrorReport {

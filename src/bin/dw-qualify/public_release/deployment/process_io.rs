@@ -16,6 +16,40 @@ pub(super) const CHILD_CEILING: Duration = Duration::from_secs(60);
 pub(super) const REAP_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
+pub(super) struct CommandWindow {
+    work_end: Instant,
+    reap_end: Instant,
+}
+
+impl CommandWindow {
+    #[cfg(test)]
+    pub(super) fn from_durations(timeout: Duration, reap_grace: Duration) -> DRes<Self> {
+        if timeout.is_zero() {
+            return Err(DeployError::unknown("operation_deadline_exceeded"));
+        }
+        let now = Instant::now();
+        Ok(Self {
+            work_end: now + timeout,
+            reap_end: now + timeout + reap_grace,
+        })
+    }
+
+    pub(super) fn remaining_work(self) -> Duration {
+        self.work_end.saturating_duration_since(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(super) fn work_end(self) -> Instant {
+        self.work_end
+    }
+
+    #[cfg(test)]
+    pub(super) fn reap_end(self) -> Instant {
+        self.reap_end
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct OperationBudget {
     deadline: Instant,
     child_cap: Duration,
@@ -40,12 +74,36 @@ impl OperationBudget {
         }
     }
 
-    pub(super) fn child_timeout(self) -> DRes<Duration> {
-        let rem = self.deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+    pub(super) fn check_remaining(self) -> DRes<()> {
+        if self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
             return Err(DeployError::unknown("operation_deadline_exceeded"));
         }
-        Ok(rem.min(self.child_cap))
+        Ok(())
+    }
+
+    pub(super) fn command_window(self) -> DRes<CommandWindow> {
+        let now = Instant::now();
+        let rem = self.deadline.saturating_duration_since(now);
+        if rem <= self.reap_grace {
+            return Err(DeployError::unknown("operation_deadline_exceeded"));
+        }
+        let work = (rem - self.reap_grace).min(self.child_cap);
+        if work.is_zero() {
+            return Err(DeployError::unknown("operation_deadline_exceeded"));
+        }
+        let work_end = now + work;
+        Ok(CommandWindow {
+            work_end,
+            reap_end: work_end + self.reap_grace,
+        })
+    }
+
+    pub(super) fn remaining_before_reap(self) -> DRes<Duration> {
+        Ok(self.command_window()?.remaining_work())
     }
 
     pub(super) fn reap_grace(self) -> Duration {
@@ -54,7 +112,7 @@ impl OperationBudget {
 
     pub(super) fn split_cleanup_reserve(self, reserve: Duration) -> DRes<(Self, Self)> {
         let rem = self.deadline.saturating_duration_since(Instant::now());
-        if rem <= reserve {
+        if reserve <= self.reap_grace || rem <= reserve + self.reap_grace {
             return Err(DeployError::unknown("operation_deadline_exceeded"));
         }
         let work = Self {
@@ -135,9 +193,13 @@ fn drain_pipe<R: Read>(
     mut buf_out: Option<&mut Vec<u8>>,
     count: &mut usize,
     eof: &mut bool,
+    work_end: Instant,
     tag: &str,
 ) -> DRes<()> {
     while !*eof {
+        if Instant::now() >= work_end {
+            return Err(DeployError::unknown(format!("{tag}_timeout")));
+        }
         if !read_pipe_once(pipe, buf_out.as_deref_mut(), count, eof, tag)? {
             break;
         }
@@ -167,12 +229,11 @@ fn poll_reap_once(child: &mut Child, end: Instant, tag: &str) -> DRes<bool> {
     Ok(false)
 }
 
-fn kill_and_reap(child: &mut Child, pgid: u32, grace: Duration, tag: &str) -> DRes<()> {
+fn kill_and_reap(child: &mut Child, pgid: u32, reap_end: Instant, tag: &str) -> DRes<()> {
     send_pgid_kill(pgid);
     let _ = child.kill();
-    let end = Instant::now() + grace;
     loop {
-        if poll_reap_once(child, end, tag)? {
+        if poll_reap_once(child, reap_end, tag)? {
             return Ok(());
         }
     }
@@ -187,13 +248,18 @@ struct PipeState<O, E> {
     err_eof: bool,
 }
 
-fn drain_both_pipes<O: Read, E: Read>(ps: &mut PipeState<O, E>, tag: &str) -> DRes<()> {
+fn drain_both_pipes<O: Read, E: Read>(
+    ps: &mut PipeState<O, E>,
+    work_end: Instant,
+    tag: &str,
+) -> DRes<()> {
     let mut out_len = ps.out.len();
     drain_pipe(
         &mut ps.stdout,
         Some(&mut ps.out),
         &mut out_len,
         &mut ps.out_eof,
+        work_end,
         tag,
     )?;
     drain_pipe(
@@ -201,6 +267,7 @@ fn drain_both_pipes<O: Read, E: Read>(ps: &mut PipeState<O, E>, tag: &str) -> DR
         None,
         &mut ps.err_bytes,
         &mut ps.err_eof,
+        work_end,
         tag,
     )
 }
@@ -208,10 +275,14 @@ fn drain_both_pipes<O: Read, E: Read>(ps: &mut PipeState<O, E>, tag: &str) -> DR
 fn finish_exited_child<O: Read, E: Read>(
     ps: &mut PipeState<O, E>,
     status: ExitStatus,
+    work_end: Instant,
     tag: &str,
 ) -> DRes<Option<ExitStatus>> {
-    drain_both_pipes(ps, tag)?;
+    drain_both_pipes(ps, work_end, tag)?;
     if ps.out_eof && ps.err_eof {
+        if Instant::now() >= work_end {
+            return Err(DeployError::unknown(format!("{tag}_timeout")));
+        }
         return Ok(Some(status));
     }
     Ok(None)
@@ -220,19 +291,19 @@ fn finish_exited_child<O: Read, E: Read>(
 fn step_child<O: Read, E: Read>(
     child: &mut Child,
     ps: &mut PipeState<O, E>,
-    deadline: Instant,
+    work_end: Instant,
     tag: &str,
 ) -> DRes<Option<ExitStatus>> {
-    drain_both_pipes(ps, tag)?;
+    drain_both_pipes(ps, work_end, tag)?;
     let status = child
         .try_wait()
         .map_err(|_| DeployError::unknown(format!("{tag}_wait_failed")))?;
     if let Some(st) = status
-        && let Some(done) = finish_exited_child(ps, st, tag)?
+        && let Some(done) = finish_exited_child(ps, st, work_end, tag)?
     {
         return Ok(Some(done));
     }
-    let left = deadline.saturating_duration_since(Instant::now());
+    let left = work_end.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(DeployError::unknown(format!("{tag}_timeout")));
     }
@@ -261,11 +332,10 @@ fn take_child_pipes(child: &mut Child, tag: &str) -> DRes<PipeState<ChildStdout,
     })
 }
 
-fn collect_child(child: &mut Child, timeout: Duration, tag: &str) -> DRes<SubprocessOut> {
-    let deadline = Instant::now() + timeout;
+fn collect_child(child: &mut Child, work_end: Instant, tag: &str) -> DRes<SubprocessOut> {
     let mut ps = take_child_pipes(child, tag)?;
     loop {
-        if let Some(status) = step_child(child, &mut ps, deadline, tag)? {
+        if let Some(status) = step_child(child, &mut ps, work_end, tag)? {
             return Ok(SubprocessOut {
                 code: status.code(),
                 stdout: ps.out,
@@ -274,13 +344,15 @@ fn collect_child(child: &mut Child, timeout: Duration, tag: &str) -> DRes<Subpro
     }
 }
 
-pub(super) fn run_bounded_cmd(
+pub(super) fn run_command_window(
     mut cmd: Command,
     stdin: Stdio,
-    timeout: Duration,
-    reap_grace: Duration,
+    window: CommandWindow,
     tag: &str,
 ) -> DRes<SubprocessOut> {
+    if Instant::now() >= window.work_end {
+        return Err(DeployError::unknown(format!("{tag}_timeout")));
+    }
     cmd.process_group(0)
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -289,9 +361,21 @@ pub(super) fn run_bounded_cmd(
         .spawn()
         .map_err(|_| DeployError::unknown(format!("{tag}_spawn_failed")))?;
     let pgid = child.id();
-    let res = collect_child(&mut child, timeout, tag);
+    let res = collect_child(&mut child, window.work_end, tag);
     if res.is_err() {
-        kill_and_reap(&mut child, pgid, reap_grace, tag)?;
+        kill_and_reap(&mut child, pgid, window.reap_end, tag)?;
     }
     res
+}
+
+#[cfg(test)]
+pub(super) fn run_bounded_cmd(
+    cmd: Command,
+    stdin: Stdio,
+    timeout: Duration,
+    reap_grace: Duration,
+    tag: &str,
+) -> DRes<SubprocessOut> {
+    let window = CommandWindow::from_durations(timeout, reap_grace)?;
+    run_command_window(cmd, stdin, window, tag)
 }

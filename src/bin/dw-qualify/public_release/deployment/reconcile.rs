@@ -267,16 +267,17 @@ fn verify_reconcile_host_and_db(
 
 fn verify_candidates_and_summary(
     report_dir: &OwnedFd,
-    intent: PreparationIntent,
-    receipt: PreparationReceipt,
-    intent_sha: String,
+    candidate: (PreparationIntent, PreparationReceipt, String),
     installed_hashes: &BTreeMap<String, String>,
     host: &HostSinks,
     env: &DeployEnv,
+    budget: OperationBudget,
 ) -> DRes<ReconcileSummary> {
+    let (intent, receipt, intent_sha) = candidate;
     verify_candidate_files(report_dir, &intent, &receipt, installed_hashes, host, env)?;
     let now_ms = env.now_ms()?;
     validate_window_bounds(intent.valid_from_ms, intent.valid_until_ms, now_ms)?;
+    budget.check_remaining()?;
     Ok(ReconcileSummary {
         status: "CONSISTENT_UNAPPLIED".to_owned(),
         qualification_ref: intent.qualification_ref,
@@ -301,6 +302,7 @@ fn run_reconcile_locked(
     input: &ReconcileInput,
     budget: OperationBudget,
 ) -> DRes<ReconcileSummary> {
+    budget.check_remaining()?;
     let report_dir = open_dir_nofollow(&env.report_root, &env.expected_uids, &env.stop_at)?;
     let (intent, receipt, intent_sha) = load_reconcile_docs(&report_dir, input, env)?;
     let desc = load_reconcile_package(&intent, env)?;
@@ -308,18 +310,24 @@ fn run_reconcile_locked(
         verify_reconcile_host_and_db(env, &report_dir, &desc, &intent, &receipt, budget)?;
     verify_candidates_and_summary(
         &report_dir,
-        intent,
-        receipt,
-        intent_sha,
+        (intent, receipt, intent_sha),
         &installed_hashes,
         &host,
         env,
+        budget,
     )
 }
 
-pub(super) fn run_reconcile(args: &[&str], env: &DeployEnv) -> DRes<ReconcileSummary> {
+pub(super) fn run_reconcile_with_budget(
+    args: &[&str],
+    env: &DeployEnv,
+    budget: OperationBudget,
+) -> DRes<ReconcileSummary> {
     let input = verify_reconcile_source(args, env)?;
-    let budget = OperationBudget::new();
     let _lock = open_existing_reconcile_lock(env)?;
     run_reconcile_locked(env, &input, budget)
+}
+
+pub(super) fn run_reconcile(args: &[&str], env: &DeployEnv) -> DRes<ReconcileSummary> {
+    run_reconcile_with_budget(args, env, OperationBudget::new())
 }

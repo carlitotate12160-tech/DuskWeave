@@ -67,10 +67,15 @@ fn check_grp_precondition(rest: &str, existing_groups: &mut BTreeSet<String>) ->
     Ok(())
 }
 
-fn apply_precondition_line(line: &str, existing_groups: &mut BTreeSet<String>) -> DRes<()> {
+fn apply_precondition_line(
+    line: &str,
+    existing_groups: &mut BTreeSet<String>,
+    seen_tags: &mut BTreeSet<String>,
+) -> DRes<()> {
     let Some((tag, rest)) = line.split_once(':') else {
         return Ok(());
     };
+    seen_tags.insert(tag.to_owned());
     match tag {
         "grp" => check_grp_precondition(rest, existing_groups),
         "spl" => check_spl_precondition(rest),
@@ -92,6 +97,7 @@ pub(in super::super) fn check_pg_preconditions(
         .map(|s| format!("'{}'", s.group))
         .collect::<Vec<_>>()
         .join(",");
+    let literal_prefix = format!("{}_{}_", env.role_prefix, suffix);
     let sql = format!(
         "{SECRET_LOG_PREAMBLE}\
          SELECT 'log:' || CASE WHEN current_setting('log_statement') = 'none' \
@@ -104,13 +110,13 @@ pub(in super::super) fn check_pg_preconditions(
          SELECT 'spl:' || current_setting('shared_preload_libraries');\n\
          SELECT 'ext:' || count(*) FROM pg_extension WHERE extname <> 'plpgsql';\n\
          SELECT 'db:' || count(*) FROM pg_database WHERE datname = '{}';\n\
-         SELECT 'pfx:' || count(*) FROM pg_roles WHERE rolname LIKE '{}_{}_%';\n\
+         SELECT 'pfx:' || count(*) FROM pg_roles WHERE starts_with(rolname, '{literal_prefix}');\n\
          SELECT 'grp:' || rolname || ':' || (\
            NOT rolsuper AND NOT rolcanlogin AND NOT rolcreatedb AND NOT rolcreaterole \
            AND NOT rolreplication AND NOT rolbypassrls \
            AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = pg_roles.oid)\
          )::text FROM pg_roles WHERE rolname IN ({group_list});\n",
-        env.database, env.role_prefix, suffix
+        env.database
     );
     let out = run_psql_protected_stdin(
         &env.pg_container,
@@ -122,8 +128,15 @@ pub(in super::super) fn check_pg_preconditions(
         budget,
     )?;
     let mut existing_groups = BTreeSet::new();
+    let mut seen_tags = BTreeSet::new();
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        apply_precondition_line(line, &mut existing_groups)?;
+        apply_precondition_line(line, &mut existing_groups, &mut seen_tags)?;
+    }
+    if !["log", "spl", "ext", "db", "pfx"]
+        .iter()
+        .all(|t| seen_tags.contains(*t))
+    {
+        return Err(DeployError::unknown("pg_preconditions_incomplete"));
     }
     Ok(existing_groups)
 }
@@ -266,7 +279,7 @@ fn fence_and_open_database(
         &env.stop_at,
         budget,
     )
-    .map_err(|e| DeployError::incomplete(format!("pg_db_acl_failed:{}", e.reason)))?;
+    .map_err(|e| DeployError::at(e.status, format!("pg_db_acl_failed:{}", e.reason)))?;
 
     super::super::check_test_fail("before_db_allow_connections")?;
     let open_sql = format!("ALTER DATABASE {} ALLOW_CONNECTIONS true;\n", doc.database);
@@ -279,7 +292,7 @@ fn fence_and_open_database(
         &env.stop_at,
         budget,
     )
-    .map_err(|e| DeployError::incomplete(format!("pg_db_open_failed:{}", e.reason)))?;
+    .map_err(|e| DeployError::at(e.status, format!("pg_db_open_failed:{}", e.reason)))?;
 
     run_psql_protected_stdin(
         &env.pg_container,
@@ -290,7 +303,12 @@ fn fence_and_open_database(
         &env.stop_at,
         budget,
     )
-    .map_err(|e| DeployError::incomplete(format!("pg_public_schema_revoke_failed:{}", e.reason)))?;
+    .map_err(|e| {
+        DeployError::at(
+            e.status,
+            format!("pg_public_schema_revoke_failed:{}", e.reason),
+        )
+    })?;
     Ok(())
 }
 

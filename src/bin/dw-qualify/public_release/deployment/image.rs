@@ -1,4 +1,6 @@
-//! Never-started `--network none` OCI inspection container with reserved cleanup budget and ID-pinned disposal.
+//! Never-started `--network none` OCI inspection orchestration, reserved cleanup, and owned stage disposal.
+
+mod container;
 
 use super::super::custody::{
     CustodyCtx, create_exclusive_dir_in, open_dir_nofollow, open_protected_file_in,
@@ -6,22 +8,29 @@ use super::super::custody::{
 };
 use super::super::descriptor::{
     ErrorStatus, MAX_MEMBER_BYTES, PUBLIC_ROOT_MEMBER, PUBLIC_ROOT_SHA256, PUBLIC_ROOT_SIZE,
-    PublicReleaseDescriptor, is_hex_lower,
+    PublicReleaseDescriptor,
 };
 use super::super::verify_elf64_aarch64;
 use super::input::{DRes, DeployEnv, DeployError, os_random_hex};
 use super::process::{OperationBudget, run_docker_status, run_docker_text};
+use container::{
+    acquire_inspection_container, dispose_acquired_container, ensure_inspection_name_absent,
+    verify_never_started_container,
+};
+pub(super) use container::{derive_inspection_container_name, recover_ambiguous_container};
 use rustix::fd::OwnedFd;
+use rustix::fs::{AtFlags, statat};
+use rustix::io::Errno;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(super) const IMAGE_CA_PATH: &str = "/etc/duskweave/public-roots-2026-11-05.pem";
 const EXTRACTED_CA_LEAF: &str = "public-roots-2026-11-05.pem";
 const WORKER_NAMES: [&str; 2] = ["dw-dns-capture", "dw-dns-exporter"];
-const OWNER_LABEL: &str = "public-https-deployment-r1";
 pub(super) const IMAGE_CLEANUP_RESERVE: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
@@ -63,91 +72,6 @@ pub(super) fn inspect_image_metadata(image_digest: &str, budget: OperationBudget
     let has_layers = rfs.layers.as_ref().is_some_and(|l| !l.is_empty());
     if (rfs.kind.as_str(), has_layers) != ("layers", true) {
         return Err(DeployError::refused("image_rootfs_invalid"));
-    }
-    Ok(())
-}
-
-fn inspect_owned_container_identity(
-    cid: &str,
-    op_ref: &str,
-    budget: OperationBudget,
-) -> DRes<Option<String>> {
-    let out = run_docker_status(
-        &[
-            "inspect",
-            "--format",
-            "{{.Id}}|{{index .Config.Labels \"org.duskweave.owner\"}}|{{index .Config.Labels \"org.duskweave.op\"}}",
-            cid,
-        ],
-        budget,
-    )
-    .map_err(|_| DeployError::unknown("image_container_disposal_unresolved"))?;
-    if out.code != Some(0) {
-        return Ok(None);
-    }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|_| DeployError::unknown("image_container_disposal_unresolved"))?;
-    let parts: Vec<&str> = text.trim().split('|').collect();
-    if parts.as_slice() != [cid, OWNER_LABEL, op_ref] {
-        return Err(DeployError::unknown("image_container_identity_mismatch"));
-    }
-    Ok(Some(cid.to_owned()))
-}
-
-fn force_rm_and_confirm(cid: &str, op_ref: &str, cleanup_budget: OperationBudget) -> DRes<()> {
-    let out = run_docker_status(&["rm", "--force", cid], cleanup_budget)
-        .map_err(|_| DeployError::unknown("image_container_disposal_unresolved"))?;
-    if out.code != Some(0)
-        || inspect_owned_container_identity(cid, op_ref, cleanup_budget)?.is_some()
-    {
-        return Err(DeployError::unknown("image_container_disposal_unresolved"));
-    }
-    Ok(())
-}
-
-fn remove_owned_inspection_container(
-    cid: &str,
-    op_ref: &str,
-    cleanup_budget: OperationBudget,
-) -> DRes<()> {
-    if super::check_test_fail("image_cleanup").is_err() {
-        let _ = run_docker_status(&["rm", "--force", cid], cleanup_budget);
-        return Err(DeployError::unknown("image_container_disposal_unresolved"));
-    }
-    if inspect_owned_container_identity(cid, op_ref, cleanup_budget)?.is_none() {
-        return Ok(());
-    }
-    force_rm_and_confirm(cid, op_ref, cleanup_budget)
-}
-
-fn verify_never_started_container(
-    cid: &str,
-    image_digest: &str,
-    op_ref: &str,
-    budget: OperationBudget,
-) -> DRes<()> {
-    let info = run_docker_text(
-        &[
-            "inspect",
-            "--format",
-            "{{.Id}}|{{.State.Running}}|{{.State.Status}}|{{.HostConfig.NetworkMode}}|{{.Image}}|{{index .Config.Labels \"org.duskweave.owner\"}}|{{index .Config.Labels \"org.duskweave.op\"}}",
-            cid,
-        ],
-        budget,
-    )?;
-    let parts: Vec<&str> = info.trim().split('|').collect();
-    if parts.as_slice()
-        != [
-            cid,
-            "false",
-            "created",
-            "none",
-            image_digest,
-            OWNER_LABEL,
-            op_ref,
-        ]
-    {
-        return Err(DeployError::refused("inspection_container_state_invalid"));
     }
     Ok(())
 }
@@ -254,61 +178,51 @@ fn verify_extracted_file(
     Ok(())
 }
 
-fn create_inspection_stage_dir(env: &DeployEnv) -> DRes<(OwnedFd, std::path::PathBuf)> {
-    let scratch_parent = env
-        .lock_path
-        .parent()
-        .ok_or_else(|| DeployError::refused("lock_missing_parent"))?;
-    let report_fd = open_dir_nofollow(scratch_parent, &env.expected_uids, &env.stop_at)?;
-    let stage_leaf = format!("image-extract-{}", os_random_hex(4)?);
-    let stage_fd = create_exclusive_dir_in(
-        &report_fd,
-        &stage_leaf,
-        0o700,
-        CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused),
-    )?;
-    Ok((stage_fd, scratch_parent.join(&stage_leaf)))
+struct OwnedInspectionStage {
+    parent_fd: OwnedFd,
+    leaf: String,
+    stage_fd: OwnedFd,
+    stage_path: PathBuf,
 }
 
-fn create_inspection_container(
-    cname: &str,
-    image_digest: &str,
-    op_ref: &str,
-    work_budget: OperationBudget,
-) -> DRes<String> {
-    let op_lbl = format!("org.duskweave.op={op_ref}");
-    let owner_lbl = format!("org.duskweave.owner={OWNER_LABEL}");
-    let create_out = run_docker_status(
-        &[
-            "create",
-            "--name",
-            cname,
-            "--label",
-            &owner_lbl,
-            "--label",
-            &op_lbl,
-            "--network",
-            "none",
-            "--read-only",
-            "--log-driver",
-            "none",
-            "--entrypoint",
-            "/dw-dns-exporter",
-            image_digest,
-        ],
-        work_budget,
-    )?;
-    if create_out.code != Some(0) {
-        return Err(DeployError::refused("inspection_container_create_failed"));
+impl OwnedInspectionStage {
+    fn create(env: &DeployEnv) -> DRes<Self> {
+        let scratch_parent = env
+            .lock_path
+            .parent()
+            .ok_or_else(|| DeployError::refused("lock_missing_parent"))?;
+        let parent_fd = open_dir_nofollow(scratch_parent, &env.expected_uids, &env.stop_at)?;
+        let leaf = format!("image-extract-{}", os_random_hex(4)?);
+        let stage_fd = create_exclusive_dir_in(
+            &parent_fd,
+            &leaf,
+            0o700,
+            CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused),
+        )?;
+        Ok(Self {
+            parent_fd,
+            stage_path: scratch_parent.join(&leaf),
+            leaf,
+            stage_fd,
+        })
     }
-    let cid = String::from_utf8(create_out.stdout)
-        .map_err(|_| DeployError::unknown("inspection_container_id_invalid"))?
-        .trim()
-        .to_owned();
-    if !is_hex_lower(&cid, 64) {
-        return Err(DeployError::unknown("inspection_container_id_invalid"));
+
+    fn dispose_confirmed(self) -> DRes<()> {
+        let rm_res = fs::remove_dir_all(&self.stage_path);
+        match rm_res {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(DeployError::unknown("image_stage_dir_disposal_unresolved")),
+        }
+        match statat(
+            &self.parent_fd,
+            self.leaf.as_bytes(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(Errno::NOENT) => Ok(()),
+            _ => Err(DeployError::unknown("image_stage_dir_disposal_unresolved")),
+        }
     }
-    Ok(cid)
 }
 
 fn combine_verify_and_disposal(verify_res: DRes<()>, cleanup_res: DRes<()>) -> DRes<()> {
@@ -316,18 +230,63 @@ fn combine_verify_and_disposal(verify_res: DRes<()>, cleanup_res: DRes<()>) -> D
         (Ok(()), Ok(())) => Ok(()),
         (Err(v), Ok(())) => Err(v),
         (Ok(()), Err(c)) => Err(c),
-        (Err(v), Err(_)) => Err(DeployError::unknown(format!(
-            "image_verify_and_disposal_unresolved:{}",
-            v.reason
-        ))),
+        (Err(v), Err(c)) => {
+            if c.reason.starts_with("image_container_ambiguous_") {
+                Err(c)
+            } else {
+                Err(DeployError::unknown(format!(
+                    "image_verify_and_disposal_unresolved:{}",
+                    v.reason
+                )))
+            }
+        }
     }
 }
 
-fn cleanup_stage_dir(stage_path: &Path) -> DRes<()> {
-    if fs::remove_dir_all(stage_path).is_err() && stage_path.exists() {
-        return Err(DeployError::unknown("image_stage_dir_disposal_unresolved"));
+fn verify_and_extract_acquired(
+    cid: &str,
+    cname: &str,
+    stage: &OwnedInspectionStage,
+    env: &DeployEnv,
+    desc: &PublicReleaseDescriptor,
+    op_ref: &str,
+    work_budget: OperationBudget,
+) -> DRes<()> {
+    verify_never_started_container(cid, cname, &desc.image_digest, op_ref, work_budget)?;
+    super::check_test_fail("image_verify_after_create")?;
+    extract_and_verify_files(
+        cid,
+        &stage.stage_fd,
+        &stage.stage_path,
+        desc,
+        &env.expected_uids,
+        work_budget,
+    )
+}
+
+fn run_container_inspection(
+    env: &DeployEnv,
+    desc: &PublicReleaseDescriptor,
+    cname: &str,
+    op_ref: &str,
+    stage: &OwnedInspectionStage,
+    work_budget: OperationBudget,
+    cleanup_budget: OperationBudget,
+) -> (DRes<()>, DRes<()>) {
+    match acquire_inspection_container(cname, &desc.image_digest, op_ref, work_budget) {
+        Ok(cid) => {
+            let res =
+                verify_and_extract_acquired(&cid, cname, stage, env, desc, op_ref, work_budget);
+            let clean =
+                dispose_acquired_container(&cid, cname, &desc.image_digest, op_ref, cleanup_budget);
+            (res, clean)
+        }
+        Err(create_err) => {
+            let clean =
+                recover_ambiguous_container(cname, &desc.image_digest, op_ref, cleanup_budget);
+            (Err(create_err), clean)
+        }
     }
-    Ok(())
 }
 
 pub(super) fn verify_image_via_inspection_container(
@@ -336,33 +295,25 @@ pub(super) fn verify_image_via_inspection_container(
     op_ref: &str,
     budget: OperationBudget,
 ) -> DRes<()> {
-    let reserve =
-        IMAGE_CLEANUP_RESERVE.min((budget.child_timeout()? / 2).max(Duration::from_millis(100)));
+    let rem_work = budget.remaining_before_reap()?;
+    let min_cleanup = budget.reap_grace() + Duration::from_millis(50);
+    let reserve = IMAGE_CLEANUP_RESERVE.min((rem_work / 2).max(min_cleanup));
     let (work_budget, cleanup_budget) = budget.split_cleanup_reserve(reserve)?;
+    let cname = derive_inspection_container_name(op_ref)?;
     inspect_image_metadata(&desc.image_digest, work_budget)?;
-    let (stage_fd, stage_path) = create_inspection_stage_dir(env)?;
-    let cname = format!("dw-pdc-inspect-{}", os_random_hex(6)?);
-    let cid = match create_inspection_container(&cname, &desc.image_digest, op_ref, work_budget) {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = cleanup_stage_dir(&stage_path);
-            return Err(e);
-        }
-    };
-    let verify_res = verify_never_started_container(&cid, &desc.image_digest, op_ref, work_budget)
-        .and_then(|()| {
-            super::check_test_fail("image_verify_after_create")?;
-            extract_and_verify_files(
-                &cid,
-                &stage_fd,
-                &stage_path,
-                desc,
-                &env.expected_uids,
-                work_budget,
-            )
-        });
-    let ctr_clean = remove_owned_inspection_container(&cid, op_ref, cleanup_budget);
-    let dir_clean = cleanup_stage_dir(&stage_path);
-    let cleanup_res = ctr_clean.and(dir_clean);
-    combine_verify_and_disposal(verify_res, cleanup_res)
+    let stage = OwnedInspectionStage::create(env)?;
+    if let Err(pre_err) = ensure_inspection_name_absent(&cname, work_budget) {
+        return combine_verify_and_disposal(Err(pre_err), stage.dispose_confirmed());
+    }
+    let (verify_res, ctr_clean) = run_container_inspection(
+        env,
+        desc,
+        &cname,
+        op_ref,
+        &stage,
+        work_budget,
+        cleanup_budget,
+    );
+    let dir_clean = stage.dispose_confirmed();
+    combine_verify_and_disposal(verify_res, ctr_clean.and(dir_clean))
 }

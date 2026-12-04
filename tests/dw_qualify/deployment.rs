@@ -4,6 +4,12 @@
 pub(super) mod deployment_catalog;
 #[path = "deployment_cleanup.rs"]
 mod deployment_cleanup;
+#[path = "deployment_deadline.rs"]
+mod deployment_deadline;
+#[path = "deployment_effect_cleanup.rs"]
+mod deployment_effect_cleanup;
+#[path = "deployment_effect_postgres.rs"]
+mod deployment_effect_postgres;
 #[path = "deployment_files.rs"]
 mod deployment_files;
 #[path = "deployment_fixture.rs"]

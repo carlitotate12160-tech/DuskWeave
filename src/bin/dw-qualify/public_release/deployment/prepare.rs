@@ -20,12 +20,13 @@ use super::input::{
     DRes, DeployEnv, DeployError, DeployStatus, PreparationIntent, PrepareInput, build_intent,
     check_root_euid, new_random_uuid_v4,
 };
-use super::install::{InstallInputs, backup_stage_and_install};
+use super::install::{InstallInputs, InstallOutcome, backup_stage_and_install};
 use super::install_observe::{
     ActiveManifestObs, PreviousBinaryRecord, observe_active_manifest, observe_previous_binaries,
 };
 use super::process::{OperationBudget, docker_available_check};
 use super::provision::provision_database_0041;
+use super::provision_custody::OwnerCustodyDoc;
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, statat};
 use rustix::io::Errno;
@@ -214,6 +215,14 @@ fn init_report_and_journal(
     Ok((report_dir, intent, intent_sha))
 }
 
+fn journal_status_for(status: DeployStatus) -> String {
+    if status == DeployStatus::Unknown {
+        "UNKNOWN".to_owned()
+    } else {
+        "INCOMPLETE".to_owned()
+    }
+}
+
 fn verify_image_after_intent(
     env: &DeployEnv,
     report_dir: &OwnedFd,
@@ -227,7 +236,7 @@ fn verify_image_after_intent(
     let failed_journal = PhaseJournal {
         qualification_ref: qref_str.to_owned(),
         phase: "prepare_started".to_owned(),
-        status: "INCOMPLETE".to_owned(),
+        status: journal_status_for(err.status),
         replaced_leaves: Vec::new(),
         database_custody_written: false,
         reason: Some(err.reason.clone()),
@@ -242,18 +251,17 @@ fn verify_image_after_intent(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_prepare_phases(
+fn prepare_install_and_database(
     env: &DeployEnv,
     report_dir: &OwnedFd,
     pkg_dir: &OwnedFd,
     desc: &PublicReleaseDescriptor,
     snap: &PrepareSnapshot<'_>,
     host: &HostSinks,
-    intent: &PreparationIntent,
-    intent_sha: &str,
     budget: OperationBudget,
-) -> DRes<PrepareSummary> {
+) -> DRes<(InstallOutcome, OwnerCustodyDoc, String)> {
     verify_image_after_intent(env, report_dir, desc, &snap.qref_str, budget)?;
+    budget.check_remaining()?;
     let install_out = backup_stage_and_install(
         env,
         report_dir,
@@ -266,6 +274,7 @@ fn execute_prepare_phases(
         },
         budget,
     )?;
+    budget.check_remaining()?;
     let (custody, env_sha) = provision_database_0041(
         env,
         report_dir,
@@ -274,6 +283,24 @@ fn execute_prepare_phases(
         &install_out.replaced_leaves,
         budget,
     )?;
+    budget.check_remaining()?;
+    Ok((install_out, custody, env_sha))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_prepare_phases(
+    env: &DeployEnv,
+    report_dir: &OwnedFd,
+    pkg_dir: &OwnedFd,
+    desc: &PublicReleaseDescriptor,
+    snap: &PrepareSnapshot<'_>,
+    host: &HostSinks,
+    intent: &PreparationIntent,
+    intent_sha: &str,
+    budget: OperationBudget,
+) -> DRes<PrepareSummary> {
+    let (install_out, custody, env_sha) =
+        prepare_install_and_database(env, report_dir, pkg_dir, desc, snap, host, budget)?;
     let receipt = finalize_unapplied_binding(
         env,
         report_dir,
@@ -332,11 +359,18 @@ fn run_locked_prepare(
     )
 }
 
-pub(super) fn run_prepare(args: &[&str], env: &DeployEnv) -> DRes<PrepareSummary> {
+pub(super) fn run_prepare_with_budget(
+    args: &[&str],
+    env: &DeployEnv,
+    budget: OperationBudget,
+) -> DRes<PrepareSummary> {
     let input = prepare_inputs_and_operator(args, env)?;
     let (pkg_dir, desc) = verify_and_read_package(&input, env)?;
-    let budget = OperationBudget::new();
     let host = prepare_preflight_checks(env, budget)?;
     let _lock = acquire_prepare_lock(env)?;
     run_locked_prepare(env, &input, &pkg_dir, &desc, &host, budget)
+}
+
+pub(super) fn run_prepare(args: &[&str], env: &DeployEnv) -> DRes<PrepareSummary> {
+    run_prepare_with_budget(args, env, OperationBudget::new())
 }

@@ -8,12 +8,13 @@ use super::process::{
     run_psql_readonly_query,
 };
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 const CANDIDATE_0041_TABLES_CSV: &str = "autonomous_control,autonomous_runs,https_loop_steps,\
 live_effect_control,live_effect_events,live_https_results,live_qualifications";
+const CMD_LIM: usize = 1_048_576;
 
 fn inspect_pg_fields(env: &DeployEnv, budget: OperationBudget) -> DRes<Vec<String>> {
     const FMT: &str = "{{.Config.Image}}|{{.State.Running}}|{{.HostConfig.LogConfig.Type}}|{{json .NetworkSettings.Ports}}";
@@ -52,12 +53,8 @@ fn verify_pg_port_binding(env: &DeployEnv, ports_raw: &str) -> DRes<()> {
 }
 
 fn verify_pg_server_version(env: &DeployEnv, budget: OperationBudget) -> DRes<()> {
-    let ver = run_psql_readonly_query(
-        &env.pg_container,
-        "postgres",
-        ReadonlyPsqlQuery::ServerVersion,
-        budget,
-    )?;
+    let q = ReadonlyPsqlQuery::ServerVersion;
+    let ver = run_psql_readonly_query(&env.pg_container, "postgres", q, budget)?;
     if !(160_000..=189_999).contains(&ver.trim().parse::<u32>().unwrap_or(0)) {
         return Err(DeployError::refused("pg_service_version_unsupported"));
     }
@@ -79,14 +76,14 @@ struct ProcStatusSummary {
     has_vm_size: bool,
 }
 
-fn parse_proc_status(text: &str) -> ProcStatusSummary {
+fn parse_proc_status(raw: &[u8]) -> ProcStatusSummary {
     let mut s = ProcStatusSummary::default();
-    for line in text.lines() {
-        if let Some(val) = line.strip_prefix("State:") {
-            s.is_zombie = val.trim_start().starts_with('Z');
-        } else if let Some(val) = line.strip_prefix("Kthread:") {
-            s.is_kthread = val.trim() == "1";
-        } else if line.starts_with("VmSize:") {
+    for line in raw.split(|&b| b == b'\n') {
+        if let Some(val) = line.strip_prefix(b"State:") {
+            s.is_zombie = val.trim_ascii_start().starts_with(b"Z");
+        } else if let Some(val) = line.strip_prefix(b"Kthread:") {
+            s.is_kthread = val.trim_ascii() == b"1";
+        } else if line.starts_with(b"VmSize:") {
             s.has_vm_size = true;
         }
     }
@@ -101,34 +98,54 @@ fn is_vanished_err(err: &std::io::Error) -> bool {
     err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(3)
 }
 
-fn read_pid_status(pid_dir: &Path) -> DRes<Option<ProcStatusSummary>> {
-    match fs::read_to_string(pid_dir.join("status")) {
-        Ok(text) => Ok(Some(parse_proc_status(&text))),
-        Err(e) if is_vanished_err(&e) && pid_dir_vanished(pid_dir) => Ok(None),
-        Err(_) => Err(DeployError::unknown("proc_status_read_failed")),
+fn read_proc_bytes(path: &Path, lim: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take((lim + 1) as u64)
+        .read_to_end(&mut buf)?;
+    Ok((buf.len() <= lim).then_some(buf))
+}
+
+fn vanished_ok(err: &std::io::Error, dir: &Path, zombie: bool) -> bool {
+    is_vanished_err(err) && (zombie || pid_dir_vanished(dir))
+}
+
+fn proc_opt(dir: &Path, leaf: &str, lim: usize, zombie: bool, tag: &str) -> DRes<Option<Vec<u8>>> {
+    match read_proc_bytes(&dir.join(leaf), lim) {
+        Ok(Some(buf)) => Ok(Some(buf)),
+        Ok(None) => Err(DeployError::unknown(tag)),
+        Err(e) if vanished_ok(&e, dir, zombie) => Ok(None),
+        Err(_) => Err(DeployError::unknown(tag)),
     }
 }
 
-fn is_benign_pid_miss(err: &std::io::Error, pid_dir: &Path, is_zombie: bool) -> bool {
-    is_vanished_err(err) && (pid_dir_vanished(pid_dir) || is_zombie)
+fn read_pid_status(pid_dir: &Path) -> DRes<Option<ProcStatusSummary>> {
+    let raw = proc_opt(pid_dir, "status", 65_536, false, "proc_status_read_failed")?;
+    Ok(raw.map(|b| parse_proc_status(&b)))
 }
 
 fn read_pid_cmdline(
     pid_dir: &Path,
-    summary: &ProcStatusSummary,
+    s: &ProcStatusSummary,
     targets: &[String],
 ) -> DRes<Option<bool>> {
-    match fs::read(pid_dir.join("cmdline")) {
-        Ok(cmd) => {
-            let cmd_s = String::from_utf8_lossy(&cmd);
-            if targets.iter().any(|t| cmd_s.contains(t)) {
-                return Err(DeployError::refused("active_runtime_processes_present"));
-            }
-            Ok(Some(cmd.is_empty()))
-        }
-        Err(e) if is_benign_pid_miss(&e, pid_dir, summary.is_zombie) => Ok(None),
-        Err(_) => Err(DeployError::unknown("proc_cmdline_read_failed")),
+    let Some(cmd) = proc_opt(
+        pid_dir,
+        "cmdline",
+        CMD_LIM,
+        s.is_zombie,
+        "proc_cmdline_read_failed",
+    )?
+    else {
+        return Ok(None);
+    };
+    if targets
+        .iter()
+        .any(|t| cmd.windows(t.len()).any(|w| w == t.as_bytes()))
+    {
+        return Err(DeployError::refused("active_runtime_processes_present"));
     }
+    Ok(Some(cmd.is_empty()))
 }
 
 fn is_benign_exe_miss(pid_dir: &Path, s: &ProcStatusSummary, empty_cmd: bool) -> bool {
@@ -211,23 +228,23 @@ fn check_active_containers(budget: OperationBudget) -> DRes<()> {
             .iter()
             .any(|p| name.starts_with(p))
         {
+            let clean = sanitize_reason(name);
             return Err(DeployError::refused(format!(
-                "active_worker_container:{}",
-                sanitize_reason(name)
+                "active_worker_container:{clean}"
             )));
         }
     }
     Ok(())
 }
 
-fn ensure_optional_dir(dir: &Path, stat_tag: &str, unsafe_tag: &str) -> DRes<bool> {
+fn ensure_optional_dir(dir: &Path, kind: &str) -> DRes<bool> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(DeployError::unknown(stat_tag)),
+        Err(_) => return Err(DeployError::unknown(format!("{kind}_dir_stat_failed"))),
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(DeployError::unknown(unsafe_tag));
+        return Err(DeployError::unknown(format!("{kind}_dir_unsafe")));
     }
     Ok(true)
 }
@@ -247,7 +264,7 @@ fn collect_strict_dir_names(dir: &Path, read_tag: &str) -> DRes<BTreeSet<String>
 }
 
 fn check_netns_entries(netns_dir: &Path) -> DRes<()> {
-    if !ensure_optional_dir(netns_dir, "netns_dir_stat_failed", "netns_dir_unsafe")? {
+    if !ensure_optional_dir(netns_dir, "netns")? {
         return Ok(());
     }
     for n in collect_strict_dir_names(netns_dir, "netns_read_failed")? {
@@ -270,7 +287,7 @@ fn check_session_file(path: &Path) -> DRes<()> {
 fn check_launcher_name(launcher_root: &Path, names: &BTreeSet<String>, name: &str) -> DRes<()> {
     if name
         .strip_suffix(".pending")
-        .is_some_and(|stem| !names.contains(&format!("{stem}.complete")))
+        .is_some_and(|s| !names.contains(&format!("{s}.complete")))
     {
         return Err(DeployError::refused("pending_launcher_marker"));
     }
@@ -281,18 +298,13 @@ fn check_launcher_name(launcher_root: &Path, names: &BTreeSet<String>, name: &st
 }
 
 fn check_launcher_entries(launcher_root: &Path) -> DRes<()> {
-    let exists = ensure_optional_dir(
-        launcher_root,
-        "launcher_dir_stat_failed",
-        "launcher_dir_unsafe",
-    )?;
-    if !exists {
+    if !ensure_optional_dir(launcher_root, "launcher")? {
         return Ok(());
     }
     let names = collect_strict_dir_names(launcher_root, "launcher_read_failed")?;
     names
         .iter()
-        .try_for_each(|name| check_launcher_name(launcher_root, &names, name))
+        .try_for_each(|n| check_launcher_name(launcher_root, &names, n))
 }
 
 fn discover_execution_schema(
@@ -300,13 +312,9 @@ fn discover_execution_schema(
     db: &str,
     budget: OperationBudget,
 ) -> DRes<(BTreeSet<String>, EventsJoinKey)> {
-    let out = run_psql_readonly_query(
-        &env.pg_container,
-        db,
-        ReadonlyPsqlQuery::DiscoverExecutionTables,
-        budget,
-    )
-    .map_err(|_| DeployError::unknown(format!("quiescence_db_query_failed:{db}")))?;
+    let q = ReadonlyPsqlQuery::DiscoverExecutionTables;
+    let out = run_psql_readonly_query(&env.pg_container, db, q, budget)
+        .map_err(|_| DeployError::unknown(format!("quiescence_db_query_failed:{db}")))?;
     Ok(parse_execution_schema_out(&out))
 }
 
@@ -318,12 +326,10 @@ fn run_quiescence_count_query(
 ) -> DRes<()> {
     let out = run_psql_readonly_query(&env.pg_container, db, query, budget)
         .map_err(|_| DeployError::unknown(format!("quiescence_db_query_failed:{db}")))?;
-    let val = out
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v >= 0)
-        .ok_or_else(|| DeployError::unknown(format!("quiescence_db_catalog_missing:{db}")))?;
+    let val: i64 = out.trim().parse().map_err(|_| catalog_missing(db))?;
+    if val < 0 {
+        return Err(catalog_missing(db));
+    }
     if val > 0 {
         return Err(DeployError::refused(format!("active_db_runs_present:{db}")));
     }
@@ -382,6 +388,7 @@ pub(super) fn check_quiescence(
     candidate_db: bool,
     budget: OperationBudget,
 ) -> DRes<()> {
+    budget.check_remaining()?;
     check_active_procs(env)?;
     check_active_containers(budget)?;
     check_netns_entries(&env.netns_dir)?;

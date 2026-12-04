@@ -237,3 +237,96 @@ fn install_verify_rejects_len_digest_mismatch_and_stale_stage_files() {
     let size_err = verify_installed_binaries(&env, &desc, DeployStatus::Incomplete).unwrap_err();
     assert_eq!(size_err.reason, "installed_size_mismatch:duskweave");
 }
+
+#[test]
+fn install_verify_preserves_unrelated_hidden_entries_and_post_effect_dir_status() {
+    use super::super::install_observe::verify_active_manifest_unchanged;
+    use super::super::install_verify::ensure_no_stale_stage;
+    use super::deployment_fixture::TestWorkspace;
+
+    let ws = TestWorkspace::create("hidden_keep", false, false);
+    let mut env = ws.deploy_env(false);
+    let uid = geteuid().as_raw();
+    let uids = [uid];
+    fs::write(ws.install_bin_dir.join(".keep"), b"keep\n").unwrap();
+    let bin_dir = open_dir_nofollow(&ws.install_bin_dir, &uids, &ws.root).unwrap();
+    ensure_no_stale_stage(&bin_dir, DeployStatus::Refused)
+        .expect("unrelated hidden .keep entry must be preserved");
+
+    fs::write(ws.install_bin_dir.join(".dw_stage_leftover.1"), b"x").unwrap();
+    let stale_err = ensure_no_stale_stage(&bin_dir, DeployStatus::Incomplete).unwrap_err();
+    assert_eq!(stale_err.status, DeployStatus::Incomplete);
+    assert_eq!(stale_err.reason, "stale_stage_file_present");
+
+    // Post-effect active-manifest directory custody error must preserve Incomplete status.
+    let bad_parent = ws.root.join("bad_manifest_dir");
+    fs::create_dir(&bad_parent).unwrap();
+    fs::set_permissions(&bad_parent, fs::Permissions::from_mode(0o777)).unwrap();
+    env.active_manifest_path = bad_parent.join("deployment.json");
+    let absent_rec = super::super::install_observe::ActiveManifestRecord {
+        present: false,
+        sha256: None,
+        size: None,
+        backup_leaf: None,
+    };
+    let dir_err =
+        verify_active_manifest_unchanged(&env, &absent_rec, DeployStatus::Incomplete).unwrap_err();
+    assert_eq!(dir_err.status, DeployStatus::Incomplete);
+}
+
+#[test]
+fn journal_stage_collision_preserves_existing_file_and_rename_fault_disposes_stage() {
+    use super::super::files::{
+        PhaseJournal, publish_phase_journal_with_stage, read_strict_json_in,
+    };
+    use super::super::test_hooks;
+
+    let dir = OwnedTempDir::new("j_stage_col");
+    let uid = geteuid().as_raw();
+    let uids = [uid];
+    let dir_fd = open_dir_nofollow(dir.path(), &uids, dir.path()).unwrap();
+    let journal = PhaseJournal {
+        qualification_ref: "11111111-1111-4111-8111-111111111111".to_owned(),
+        phase: "prepare_started".to_owned(),
+        status: "INCOMPLETE".to_owned(),
+        replaced_leaves: Vec::new(),
+        database_custody_written: false,
+        reason: None,
+    };
+
+    // 1. Preexisting stage file on CREATE|EXCL collision must NEVER be unlinked.
+    let col_leaf = ".phase-journal.stage.collision";
+    let col_path = dir.path().join(col_leaf);
+    fs::write(&col_path, b"preexisting_sentinel").unwrap();
+    fs::set_permissions(&col_path, fs::Permissions::from_mode(0o400)).unwrap();
+    let col_err = publish_phase_journal_with_stage(&dir_fd, &journal, col_leaf, &uids).unwrap_err();
+    assert_eq!(col_err.status, DeployStatus::Incomplete);
+    assert_eq!(col_err.reason, format!("destination_collision:{col_leaf}"));
+    assert_eq!(
+        fs::read(&col_path).unwrap(),
+        b"preexisting_sentinel",
+        "collision stage file must be preserved"
+    );
+
+    // 2. Rename failure disposes acquired stage file and returns UNKNOWN.
+    let ren_leaf = ".phase-journal.stage.rename_fail";
+    test_hooks::set_unknown_fail_stage(Some("phase_journal_rename_fault".to_owned()));
+    let ren_err = publish_phase_journal_with_stage(&dir_fd, &journal, ren_leaf, &uids).unwrap_err();
+    test_hooks::set_unknown_fail_stage(None);
+    assert_eq!(ren_err.status, DeployStatus::Unknown);
+    assert_eq!(ren_err.reason, "phase_journal_rename_failed");
+    assert!(!dir.path().join(ren_leaf).exists());
+
+    // 3. Clean publication still succeeds and reads back strictly.
+    publish_phase_journal_with_stage(&dir_fd, &journal, ".phase-journal.stage.ok", &uids).unwrap();
+    let (rb, _, _): (PhaseJournal, _, _) = read_strict_json_in(
+        &dir_fd,
+        "phase-journal.json",
+        &uids,
+        &[0o400],
+        8192,
+        DeployStatus::Refused,
+    )
+    .unwrap();
+    assert_eq!(rb, journal);
+}

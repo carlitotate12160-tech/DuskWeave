@@ -213,21 +213,27 @@ fn sync_report_dirs(env: &DeployEnv, report_dir: &OwnedFd) -> DRes<()> {
     Ok(())
 }
 
-fn record_incomplete_before_terminal(
+fn record_failure_before_terminal(
     env: &DeployEnv,
     report_dir: &OwnedFd,
     inp: &BindingInputs<'_>,
+    phase: &str,
     err: DeployError,
 ) -> DeployError {
-    let incomplete = PhaseJournal {
+    let status = if err.status == DeployStatus::Unknown {
+        "UNKNOWN"
+    } else {
+        "INCOMPLETE"
+    };
+    let failed = PhaseJournal {
         qualification_ref: inp.intent.qualification_ref.clone(),
-        phase: "receipt_written_unsealed".to_owned(),
-        status: "INCOMPLETE".to_owned(),
+        phase: phase.to_owned(),
+        status: status.to_owned(),
         replaced_leaves: inp.install.replaced_leaves.clone(),
         database_custody_written: true,
         reason: Some(err.reason.clone()),
     };
-    if publish_phase_journal(report_dir, &incomplete, &env.expected_uids).is_err() {
+    if publish_phase_journal(report_dir, &failed, &env.expected_uids).is_err() {
         return DeployError::unknown(format!(
             "terminal_journal_incomplete_disposition_unresolved:{}",
             err.reason
@@ -236,32 +242,62 @@ fn record_incomplete_before_terminal(
     err
 }
 
+fn run_final_pre_terminal_checks(
+    env: &DeployEnv,
+    inp: &BindingInputs<'_>,
+    budget: OperationBudget,
+) -> DRes<()> {
+    verify_active_manifest_unchanged(env, inp.prev_manifest, DeployStatus::Incomplete)?;
+    validate_window_bounds(
+        inp.intent.valid_from_ms,
+        inp.intent.valid_until_ms,
+        pre_commit_now_ms(env)?,
+    )
+    .map_err(|_| DeployError::blocked("validity_window_expired_before_commit"))?;
+    budget.check_remaining()
+}
+
 fn publish_receipt_then_verify_then_terminal(
     env: &DeployEnv,
     report_dir: &OwnedFd,
     inp: &BindingInputs<'_>,
     receipt: &PreparationReceipt,
+    budget: OperationBudget,
 ) -> DRes<()> {
-    write_root_json_exclusive(
+    if let Err(err) = budget.check_remaining() {
+        return Err(record_failure_before_terminal(
+            env,
+            report_dir,
+            inp,
+            "binding_deadline_expired",
+            err,
+        ));
+    }
+    if let Err(err) = write_root_json_exclusive(
         report_dir,
         "preparation-receipt.json",
         receipt,
         0o400,
         &env.expected_uids,
-    )?;
-    sync_report_dirs(env, report_dir)?;
-    let final_checks =
-        verify_active_manifest_unchanged(env, inp.prev_manifest, DeployStatus::Incomplete)
-            .and_then(|()| {
-                validate_window_bounds(
-                    inp.intent.valid_from_ms,
-                    inp.intent.valid_until_ms,
-                    pre_commit_now_ms(env)?,
-                )
-                .map_err(|_| DeployError::blocked("validity_window_expired_before_commit"))
-            });
-    if let Err(err) = final_checks {
-        return Err(record_incomplete_before_terminal(env, report_dir, inp, err));
+    )
+    .and_then(|_| sync_report_dirs(env, report_dir))
+    {
+        return Err(record_failure_before_terminal(
+            env,
+            report_dir,
+            inp,
+            "receipt_write_failed",
+            err,
+        ));
+    }
+    if let Err(err) = run_final_pre_terminal_checks(env, inp, budget) {
+        return Err(record_failure_before_terminal(
+            env,
+            report_dir,
+            inp,
+            "receipt_written_unsealed",
+            err,
+        ));
     }
     let terminal_journal = PhaseJournal {
         qualification_ref: inp.intent.qualification_ref.clone(),
@@ -307,9 +343,31 @@ pub(super) fn finalize_unapplied_binding(
     budget: OperationBudget,
 ) -> DRes<PreparationReceipt> {
     let probed_roles =
-        verify_catalog_and_logins(env, inp.custody, DeployStatus::Incomplete, budget)?;
-    let (cand_manifest_sha, cand_sql_sha) = write_candidate_artifacts(env, report_dir, inp)?;
+        match verify_catalog_and_logins(env, inp.custody, DeployStatus::Incomplete, budget) {
+            Ok(roles) => roles,
+            Err(err) => {
+                return Err(record_failure_before_terminal(
+                    env,
+                    report_dir,
+                    inp,
+                    "binding_probe_failed",
+                    err,
+                ));
+            }
+        };
+    let (cand_manifest_sha, cand_sql_sha) = match write_candidate_artifacts(env, report_dir, inp) {
+        Ok(shas) => shas,
+        Err(err) => {
+            return Err(record_failure_before_terminal(
+                env,
+                report_dir,
+                inp,
+                "candidate_artifacts_failed",
+                err,
+            ));
+        }
+    };
     let receipt = build_receipt(inp, probed_roles, cand_manifest_sha, cand_sql_sha);
-    publish_receipt_then_verify_then_terminal(env, report_dir, inp, &receipt)?;
+    publish_receipt_then_verify_then_terminal(env, report_dir, inp, &receipt, budget)?;
     Ok(receipt)
 }
