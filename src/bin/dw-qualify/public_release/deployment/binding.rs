@@ -311,7 +311,9 @@ pub(super) fn publish_receipt_then_verify_then_terminal(
         DeployError::unknown(format!("terminal_phase_journal_unresolved:{}", e.reason))
     })?;
     #[cfg(test)]
-    super::test_hooks::run_terminal_hook(budget);
+    if let Some(hook) = super::test_hooks::take_terminal_hook() {
+        hook(budget);
+    }
     sync_report_dirs(env, report_dir)?;
     budget.check_remaining().map_err(|err| {
         record_failure_before_terminal(env, report_dir, inp, "receipt_written_unsealed", err)

@@ -109,11 +109,8 @@ mod test_hooks {
     pub(super) fn set_terminal_hook(cb: Option<TerminalHook>) {
         STATE.with(|s| s.borrow_mut().terminal = cb);
     }
-    pub(super) fn run_terminal_hook(budget: super::process::OperationBudget) {
-        let cb = STATE.with(|s| s.borrow_mut().terminal.take());
-        if let Some(f) = cb {
-            f(budget);
-        }
+    pub(super) fn take_terminal_hook() -> Option<TerminalHook> {
+        STATE.with(|s| s.borrow_mut().terminal.take())
     }
     pub(super) fn register_lost_ack_hook(stage: &str, cb: Box<dyn FnOnce()>) -> u64 {
         STATE.with(|s| {

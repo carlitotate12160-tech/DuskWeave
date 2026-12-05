@@ -172,7 +172,7 @@ proofs, the native Oracle `operator-tooling` gate, exact-head CI and external
 delivery review for [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180).
 Subsequent assigned work covers remaining necessary release-tooling
 prerequisites (including provider-key file
-loading where required by the selected release), and execute native
+loading where required by the selected release), followed by native
 host/root/network qualification on the prepared public release before any
 separately authorized first target/provider pilot using fresh owner-admitted
 DNS, actual Pro-v2, consent, disclosure, and finite budget. Same-run public DNS
