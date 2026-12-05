@@ -1,5 +1,6 @@
 //! Absolute CommandWindow deadlines, late EOF/exit, reserve clamping, and subsecond psql proofs.
 
+use super::super::super::descriptor::sha256_hex;
 use super::super::input::{DeployStatus, system_now_ms};
 use super::super::prepare::run_prepare_with_budget;
 use super::super::process::{
@@ -9,13 +10,152 @@ use super::super::process::{
 use super::super::process_io::SubprocessOut;
 use super::super::reconcile::run_reconcile_with_budget;
 use super::super::run_prepare;
+use super::super::test_hooks;
 use super::deployment_fixture::TestWorkspace;
+use super::deployment_harness::canonical_test_name;
 use super::deployment_harness::run_as_root_with_witness;
+use super::deployment_reconcile_fixture::{
+    ExpectedReconcileOutcome, ReconcileCtx, maybe_run_reconcile_child, run_fresh_reconcile,
+};
 use super::deployment_resources::OwnedTempDir;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+struct TerminalHookGuard;
+
+impl Drop for TerminalHookGuard {
+    fn drop(&mut self) {
+        test_hooks::set_terminal_hook(None);
+    }
+}
+
+fn snapshot_workspace(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(snapshot_workspace(&path));
+        } else {
+            files.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    files
+}
+
+#[test]
+fn late_terminal_publication_is_unknown_and_fresh_reconcile_refuses() {
+    let name = "late_terminal_publication_is_unknown_and_fresh_reconcile_refuses";
+    let exact = canonical_test_name(module_path!(), name);
+    if maybe_run_reconcile_child(&exact) {
+        return;
+    }
+    run_as_root_with_witness(module_path!(), name, || {
+        let control = TestWorkspace::create("term_control", true, true);
+        let env = control.deploy_env(false);
+        let arg_s = control.prepare_arg_strings(system_now_ms().unwrap());
+        let args: Vec<&str> = arg_s.iter().map(String::as_str).collect();
+        let start = Instant::now();
+        let prep = run_prepare(&args, &env).expect("clean prepare control");
+        let normal = start.elapsed();
+        let ctx = ReconcileCtx::from_workspace(&control, &env, prep.intent_sha256);
+        run_fresh_reconcile(
+            module_path!(),
+            name,
+            "terminal_control",
+            &ctx,
+            ExpectedReconcileOutcome::ConsistentUnapplied,
+        );
+        drop(control);
+
+        let ws = TestWorkspace::create("term_late", true, true);
+        let env = ws.deploy_env(false);
+        let arg_s = ws.prepare_arg_strings(system_now_ms().unwrap());
+        let args: Vec<&str> = arg_s.iter().map(String::as_str).collect();
+        let active = fs::read(&ws.active_manifest).ok();
+        let total = (normal * 2 + Duration::from_secs(10)).max(Duration::from_secs(20));
+        assert!(
+            total <= Duration::from_secs(90),
+            "prepare latency exceeds bounded test headroom"
+        );
+        eprintln!(
+            "terminal_normal_ms={} original_budget_ms={}",
+            normal.as_millis(),
+            total.as_millis()
+        );
+        let witness = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let captured = witness.clone();
+        let custody_path = ws.config_root.join("owner-custody.json");
+        let journal_path = ws.report_root.join("phase-journal.json");
+        let _hook_guard = TerminalHookGuard;
+        test_hooks::set_terminal_hook(Some(Box::new(move |original| {
+            original
+                .check_remaining()
+                .expect("original budget live at terminal publication");
+            let journal: serde_json::Value =
+                serde_json::from_slice(&fs::read(journal_path).unwrap()).unwrap();
+            assert_eq!(journal["status"], "PREPARED_UNAPPLIED");
+            *captured.borrow_mut() = Some(fs::read(custody_path).unwrap());
+            std::thread::sleep(total);
+            assert_eq!(
+                original.check_remaining().unwrap_err().reason,
+                "operation_deadline_exceeded"
+            );
+        })));
+        let budget =
+            OperationBudget::with_caps(total, Duration::from_secs(10), Duration::from_millis(500));
+        let err = run_prepare_with_budget(&args, &env, budget)
+            .expect_err("late terminal success must be rejected");
+        assert_eq!(
+            (err.status, err.reason.as_str()),
+            (DeployStatus::Unknown, "operation_deadline_exceeded")
+        );
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(ws.report_root.join("phase-journal.json")).unwrap())
+                .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(ws.report_root.join("preparation-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(journal["status"], "UNKNOWN");
+        assert_eq!(journal["reason"], "operation_deadline_exceeded");
+        assert_eq!(journal["qualification_ref"], receipt["qualification_ref"]);
+        assert_eq!(journal["replaced_leaves"], receipt["replaced_leaves"]);
+        assert_eq!(journal["database_custody_written"], true);
+        assert_eq!(receipt["current_qualified"], false);
+        assert_eq!(receipt["applied_manifest"], false);
+        assert_eq!(receipt["applied_sql_row"], false);
+        assert_eq!(
+            fs::read(ws.config_root.join("owner-custody.json")).unwrap(),
+            witness.borrow().as_ref().unwrap().as_slice()
+        );
+        assert_eq!(fs::read(&ws.active_manifest).ok(), active);
+        assert!(ws.report_root.join("candidate-manifest.json").is_file());
+        assert!(ws.report_root.join("candidate-sql-row.json").is_file());
+        let intent_sha =
+            sha256_hex(&fs::read(ws.report_root.join("preparation-intent.json")).unwrap());
+        let ctx = ReconcileCtx::from_workspace(&ws, &env, intent_sha);
+        let before = snapshot_workspace(&ws.root);
+        run_fresh_reconcile(
+            module_path!(),
+            name,
+            "late_terminal",
+            &ctx,
+            ExpectedReconcileOutcome::Error {
+                status: DeployStatus::Refused,
+                reason: "reconcile_terminal_journal_invalid",
+            },
+        );
+        assert_eq!(
+            snapshot_workspace(&ws.root),
+            before,
+            "refused reconcile writes nothing"
+        );
+    });
+}
 
 fn assert_pid_terminated(pid_file: &std::path::Path) {
     let raw = fs::read_to_string(pid_file).expect("descendant pid file must exist");

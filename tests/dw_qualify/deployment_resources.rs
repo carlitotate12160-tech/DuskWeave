@@ -1,7 +1,10 @@
 //! Exclusive fixture temp roots, owned OCI images, and PG receipt ledger registration.
 
+#[path = "deployment_resources/acquisition_guard.rs"]
+mod acquisition_guard;
 #[path = "deployment_resources/pg.rs"]
 mod pg;
+pub(super) use acquisition_guard::run_unknown_fault_case;
 
 use super::super::input::os_random_hex;
 pub(super) use pg::{

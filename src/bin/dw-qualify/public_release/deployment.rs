@@ -38,6 +38,8 @@ mod test_hooks {
 
     pub(super) type AfterVerifyPkgHook = Box<dyn FnOnce(&std::path::Path)>;
     pub(super) type ContainerCreatedHook = Box<dyn FnMut(&str, &str, &str)>;
+    pub(super) type TerminalHook = Box<dyn FnOnce(super::process::OperationBudget)>;
+    type LostAckHook = (u64, Option<Box<dyn FnOnce()>>);
 
     #[derive(Clone)]
     pub(super) enum AcquisitionEvent {
@@ -63,6 +65,9 @@ mod test_hooks {
         pub unknown_fail_stages: BTreeSet<String>,
         pub after_verify_pkg: Option<AfterVerifyPkgHook>,
         pub container_created: Option<ContainerCreatedHook>,
+        pub terminal: Option<TerminalHook>,
+        role_ack: Option<LostAckHook>,
+        db_ack: Option<LostAckHook>,
         pub next_observer_id: u64,
         pub acq_observers: Vec<ScopedAcqObserver>,
     }
@@ -100,6 +105,66 @@ mod test_hooks {
     }
     pub(super) fn set_container_created_hook(cb: Option<ContainerCreatedHook>) {
         STATE.with(|s| s.borrow_mut().container_created = cb);
+    }
+    pub(super) fn set_terminal_hook(cb: Option<TerminalHook>) {
+        STATE.with(|s| s.borrow_mut().terminal = cb);
+    }
+    pub(super) fn run_terminal_hook(budget: super::process::OperationBudget) {
+        let cb = STATE.with(|s| s.borrow_mut().terminal.take());
+        if let Some(f) = cb {
+            f(budget);
+        }
+    }
+    pub(super) fn register_lost_ack_hook(stage: &str, cb: Box<dyn FnOnce()>) -> u64 {
+        STATE.with(|s| {
+            let mut b = s.borrow_mut();
+            assert!(!b.unknown_fail_stages.contains(stage));
+            b.next_observer_id = b.next_observer_id.wrapping_add(1).max(1);
+            let id = b.next_observer_id;
+            let slot = match stage {
+                "after_role_tx_before_ack" => &mut b.role_ack,
+                "after_db_create_before_observe" => &mut b.db_ack,
+                _ => panic!("unsupported lost-ACK boundary"),
+            };
+            assert!(slot.is_none(), "lost-ACK hook already registered");
+            *slot = Some((id, Some(cb)));
+            b.unknown_fail_stages.insert(stage.to_owned());
+            id
+        })
+    }
+    pub(super) fn unregister_lost_ack_hook(id: u64) {
+        STATE.with(|s| {
+            let mut b = s.borrow_mut();
+            let Hooks {
+                role_ack,
+                db_ack,
+                unknown_fail_stages,
+                ..
+            } = &mut *b;
+            for (slot, stage) in [
+                (role_ack, "after_role_tx_before_ack"),
+                (db_ack, "after_db_create_before_observe"),
+            ] {
+                if slot.as_ref().is_some_and(|(current, _)| *current == id) {
+                    *slot = None;
+                    unknown_fail_stages.remove(stage);
+                }
+            }
+        });
+    }
+    fn run_lost_ack_hook(stage: &str) {
+        let cb = STATE.with(|s| {
+            let mut b = s.borrow_mut();
+            let slot = match stage {
+                "after_role_tx_before_ack" => &mut b.role_ack,
+                "after_db_create_before_observe" => &mut b.db_ack,
+                _ => return None,
+            };
+            slot.as_mut().and_then(|(_, cb)| cb.take())
+        });
+        if let Some(f) = cb {
+            f();
+        }
     }
     pub(super) fn notify_container_created(op_ref: &str, cname: &str, cid: &str) {
         let cb = STATE.with(|s| s.borrow_mut().container_created.take());
@@ -172,6 +237,7 @@ mod test_hooks {
     pub(super) fn check_unknown_fail(stage: &str) -> DRes<()> {
         let hit = STATE.with(|s| s.borrow().unknown_fail_stages.contains(stage));
         if hit {
+            run_lost_ack_hook(stage);
             Err(DeployError::unknown(format!("injected_fault:{stage}")))
         } else {
             Ok(())

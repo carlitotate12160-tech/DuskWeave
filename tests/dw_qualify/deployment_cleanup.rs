@@ -12,11 +12,10 @@ use super::super::{run_prepare, test_hooks};
 use super::deployment_fixture::TestWorkspace;
 use super::deployment_harness::run_as_root_with_witness;
 use super::deployment_resources::{
-    OwnedRoleRecord, PgFixtureLedger, attach_pg_observer, run_psql_admin_strict,
+    OwnedPgFixture, OwnedRoleRecord, PgFixtureLedger, attach_pg_observer, run_psql_admin_strict,
+    run_unknown_fault_case,
 };
-use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 struct SentinelSet {
@@ -154,8 +153,11 @@ fn cleanup_preserves_preexisting_exact_name_sentinels_under_refused_or_faulted_s
         module_path!(),
         "cleanup_preserves_preexisting_exact_name_sentinels_under_refused_or_faulted_setup",
         || {
-            let ws = TestWorkspace::create("col_sent", true, true);
+            let mut ws = TestWorkspace::create("col_sent", true, true);
             let pg_ctr = ws.pg_container.clone().unwrap();
+            let original_env = ws.deploy_env(false);
+            fs::create_dir_all(original_env.lock_path.parent().unwrap()).unwrap();
+            let groups = assert_successful_setup_control(&ws, "abcd");
             let mut sentinels = create_sentinel_set(&pg_ctr);
             let dsn = format!(
                 "postgres://{}:{}@127.0.0.1:5432/{}",
@@ -171,6 +173,13 @@ fn cleanup_preserves_preexisting_exact_name_sentinels_under_refused_or_faulted_s
             let mut env = ws.deploy_env(false);
             env.database = sentinels.db_name.clone();
             env.role_prefix = sentinels.role_prefix.clone();
+            ws.pg_ledger = Some(OwnedPgFixture::attach(
+                &pg_ctr,
+                &env.database,
+                &env.role_prefix,
+            ));
+            let observed = ws.pg_ledger.as_ref().unwrap().ledger.clone();
+            assert_observer_scope(&env);
             let arg_s = ws.prepare_arg_strings(system_now_ms().unwrap());
             let args: Vec<&str> = arg_s.iter().map(String::as_str).collect();
             let ref_err = run_prepare(&args, &env).unwrap_err();
@@ -179,15 +188,12 @@ fn cleanup_preserves_preexisting_exact_name_sentinels_under_refused_or_faulted_s
 
             let doc =
                 build_custody_doc("11111111-1111-4111-8111-111111111111", &env, "abcd").unwrap();
-            fs::create_dir_all(&ws.config_root).unwrap();
-            let custody_path = ws.config_root.join("owner-custody.json");
-            fs::write(&custody_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
-            fs::set_permissions(&custody_path, fs::Permissions::from_mode(0o400)).unwrap();
-            fs::create_dir_all(env.lock_path.parent().unwrap()).unwrap();
-            let col_err =
-                create_roles_and_closed_db(&env, &doc, &BTreeSet::new(), OperationBudget::new())
-                    .unwrap_err();
+            let col_err = create_roles_and_closed_db(&env, &doc, &groups, OperationBudget::new())
+                .unwrap_err();
             assert_eq!(col_err.status, DeployStatus::Unknown);
+            assert_eq!(col_err.reason, "pg_role_tx_failed:psql_script_error");
+            assert!(observed.lock().unwrap().recorded_roles().is_empty());
+            assert!(observed.lock().unwrap().recorded_dbs().is_empty());
 
             drop(ws);
             assert_sentinels_intact(&pg_ctr, &sentinels, &mut client, session_pid);
@@ -317,11 +323,37 @@ fn acquisition_validation_rejects_uncommitted_partial_wildcard_duplicate_and_own
     assert!(ledger_a.lock().unwrap().has_unknown_retained());
 }
 
+fn assert_observer_scope(env: &super::super::input::DeployEnv) {
+    assert!(test_hooks::STATE.with(|s| {
+        s.borrow()
+            .acq_observers
+            .iter()
+            .any(|o| o.database == env.database && o.role_prefix == env.role_prefix)
+    }));
+}
+
+fn assert_successful_setup_control(
+    ws: &TestWorkspace,
+    suffix: &str,
+) -> std::collections::BTreeSet<String> {
+    let env = ws.deploy_env(false);
+    let groups = check_pg_preconditions(&env, suffix, OperationBudget::new()).unwrap();
+    assert_observer_scope(&env);
+    let doc = build_custody_doc("33333333-3333-4333-8333-333333333333", &env, "c011").unwrap();
+    create_roles_and_closed_db(&env, &doc, &groups, OperationBudget::new()).unwrap();
+    let ledger = ws.pg_ledger.as_ref().unwrap().ledger.clone();
+    assert_eq!(ledger.lock().unwrap().recorded_roles().len(), 7);
+    assert_eq!(ledger.lock().unwrap().recorded_dbs().len(), 1);
+    ledger.lock().unwrap().cleanup_all();
+    assert!(!ledger.lock().unwrap().has_unknown_retained());
+    check_pg_preconditions(&env, suffix, OperationBudget::new()).unwrap()
+}
+
 fn check_rolled_back_role_collision(pg_ctr: &str) {
     let mut ws = TestWorkspace::create("rb_col", false, true);
     let env = ws.deploy_env(false);
     fs::create_dir_all(env.lock_path.parent().unwrap()).unwrap();
-    let existing_groups = check_pg_preconditions(&env, "dead", OperationBudget::new()).unwrap();
+    let existing_groups = assert_successful_setup_control(&ws, "dead");
     let mut ext_ledger = PgFixtureLedger::new(pg_ctr.to_owned());
     let doc = build_custody_doc("44444444-4444-4444-8444-444444444444", &env, "dead").unwrap();
     let pre = ext_ledger
@@ -330,37 +362,17 @@ fn check_rolled_back_role_collision(pg_ctr: &str) {
     let err = create_roles_and_closed_db(&env, &doc, &existing_groups, OperationBudget::new())
         .unwrap_err();
     assert_eq!(err.status, DeployStatus::Unknown);
+    assert_eq!(err.reason, "pg_role_tx_failed:psql_script_error");
     let ledger_arc = ws.pg_ledger.as_ref().unwrap().ledger.clone();
     assert!(ledger_arc.lock().unwrap().recorded_roles().is_empty());
+    assert!(ledger_arc.lock().unwrap().recorded_dbs().is_empty());
+    assert_eq!(run_psql_admin_strict(pg_ctr, "postgres", &format!(
+        "SELECT oid::text || '|' || shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = '{}';", pre.name)).unwrap(), format!("{}|{}", pre.oid, pre.marker));
     ws.pg_ledger.take();
     assert_eq!(pg_role_count(pg_ctr, &env.role_prefix), "1");
     assert!(pre.oid > 0);
     ext_ledger.cleanup_all();
     assert_eq!(pg_role_count(pg_ctr, &env.role_prefix), "0");
-}
-
-fn run_unknown_fault_case(
-    tag: &str,
-    suffix: &str,
-    stage: &str,
-) -> (TestWorkspace, OwnerCustodyDoc) {
-    let ws = TestWorkspace::create(tag, false, true);
-    let env = ws.deploy_env(false);
-    fs::create_dir_all(env.lock_path.parent().unwrap()).unwrap();
-    let existing_groups = check_pg_preconditions(&env, suffix, OperationBudget::new()).unwrap();
-    let doc = build_custody_doc("22222222-2222-4222-8222-222222222222", &env, suffix).unwrap();
-    test_hooks::set_unknown_fail_stage(Some(stage.to_owned()));
-    let err = create_roles_and_closed_db(&env, &doc, &existing_groups, OperationBudget::new())
-        .unwrap_err();
-    test_hooks::set_unknown_fail_stage(None);
-    assert_eq!(
-        (err.status, err.reason.as_str()),
-        (
-            DeployStatus::Unknown,
-            format!("injected_fault:{stage}").as_str()
-        )
-    );
-    (ws, doc)
 }
 
 #[test]
@@ -415,22 +427,19 @@ fn cleanup_handles_partial_setup_lost_ack_and_identity_mismatch_fail_closed() {
             }
 
             {
-                let (mut ws, doc) =
+                let (mut ws, doc, mut independent) =
                     run_unknown_fault_case("lost_r", "cafe", "after_role_tx_before_ack");
                 let ledger_arc = ws.pg_ledger.as_ref().unwrap().ledger.clone();
                 assert!(ledger_arc.lock().unwrap().recorded_roles().is_empty());
                 ws.pg_ledger.take();
                 assert_eq!(pg_role_count(&ctr, &doc.role_prefix), "7");
-                let mut drop_sql = format!("DROP ROLE {};", doc.admin_role);
-                for spec in &CANONICAL_ROLE_SPECS {
-                    drop_sql.push_str(&format!(" DROP ROLE {};", doc.logins[spec.key].role));
-                }
-                run_psql_admin_strict(&ctr, "postgres", &drop_sql).unwrap();
+                independent.cleanup();
+                assert!(!independent.has_unknown_retained());
                 assert_eq!(pg_role_count(&ctr, &doc.role_prefix), "0");
             }
 
             {
-                let (mut ws, doc) =
+                let (mut ws, doc, mut independent) =
                     run_unknown_fault_case("lost_d", "babe", "after_db_create_before_observe");
                 let ledger_arc = ws.pg_ledger.as_ref().unwrap().ledger.clone();
                 assert_eq!(ledger_arc.lock().unwrap().recorded_roles().len(), 7);
@@ -447,15 +456,16 @@ fn cleanup_handles_partial_setup_lost_ack_and_identity_mismatch_fail_closed() {
                         .iter()
                         .any(|s| s.contains(&doc.admin_role) && s.contains("drop_failed"))
                 );
-                run_psql_admin_strict(
-                    &ctr,
-                    "postgres",
-                    &format!(
-                        "DROP DATABASE {}; DROP ROLE {};",
-                        doc.database, doc.admin_role
-                    ),
-                )
-                .unwrap();
+                independent.cleanup();
+                assert!(!independent.has_unknown_retained());
+                ledger_arc
+                    .lock()
+                    .unwrap()
+                    .retry_unresolved_cleanup()
+                    .unwrap();
+                assert!(!ledger_arc.lock().unwrap().has_unknown_retained());
+                assert_eq!(pg_db_count(&ctr, &doc.database), "0");
+                assert_eq!(pg_role_count(&ctr, &doc.role_prefix), "0");
             }
 
             {

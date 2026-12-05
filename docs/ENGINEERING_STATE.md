@@ -106,11 +106,11 @@ document or owner direction is proposed, not accepted.
 ## 6. Current slices and next action
 
 **Active work:** [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
-(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`, active effect-custody and deadline
-increment `DW-PR180-EFFECT-CUSTODY-DEADLINE-INCREMENT-R1` rebuilding after
-`DW-PR180-ROOT-CAUSE-IDENTITY-INCREMENT-R1`; native Oracle `operator-tooling`
-gate required and four deferred fixture-proof findings B4/B16/B18/B21 remain
-open) extends opt-in
+(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`, active correction
+`DW-PR180-TERMINAL-FIXTURE-CLOSURE-R1` over the retained identity/effect
+increments; terminal deadline rejection and fixture-proof findings
+B4/B16/B18/B21 require candidate-bound validation and external delivery review)
+extends opt-in
 `dw-qualify public-release` (`--features operator-tooling`, Linux) with
 `prepare-deployment` (`PREPARED_UNAPPLIED`) and fresh-process read-only
 `reconcile-deployment` (`CONSISTENT_UNAPPLIED`) over the
@@ -167,11 +167,11 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Complete the native Oracle `operator-tooling` test gate,
-delivery review, and exact-head CI for
-[PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180), resolve
-the four deferred fixture-proof findings (`B4`, `B16`, `B18`, `B21`) and only
-remaining necessary release-tooling prerequisites (including provider-key file
+**Next product action:** Complete terminal-deadline and independent fixture-custody
+proofs, the native Oracle `operator-tooling` gate, exact-head CI and external
+delivery review for [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180).
+Subsequent assigned work covers remaining necessary release-tooling
+prerequisites (including provider-key file
 loading where required by the selected release), and execute native
 host/root/network qualification on the prepared public release before any
 separately authorized first target/provider pilot using fresh owner-admitted

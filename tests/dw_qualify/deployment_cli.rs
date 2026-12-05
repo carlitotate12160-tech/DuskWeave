@@ -105,11 +105,12 @@ fn cli_prepare_refuses_sensitive_env_without_echo() {
     let args = valid_prepare_base_args();
     let secret = "sentinel_db_value_999";
     let (code, stdout, stderr) = run_bin(&args, &[("DW_DATABASE_URL", secret)]);
-    assert_ne!(code, Some(0));
+    assert_eq!(code, Some(2));
     assert!(!stdout.contains(secret));
     assert!(!stderr.contains(secret));
-    let (status, _) = parse_status_reason(&stdout);
+    let (status, reason) = parse_status_reason(&stdout);
     assert_eq!(status, "REFUSED");
+    assert_eq!(reason, "forbidden_env_variable:DW_DATABASE_URL");
 }
 
 #[test]

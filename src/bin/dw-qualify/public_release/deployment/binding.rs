@@ -310,7 +310,12 @@ pub(super) fn publish_receipt_then_verify_then_terminal(
     publish_phase_journal(report_dir, &terminal_journal, &env.expected_uids).map_err(|e| {
         DeployError::unknown(format!("terminal_phase_journal_unresolved:{}", e.reason))
     })?;
-    sync_report_dirs(env, report_dir)
+    #[cfg(test)]
+    super::test_hooks::run_terminal_hook(budget);
+    sync_report_dirs(env, report_dir)?;
+    budget.check_remaining().map_err(|err| {
+        record_failure_before_terminal(env, report_dir, inp, "receipt_written_unsealed", err)
+    })
 }
 
 pub(super) fn write_candidate_artifacts(
