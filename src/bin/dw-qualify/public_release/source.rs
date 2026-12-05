@@ -1,6 +1,9 @@
 //! Bounded Git provenance, unchanged-baseline enforcement, and narrow `.cargo` custody.
 
+mod driver;
 mod process;
+
+pub(super) use driver::{OperatorPins, verify_operator_source};
 
 use super::custody::{CustodyCtx, open_dir_nofollow, open_sub_dir_in, read_protected_file_bytes};
 use super::descriptor::{

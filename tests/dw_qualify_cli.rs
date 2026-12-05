@@ -5,6 +5,10 @@
 #[path = "dw_qualify/public_release_cli.rs"]
 mod public_release_cli;
 
+#[cfg(target_os = "linux")]
+#[path = "dw_qualify/deployment_cli.rs"]
+mod deployment_cli;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
