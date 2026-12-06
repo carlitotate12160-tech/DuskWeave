@@ -48,8 +48,10 @@ historical `DEEPSEEK_API_KEY` environment use:
   component), regular file, `nlink == 1`, owner `root` or effective process UID,
   exact mode `0400` or `0600`, raw content `<= 4096` bytes including at most one
   trailing LF or CRLF, and one non-empty UTF-8 token with no remaining
-  whitespace or control characters (no dotenv or shell syntax). Non-Linux file
-  selection refuses safely as `live_key_invalid`.
+  whitespace or control characters. The file is read as a literal token;
+  dotenv assignments and shell expressions are neither parsed nor evaluated.
+  Store only the raw API key. A `DEEPSEEK_API_KEY=` prefix would become part of
+  the token. Non-Linux file selection refuses safely as `live_key_invalid`.
 - **Conflict and refusal**: when `DEEPSEEK_API_KEY_FILE` is set, `DEEPSEEK_API_KEY`
   must be absent (including an empty raw variable). Dual-source SDK launch
   refuses (`live_key_invalid`) without spawning a child, and an empty, missing,
