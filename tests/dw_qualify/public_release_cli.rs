@@ -167,8 +167,8 @@ fn populate_valid_bundle(pkg: &Path) -> BundleFixture {
         "purpose": "LIVE",
         "run_profile": "autonomous-https-genai-live-v1",
         "platform": "linux/arm64",
-        "release_baseline_commit": "fda3c043ef5a4988f8cb94f5be760d01a6a58d39",
-        "release_baseline_tree": "163c1bb855594cd551fe17e7e13a2c1c0c5f14e9",
+        "release_baseline_commit": "3da64de9df947ba5dbc4486dc51408b4939b5b93",
+        "release_baseline_tree": "65be81af04354a5d443997ffacbb8d43b7a96355",
         "build_source_commit": commit,
         "build_source_tree": tree,
         "driver_commit": commit,
@@ -336,6 +336,32 @@ fn cli_public_release_verify_accepts_valid_bundle_and_refuses_tamper_or_syntheti
     let out_bad = verify_bundle_cmd(&pkg, &f);
     assert_eq!(out_bad.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out_bad.stdout).contains("\"status\":\"REFUSED\""));
+}
+
+#[test]
+fn cli_public_release_verify_refuses_old_baseline_with_matching_hash() {
+    let root = ProtectedCliRoot::new("old-base");
+    let pkg = root.0.join("bundle");
+    let mut f = populate_valid_bundle(&pkg);
+    let desc_path = pkg.join("release-descriptor.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&desc_path).unwrap()).unwrap();
+    raw["release_baseline_commit"] = serde_json::json!("fda3c043ef5a4988f8cb94f5be760d01a6a58d39");
+    raw["release_baseline_tree"] = serde_json::json!("163c1bb855594cd551fe17e7e13a2c1c0c5f14e9");
+    let mut new_bytes = serde_json::to_vec_pretty(&raw).unwrap();
+    new_bytes.push(b'\n');
+    f.desc_sha = sha256_lower(&new_bytes);
+    fs::set_permissions(&desc_path, fs::Permissions::from_mode(0o644)).unwrap();
+    write_mode(&desc_path, &new_bytes, 0o444);
+
+    let out = verify_bundle_cmd(&pkg, &f);
+    assert_eq!(out.status.code(), Some(1));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("\"status\":\"REFUSED\"")
+            && s.contains("\"reason\":\"descriptor_baseline_refused\""),
+        "{s}"
+    );
 }
 
 #[test]
