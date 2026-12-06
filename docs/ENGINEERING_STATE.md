@@ -107,9 +107,12 @@ document or owner direction is proposed, not accepted.
 
 **Active work:** [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
 (`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`, active correction
-`DW-PR180-TERMINAL-FIXTURE-CLOSURE-R1` over the retained identity/effect
-increments; terminal deadline rejection and fixture-proof findings
-B4/B16/B18/B21 require candidate-bound validation and external delivery review)
+`DW-PR180-TERMINAL-SYNC-FAILURE-R1` over the retained `f11c90b`
+terminal-deadline and fixture-custody increments; unified terminal-tail
+`UNKNOWN` disposition for journal post-rename fsync and final report-sync
+errors, failed-failure-publication `UNKNOWN` handling, and external delivery
+review plus disposition of the two CodeRabbit fixture-concurrency threads remain
+required before merge)
 extends opt-in
 `dw-qualify public-release` (`--features operator-tooling`, Linux) with
 `prepare-deployment` (`PREPARED_UNAPPLIED`) and fresh-process read-only
@@ -167,9 +170,10 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Complete terminal-deadline and independent fixture-custody
-proofs, the native Oracle `operator-tooling` gate, exact-head CI and external
-delivery review for [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180).
+**Next product action:** Complete the terminal-sync correction verification, the
+native Oracle `operator-tooling` gate, exact-head CI, external delivery review,
+and disposition of the two fixture-concurrency threads for
+[PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180).
 Subsequent assigned work covers remaining necessary release-tooling
 prerequisites (including provider-key file
 loading where required by the selected release), followed by native

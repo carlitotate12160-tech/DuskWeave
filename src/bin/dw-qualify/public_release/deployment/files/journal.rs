@@ -19,6 +19,12 @@ pub(in super::super) struct PhaseJournal {
     pub reason: Option<String>,
 }
 
+fn is_terminal_success_journal(journal: &PhaseJournal) -> bool {
+    journal.phase == "prepared_unapplied"
+        && journal.status == "PREPARED_UNAPPLIED"
+        && journal.reason.is_none()
+}
+
 fn check_journal_test_fault(journal: &PhaseJournal) -> DRes<()> {
     if journal.phase == "prepared_unapplied" {
         super::super::check_test_fail("publish_terminal_journal")
@@ -41,7 +47,7 @@ fn dispose_acquired_stage_or_unresolved(
     primary_err
 }
 
-fn commit_journal_stage(report_dir: &OwnedFd, tmp: &str) -> DRes<()> {
+fn commit_journal_stage(report_dir: &OwnedFd, tmp: &str, terminal_success: bool) -> DRes<()> {
     let rename_err =
         super::super::check_test_unknown("phase_journal_rename_fault").and_then(|()| {
             renameat(
@@ -60,6 +66,9 @@ fn commit_journal_stage(report_dir: &OwnedFd, tmp: &str) -> DRes<()> {
             base_err,
             "phase_journal_rename_and_disposal_unresolved",
         ));
+    }
+    if terminal_success {
+        super::super::check_test_unknown("terminal_journal_post_rename_sync_fault")?;
     }
     fsync(report_dir).map_err(|_| DeployError::unknown("phase_journal_dir_fsync_failed"))
 }
@@ -100,7 +109,7 @@ fn publish_phase_journal_at_leaf(
             "phase_journal_stage_disposal_unresolved",
         ));
     }
-    commit_journal_stage(report_dir, stage_leaf)
+    commit_journal_stage(report_dir, stage_leaf, is_terminal_success_journal(journal))
 }
 
 pub(in super::super) fn publish_phase_journal(

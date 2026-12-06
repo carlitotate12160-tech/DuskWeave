@@ -307,17 +307,22 @@ pub(super) fn publish_receipt_then_verify_then_terminal(
         database_custody_written: true,
         reason: None,
     };
-    publish_phase_journal(report_dir, &terminal_journal, &env.expected_uids).map_err(|e| {
-        DeployError::unknown(format!("terminal_phase_journal_unresolved:{}", e.reason))
-    })?;
-    #[cfg(test)]
-    if let Some(hook) = super::test_hooks::take_terminal_hook() {
-        hook(budget);
-    }
-    sync_report_dirs(env, report_dir)?;
-    budget.check_remaining().map_err(|err| {
-        record_failure_before_terminal(env, report_dir, inp, "receipt_written_unsealed", err)
-    })
+    publish_phase_journal(report_dir, &terminal_journal, &env.expected_uids)
+        .map_err(|e| {
+            DeployError::unknown(format!("terminal_phase_journal_unresolved:{}", e.reason))
+        })
+        .and_then(|()| {
+            #[cfg(test)]
+            if let Some(hook) = super::test_hooks::take_terminal_hook() {
+                hook(budget);
+            }
+            super::check_test_unknown("terminal_report_sync_fault")
+        })
+        .and_then(|()| sync_report_dirs(env, report_dir))
+        .and_then(|()| budget.check_remaining())
+        .map_err(|err| {
+            record_failure_before_terminal(env, report_dir, inp, "receipt_written_unsealed", err)
+        })
 }
 
 pub(super) fn write_candidate_artifacts(
