@@ -105,7 +105,35 @@ document or owner direction is proposed, not accepted.
 
 ## 6. Current slices and next action
 
-**Active work:** [PR #163](https://github.com/carlitotate12160-tech/DuskWeave/pull/163) merged after R4 native qualification on `pica-arm-01` at `4c5d3c4dd2cf70e70535878ae7a3a5773dde2093` (7/7 native cases PASS, report SHA-256 `d44ae99cc2e777b7994158983774f31c2c4fb1a57d7f2e73bd4cf2f1e4786da5`, baseline restored and evidence retained), [PR #167](https://github.com/carlitotate12160-tech/DuskWeave/pull/167) merged `DW-M1-HTTPS-PROVIDER-FIXTURE-R1` (`m1_https_loop_v1` over schema `0039` with `deepseek-genai-v4-pro-low-v2` and fixture DNS/HEAD), [PR #170](https://github.com/carlitotate12160-tech/DuskWeave/pull/170) delivered `DW-M1-PUBLIC-HTTPS-WORKER-R1` (offline public HTTPS worker-boundary increment: `autonomous-https-genai-live-v1`, pinned `curl` Mozilla bundle `cacert-2026-11-05.pem`, public-vs-LAB request/result scope binding, isolated Go capture/exporter `--network none` pair qualification), [PR #171](https://github.com/carlitotate12160-tech/DuskWeave/pull/171) merged `DW-MCCABE-INVENTORY-R1` (symmetric first-party `.rs` McCabe ratchet inventory excluding only `third_party/genai/`, with `tests/support/m1_run/process.rs` decomposition), [PR #172](https://github.com/carlitotate12160-tech/DuskWeave/pull/172) merged `DW-M1-PUBLIC-HTTPS-ADMISSION-R1` (`autonomous-https-genai-live-v1` + `LIVE` + `deepseek-genai-v4-pro-low-v2` over schema `0040`, synthetic no-action D1 `defer` publication/history/inspect/recover), [PR #173](https://github.com/carlitotate12160-tech/DuskWeave/pull/173) protected inference-profile child dependency boundaries, [PR #174](https://github.com/carlitotate12160-tech/DuskWeave/pull/174) merged `DW-M1-PUBLIC-HTTPS-EFFECT-LINEAGE-R1` (synthetic public HEAD application-lineage consumption, refusal/recovery boundaries, tuple-scoped `operator_reviewed_dns` source eligibility, and schema `0041` PostgreSQL lineage gates), and [PR #175](https://github.com/carlitotate12160-tech/DuskWeave/pull/175) merged `DW-M1-PUBLIC-HTTPS-WORKER-INTEGRATION-R1` on `master` at `fda3c043ef5a4988f8cb94f5be760d01a6a58d39` (tree `163c1bb855594cd551fe17e7e13a2c1c0c5f14e9`: real `live::acquire` controller path, `dw-boundary-launcher` public HTTPS qualification/control readiness, and offline PostgreSQL `0041` + Go capture/exporter worker lineage proof). On the #167 baseline, the scoped actual-Pro-v2 + fixture DNS/HEAD episode (`08c56935-7ee7-4532-9383-89720fc74740`, report SHA-256 `c0c1865c4df240f9954bfa698e948374110045a7efa09e2b195f40bfbe55ff09`) completed four calls with zero repair, zero replay and quiescent exit (with D4's occurred timestamp preceding DNS expiry by 458ms while recording followed expiry by 52712ms; schema-repair expiry remains untested). [PR #176](https://github.com/carlitotate12160-tech/DuskWeave/pull/176) merged `DW-M1-PUBLIC-HTTPS-RELEASE-PREP-R1` on `master` at `84797071e7b9ee0f16347915f998a1f0096d18f3`, delivering opt-in `dw-qualify public-release package` / `verify` tooling and unsigned/non-sealed `linux/arm64` schema-4 (`schema_revision="0041"`, `purpose="LIVE"`, `run_profile="autonomous-https-genai-live-v1"`) release preparation. This does not establish native host/root/network qualification or pilot readiness. Active maintenance is `DW-CI-SHARD-BALANCE-R1` ([PR #177](https://github.com/carlitotate12160-tech/DuskWeave/pull/177)): rebalance the existing complete Rust test inventory and designated matrices without weakening gates. Same-run public DNS acquisition/refresh, native host/root/network release qualification, pilot execution, historical evidence gaps, and M1 seal remain closed/unclaimed; PR/candidate/CI delivery state remains on GitHub.
+**Active work:** [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
+(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`, active correction
+`DW-PR180-TERMINAL-SYNC-FAILURE-R1` over the retained `f11c90b`
+terminal-deadline and fixture-custody increments; unified terminal-tail
+`UNKNOWN` disposition for journal post-rename fsync and final report-sync
+errors, failed-failure-publication `UNKNOWN` handling, and external delivery
+review plus disposition of the two CodeRabbit fixture-concurrency threads remain
+required before merge)
+extends opt-in
+`dw-qualify public-release` (`--features operator-tooling`, Linux) with
+`prepare-deployment` (`PREPARED_UNAPPLIED`) and fresh-process read-only
+`reconcile-deployment` (`CONSISTENT_UNAPPLIED`) over the
+[PR #176](https://github.com/carlitotate12160-tech/DuskWeave/pull/176) schema-4
+release bundle (`schema_revision="0041"`, `purpose="LIVE"`,
+`run_profile="autonomous-https-genai-live-v1"`), keeping
+`current_qualified=false`, `native_qualification="UNVERIFIED"`, and
+`pilot_ready=false`. Prior M1 delivery provenance — including R4 native
+qualification ([PR #163](https://github.com/carlitotate12160-tech/DuskWeave/pull/163)),
+the bounded Pro-v2 fixture-DNS/HEAD episode
+(`08c56935-7ee7-4532-9383-89720fc74740`, D4 occurred 458ms before DNS expiry and
+recorded 52712ms after; schema-repair expiry untested;
+[PR #167](https://github.com/carlitotate12160-tech/DuskWeave/pull/167)), public
+HTTPS worker/admission/lineage/integration/release-prep (#170–#176), and merged
+CI shard balancing ([PR #177](https://github.com/carlitotate12160-tech/DuskWeave/pull/177))
+— remains preserved in those owning PRs and the immutable pre-compaction record
+at [`2763b2d61e1def391bec6a444579e69f35552a89`](https://github.com/carlitotate12160-tech/DuskWeave/blob/2763b2d61e1def391bec6a444579e69f35552a89/docs/ENGINEERING_STATE.md).
+Same-run public DNS acquisition/refresh, native host/root/network release
+qualification, pilot execution, historical evidence gaps, and M1 seal remain
+closed/unclaimed; live PR/candidate/CI state belongs to GitHub.
 
 **Delivered fixture orchestration:** `DW-M1-HTTPS-LOOP-SKELETON-R1` (merged via
 PR #159 at `4b0bba6c956c3e853f248ff25759d9f5bc408f74`) delivered the bounded
@@ -142,7 +170,18 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Complete the bounded CI shard-balancing maintenance, then resolve only remaining necessary release-tooling prerequisites (including provider-key file loading where required by the selected release), and execute native host/root/network qualification on the prepared public release before any separately authorized first target/provider pilot using fresh owner-admitted DNS, actual Pro-v2, consent, disclosure, and finite budget. Same-run public DNS acquisition/refresh remains deferred; native host/root/network release qualification, historical evidence gaps, and M1 seal remain closed/unclaimed.
+**Next product action:** Complete the terminal-sync correction verification, the
+native Oracle `operator-tooling` gate, exact-head CI, external delivery review,
+and disposition of the two fixture-concurrency threads for
+[PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180).
+Subsequent assigned work covers remaining necessary release-tooling
+prerequisites (including provider-key file
+loading where required by the selected release), followed by native
+host/root/network qualification on the prepared public release before any
+separately authorized first target/provider pilot using fresh owner-admitted
+DNS, actual Pro-v2, consent, disclosure, and finite budget. Same-run public DNS
+acquisition/refresh remains deferred; native host/root/network release
+qualification, historical evidence gaps, and M1 seal remain closed/unclaimed.
 
 ## 7. Unresolved constraints
 
