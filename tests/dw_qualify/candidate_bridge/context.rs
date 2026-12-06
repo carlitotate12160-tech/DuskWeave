@@ -3,7 +3,8 @@
 use super::super::super::input::{DeployEnv, DeployError, DeployStatus};
 use super::super::super::process::CommandWindow;
 use super::super::context::{drive_spawned_context, verify_peer_credentials};
-use super::super::evidence::{BridgePins, HostFileIdentity, HostSnapshot};
+use super::super::custody::{HostFileIdentity, HostSnapshot};
+use super::super::evidence::BridgePins;
 use super::super::namespace::{
     dispose_namespace_processes, find_pids_in_mnt_ns, parse_proc_stat_start_ticks, pid_ns_match,
     validate_mnt_ns_id, verify_all_private_propagation, verify_no_mount_at_target,

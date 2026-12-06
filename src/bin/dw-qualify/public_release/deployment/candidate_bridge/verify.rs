@@ -164,14 +164,7 @@ pub(super) fn verify_bridge_identity(
     verify_bridge_diff_paths(&run_git(source_root, &da, b)?)
 }
 
-pub(super) fn run_orig_reconcile(
-    orig_bin: &Path,
-    env: &DeployEnv,
-    i: &PreparationIntent,
-    rec: &PreparationReceipt,
-    sha: &str,
-    b: OperationBudget,
-) -> DRes<ReconcileSummary> {
+fn verify_orig_operator_bin(orig_bin: &Path, env: &DeployEnv, expected_sha256: &str) -> DRes<()> {
     let (Some(p), Some(l)) = (
         orig_bin.parent(),
         orig_bin.file_name().and_then(|n| n.to_str()),
@@ -182,9 +175,21 @@ pub(super) fn run_orig_reconcile(
     let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused);
     let m: &[u32] = &[0o555, 0o500, 0o755, 0o700];
     let mut pf = open_protected_file_in(&dir, l, ctx, Some(m), MAX_MEMBER_BYTES)?;
-    if stream_hash_file(&mut pf, l, ctx, false)? != i.operator_sha256 {
+    if stream_hash_file(&mut pf, l, ctx, false)? != expected_sha256 {
         return Err(E::refused("orig_operator_sha256_mismatch"));
     }
+    Ok(())
+}
+
+pub(super) fn run_orig_reconcile(
+    orig_bin: &Path,
+    env: &DeployEnv,
+    i: &PreparationIntent,
+    rec: &PreparationReceipt,
+    sha: &str,
+    b: OperationBudget,
+) -> DRes<ReconcileSummary> {
+    verify_orig_operator_bin(orig_bin, env, &i.operator_sha256)?;
     let args = [
         "public-release",
         "reconcile-deployment",

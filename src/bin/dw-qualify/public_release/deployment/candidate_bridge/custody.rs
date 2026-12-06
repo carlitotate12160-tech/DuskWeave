@@ -1,12 +1,16 @@
-//! Preparation document loading, operation-directory custody, and transient context file lifecycle.
+//! Preparation document loading, operation-directory custody, host snapshots, and transient files.
 
-use super::super::super::custody::{CustodyCtx, open_dir_nofollow, validate_dir_stat};
-use super::super::super::descriptor::ErrorStatus;
+use super::super::super::custody::{
+    CustodyCtx, open_dir_nofollow, open_protected_file_in, stream_hash_file, validate_dir_stat,
+};
+use super::super::super::descriptor::{
+    BINARY_MEMBERS, DESCRIPTOR_FILENAME, ErrorStatus, MAX_DESCRIPTOR_BYTES, MAX_MEMBER_BYTES,
+};
 use super::super::binding::{PreparationReceipt, QualificationManifest};
 use super::super::files::{
     read_strict_json_in, remove_owned_leaf_confirmed, write_exclusive_owned_bytes_in,
 };
-use super::super::host::CoreAccount;
+use super::super::host::{CoreAccount, observe_boot_id};
 use super::super::input::{
     DRes, DeployEnv, DeployError as E, DeployStatus, MAX_INTENT_BYTES, MAX_MANIFEST_BYTES,
     PreparationIntent,
@@ -18,7 +22,10 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::process::{getegid, geteuid};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use uuid::Uuid;
 
 pub(super) const PROD_BRIDGE_REPORT_ROOT: &str =
     "/srv/duskweave/reports/public-https-candidate-bridge-r1";
@@ -29,10 +36,33 @@ pub(super) const NEG_MANIFEST_LEAF: &str = "negative-candidate-manifest.json";
 pub(super) const BRIDGE_RECEIPT_LEAF: &str = "bridge-receipt.json";
 pub(super) const BRIDGE_UNSEALED_LEAF: &str = "bridge-receipt.unsealed.json";
 pub(super) const BRIDGE_FAILURE_LEAF: &str = "bridge-publication-failure.json";
+const PREP_FILES: [&str; 5] = [
+    "preparation-intent.json",
+    "preparation-receipt.json",
+    "phase-journal.json",
+    "candidate-manifest.json",
+    "candidate-sql-row.json",
+];
 const NO_SYM: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
 const DIR_FL: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostFileIdentity {
+    pub sha256: String,
+    pub meta: (u64, u64, u64, u32, u32, u32, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostSnapshot {
+    pub boot_id: Uuid,
+    pub parent_mnt_ns: String,
+    pub active_manifest: HostFileIdentity,
+    pub preparation_hashes: BTreeMap<String, String>,
+    pub installed_hashes: BTreeMap<String, String>,
+    pub descriptor_sha256: String,
+}
 
 pub(super) struct OperationLayout {
     pub operations_dir: OwnedFd,
@@ -85,6 +115,83 @@ pub(super) fn load_preparation_docs(
         .ok_or_else(|| E::refused("preparation_candidate_mismatch"))
 }
 
+pub(super) fn observe_active_manifest_identity(env: &DeployEnv) -> DRes<HostFileIdentity> {
+    let path = &env.active_manifest_path;
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(E::refused("active_manifest_path_invalid"));
+    };
+    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)?;
+    let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused);
+    let lim = MAX_MANIFEST_BYTES as u64;
+    let mut pf = open_protected_file_in(&dir, leaf, ctx, Some(&[0o400, 0o444]), lim)?;
+    let md = pf
+        .file
+        .metadata()
+        .map_err(|_| E::refused("active_manifest_stat_failed"))?;
+    let sha256 = stream_hash_file(&mut pf, leaf, ctx, false)?;
+    let meta = (
+        md.dev(),
+        md.ino(),
+        pf.len,
+        md.mode() & 0o7777,
+        md.uid(),
+        md.gid(),
+        md.nlink(),
+    );
+    Ok(HostFileIdentity { sha256, meta })
+}
+
+fn hash_many(
+    d: &OwnedFd,
+    ns: &[&str],
+    u: &[u32],
+    m: &'static [u32],
+    max: u64,
+) -> DRes<BTreeMap<String, String>> {
+    let ctx = CustodyCtx::new(u, ErrorStatus::Refused);
+    let mut out = BTreeMap::new();
+    for n in ns {
+        let mut pf = open_protected_file_in(d, n, ctx, Some(m), max)?;
+        out.insert((*n).to_owned(), stream_hash_file(&mut pf, n, ctx, false)?);
+    }
+    Ok(out)
+}
+
+fn hash_package_descriptor(env: &DeployEnv, i: &PreparationIntent) -> DRes<String> {
+    let u = &env.expected_uids;
+    let pdir = open_dir_nofollow(Path::new(&i.package_dir), u, &env.stop_at)?;
+    let ctx = CustodyCtx::new(u, ErrorStatus::Refused);
+    let lim = MAX_DESCRIPTOR_BYTES as u64;
+    let mut pf =
+        open_protected_file_in(&pdir, DESCRIPTOR_FILENAME, ctx, Some(&[0o400, 0o444]), lim)?;
+    Ok(stream_hash_file(&mut pf, DESCRIPTOR_FILENAME, ctx, false)?)
+}
+
+fn hash_installed_binaries(env: &DeployEnv) -> DRes<BTreeMap<String, String>> {
+    let u = &env.expected_uids;
+    let bdir = open_dir_nofollow(&env.install_bin_dir, u, &env.stop_at)?;
+    let bmodes: &[u32] = &[0o555, 0o500, 0o755, 0o700];
+    hash_many(&bdir, &BINARY_MEMBERS, u, bmodes, MAX_MEMBER_BYTES)
+}
+
+pub(super) fn capture_host_snapshot(
+    env: &DeployEnv,
+    rdir: &OwnedFd,
+    i: &PreparationIntent,
+    pns: &str,
+) -> DRes<HostSnapshot> {
+    let u = &env.expected_uids;
+    Ok(HostSnapshot {
+        boot_id: observe_boot_id(env)?,
+        parent_mnt_ns: pns.to_owned(),
+        active_manifest: observe_active_manifest_identity(env)?,
+        preparation_hashes: hash_many(rdir, &PREP_FILES, u, &[0o400], MAX_INTENT_BYTES as u64)?,
+        installed_hashes: hash_installed_binaries(env)?,
+        descriptor_sha256: hash_package_descriptor(env, i)?,
+    })
+}
+
 fn is_traversable(st: &rustix::fs::Stat, c: &CoreAccount) -> bool {
     let m = st.st_mode;
     [
@@ -94,6 +201,25 @@ fn is_traversable(st: &rustix::fs::Stat, c: &CoreAccount) -> bool {
     ]
     .into_iter()
     .any(|v| v)
+}
+
+fn step_traversable_ancestor(
+    cur: &OwnedFd,
+    comp: Component<'_>,
+    ctx: CustodyCtx<'_>,
+    c: &CoreAccount,
+) -> DRes<OwnedFd> {
+    let Component::Normal(seg) = comp else {
+        return Err(E::refused("context_path_unnormalized"));
+    };
+    let next = openat2(cur, seg.as_encoded_bytes(), DIR_FL, Mode::empty(), NO_SYM)
+        .map_err(|_| E::refused("context_ancestor_open_failed"))?;
+    let st = fstat(&next).map_err(|_| E::refused("context_ancestor_stat_failed"))?;
+    validate_dir_stat(&st, ctx)?;
+    if !is_traversable(&st, c) {
+        return Err(E::refused("context_ancestor_not_core_traversable"));
+    }
+    Ok(next)
 }
 
 pub(super) fn verify_core_traversable_ancestors(
@@ -109,16 +235,29 @@ pub(super) fn verify_core_traversable_ancestors(
     let mut cur = openat2(CWD, stop, DIR_FL, Mode::empty(), ResolveFlags::NO_SYMLINKS)
         .map_err(|_| E::refused("context_ancestor_open_failed"))?;
     for comp in rel.components() {
-        let Component::Normal(seg) = comp else {
-            return Err(E::refused("context_path_unnormalized"));
-        };
-        cur = openat2(&cur, seg.as_encoded_bytes(), DIR_FL, Mode::empty(), NO_SYM)
-            .map_err(|_| E::refused("context_ancestor_open_failed"))?;
-        let st = fstat(&cur).map_err(|_| E::refused("context_ancestor_stat_failed"))?;
-        validate_dir_stat(&st, ctx)?;
-        if !is_traversable(&st, c) {
-            return Err(E::refused("context_ancestor_not_core_traversable"));
-        }
+        cur = step_traversable_ancestor(&cur, comp, ctx, c)?;
+    }
+    Ok(())
+}
+
+fn create_dir_entry(p: &OwnedFd, name: &str, mode: Mode, excl: bool) -> DRes<()> {
+    match mkdirat(p, name, mode) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) if !excl => Ok(()),
+        Err(Errno::EXIST) => Err(E::refused(format!("operation_dir_collision:{name}"))),
+        Err(_) => Err(E::incomplete("operation_dir_create_failed")),
+    }
+}
+
+fn apply_and_verify_dir_ownership(fd: &OwnedFd, own: (u32, u32), perm: u32, u: &[u32]) -> DRes<()> {
+    let mode = Mode::from_bits_truncate(perm);
+    fchown(fd, Some(Uid::from_raw(own.0)), Some(Gid::from_raw(own.1)))
+        .and_then(|()| fchmod(fd, mode))
+        .map_err(|_| E::incomplete("operation_dir_perm_failed"))?;
+    let st = fstat(fd).map_err(|_| E::incomplete("operation_dir_stat_failed"))?;
+    validate_dir_stat(&st, CustodyCtx::new(u, ErrorStatus::Incomplete))?;
+    if (st.st_uid, st.st_gid, st.st_mode & 0o7777) != (own.0, own.1, perm) {
+        return Err(E::incomplete("operation_dir_owner_or_mode_mismatch"));
     }
     Ok(())
 }
@@ -131,23 +270,10 @@ fn setup_owned_dir(
     u: &[u32],
     excl: bool,
 ) -> DRes<OwnedFd> {
-    let mode = Mode::from_bits_truncate(perm);
-    match mkdirat(p, name, mode) {
-        Ok(()) => {}
-        Err(Errno::EXIST) if !excl => {}
-        Err(Errno::EXIST) => return Err(E::refused(format!("operation_dir_collision:{name}"))),
-        Err(_) => return Err(E::incomplete("operation_dir_create_failed")),
-    }
+    create_dir_entry(p, name, Mode::from_bits_truncate(perm), excl)?;
     let fd = openat2(p, name.as_bytes(), DIR_FL, Mode::empty(), NO_SYM)
         .map_err(|_| E::incomplete("operation_dir_open_failed"))?;
-    fchown(&fd, Some(Uid::from_raw(own.0)), Some(Gid::from_raw(own.1)))
-        .and_then(|()| fchmod(&fd, mode))
-        .map_err(|_| E::incomplete("operation_dir_perm_failed"))?;
-    let st = fstat(&fd).map_err(|_| E::incomplete("operation_dir_stat_failed"))?;
-    validate_dir_stat(&st, CustodyCtx::new(u, ErrorStatus::Incomplete))?;
-    if (st.st_uid, st.st_gid, st.st_mode & 0o7777) != (own.0, own.1, perm) {
-        return Err(E::incomplete("operation_dir_owner_or_mode_mismatch"));
-    }
+    apply_and_verify_dir_ownership(&fd, own, perm, u)?;
     fsync(p).map_err(|_| E::incomplete("operation_parent_fsync_failed"))?;
     Ok(fd)
 }

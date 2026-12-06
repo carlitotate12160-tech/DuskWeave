@@ -2,7 +2,9 @@
 
 use super::super::super::descriptor::{is_hex_lower, sha256_hex};
 use super::super::binding::QualificationManifest;
+use super::super::host::CoreAccount;
 use super::super::input::{DRes, DeployError as E, MAX_MANIFEST_BYTES, new_random_uuid_v4};
+use super::super::process::{OperationBudget, run_command_window};
 use super::super::process_io::SubprocessOut;
 use duskweave::m1_context_input::{Candidate, ContextRequest, Priority};
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
@@ -13,7 +15,12 @@ use duskweave::m1_inference_profile::{
 };
 use duskweave::m1_run::{RunRequest, RunSeed};
 use duskweave::mission::{AssetRef, CampaignId, EngagementId, ExerciseMode, GoalRef, OperatorRef};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use uuid::Uuid;
+
+const SETPRIV_BIN: &str = "/usr/bin/setpriv";
+const CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub(super) const BRIDGE_SEED_HOST: &str = "bridge-probe.invalid";
 pub(super) const MAX_PROBE_REQUEST_BYTES: usize = 16_384;
@@ -181,6 +188,55 @@ pub(super) fn classify_positive_exit(out: &SubprocessOut) -> DRes<String> {
     (out.stdout == POS_OUT)
         .then(|| POSITIVE_SENTINEL_DISPOSITION.into())
         .ok_or_else(|| E::incomplete("positive_probe_sentinel_mismatch"))
+}
+
+pub(super) struct BridgePayloads {
+    pub pos_req: Vec<u8>,
+    pub neg_req: Vec<u8>,
+    pub neg_manifest: Vec<u8>,
+    pub neg_manifest_sha: String,
+}
+
+fn build_verified_probe_request(manifest: &QualificationManifest, until: i64) -> DRes<Vec<u8>> {
+    let binding = binding_from_manifest(manifest)?;
+    let req = build_probe_request(binding.clone(), until, &gen_synthetic_ids()?);
+    serialize_and_verify_probe_request(&req, &binding)
+}
+
+pub(super) fn prepare_payloads(cand: &QualificationManifest, until: i64) -> DRes<BridgePayloads> {
+    let pos_req = build_verified_probe_request(cand, until)?;
+    let (nm, neg_manifest, neg_manifest_sha) = build_negative_manifest_copy(cand)?;
+    let neg_req = build_verified_probe_request(&nm, until)?;
+    Ok(BridgePayloads {
+        pos_req,
+        neg_req,
+        neg_manifest,
+        neg_manifest_sha,
+    })
+}
+
+pub(super) fn run_core_probe(
+    core_bin: &Path,
+    core: &CoreAccount,
+    req_path: &Path,
+    stop_dsn: &Path,
+    b: OperationBudget,
+) -> DRes<SubprocessOut> {
+    let (uid, gid) = (core.uid.to_string(), core.gid.to_string());
+    let mut cmd = Command::new(SETPRIV_BIN);
+    cmd.env_clear()
+        .envs([
+            ("PATH", CHILD_PATH),
+            ("LC_ALL", "C"),
+            ("DW_DATABASE_CONFIG_MODE", "file"),
+        ])
+        .env("DW_STOP_WRITER_DATABASE_URL_FILE", stop_dsn)
+        .args(["--reuid", &uid, "--regid", &gid, "--clear-groups", "--"])
+        .arg(core_bin)
+        .args(["m1-run", "--input"])
+        .arg(req_path)
+        .args(["--timing-profile", PRO_V2_TIMING_PROFILE]);
+    run_command_window(cmd, Stdio::null(), b.command_window()?, "core_probe")
 }
 
 pub(super) fn classify_negative_exit(out: &SubprocessOut) -> DRes<String> {

@@ -348,21 +348,22 @@ fn emit_release_result(result: Result<ReleaseSummary, ReleaseError>) -> ExitCode
     }
 }
 
+fn emit_unknown_subcommand() -> ExitCode {
+    emit_json(&ErrorReport {
+        status: "REFUSED",
+        reason: "unknown_public_release_subcommand",
+    });
+    ExitCode::from(2)
+}
+
 pub(super) fn run(args: &[&str]) -> ExitCode {
     match args.split_first() {
         Some((&"package", rest)) => emit_release_result(run_package(rest)),
         Some((&"verify", rest)) => emit_release_result(run_verify(rest)),
-        Some((&"prepare-deployment", rest)) => deployment::run_prepare_cli(rest),
-        Some((&"reconcile-deployment", rest)) => deployment::run_reconcile_cli(rest),
-        Some((&"candidate-bridge", rest)) => deployment::run_candidate_bridge_cli(rest),
-        Some((&"__internal-pg-probe", rest)) => deployment::run_internal_probe_cli(rest),
-        _ => {
-            emit_json(&ErrorReport {
-                status: "REFUSED",
-                reason: "unknown_public_release_subcommand",
-            });
-            ExitCode::from(2)
+        Some((cmd, rest)) => {
+            deployment::try_run_cli(cmd, rest).unwrap_or_else(emit_unknown_subcommand)
         }
+        None => emit_unknown_subcommand(),
     }
 }
 

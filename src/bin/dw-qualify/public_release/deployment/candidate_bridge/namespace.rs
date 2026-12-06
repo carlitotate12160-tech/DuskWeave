@@ -117,6 +117,27 @@ fn open_proc_stat_or_vanished(proc_root: &Path, pid: u32) -> DRes<Option<File>> 
     }
 }
 
+fn parse_proc_stat_bytes(buf: &[u8]) -> DRes<u64> {
+    if buf.len() > MAX_PROC_HOST_BYTES {
+        return Err(E::unknown("proc_stat_oversize"));
+    }
+    let text = std::str::from_utf8(buf).map_err(|_| E::unknown("proc_stat_non_utf8"))?;
+    parse_proc_stat_start_ticks(text)
+}
+
+fn classify_vanished_proc_io<T>(
+    proc_root: &Path,
+    pid: u32,
+    err: &std::io::Error,
+    reason: &str,
+) -> DRes<Option<T>> {
+    if is_vanished_pid_io(proc_root, pid, err) {
+        Ok(None)
+    } else {
+        Err(E::unknown(reason))
+    }
+}
+
 fn read_pid_start_ticks_or_vanished(proc_root: &Path, pid: u32) -> DRes<Option<u64>> {
     let Some(file) = open_proc_stat_or_vanished(proc_root, pid)? else {
         return Ok(None);
@@ -126,26 +147,20 @@ fn read_pid_start_ticks_or_vanished(proc_root: &Path, pid: u32) -> DRes<Option<u
         .take((MAX_PROC_HOST_BYTES + 1) as u64)
         .read_to_end(&mut buf)
     {
-        Ok(_) if buf.len() > MAX_PROC_HOST_BYTES => Err(E::unknown("proc_stat_oversize")),
-        Ok(_) => {
-            let text = std::str::from_utf8(&buf).map_err(|_| E::unknown("proc_stat_non_utf8"))?;
-            Ok(Some(parse_proc_stat_start_ticks(text)?))
-        }
-        Err(e) if is_vanished_pid_io(proc_root, pid, &e) => Ok(None),
-        Err(_) => Err(E::unknown("proc_stat_read_failed")),
+        Ok(_) => parse_proc_stat_bytes(&buf).map(Some),
+        Err(e) => classify_vanished_proc_io(proc_root, pid, &e, "proc_stat_read_failed"),
     }
 }
 
 pub(super) fn pid_ns_match(proc_root: &Path, pid: u32, ns: &str) -> DRes<Option<(u32, u64)>> {
-    match fs::read_link(proc_root.join(format!("{pid}/ns/mnt"))) {
-        Ok(l) if l.to_str() == Some(ns) => {
-            let ticks = read_pid_start_ticks_or_vanished(proc_root, pid)?;
-            Ok(ticks.map(|t| (pid, t)))
-        }
-        Ok(_) => Ok(None),
-        Err(e) if is_vanished_pid_io(proc_root, pid, &e) => Ok(None),
-        Err(_) => Err(E::unknown("proc_ns_inspect_failed")),
+    let link = match fs::read_link(proc_root.join(format!("{pid}/ns/mnt"))) {
+        Ok(l) => l,
+        Err(e) => return classify_vanished_proc_io(proc_root, pid, &e, "proc_ns_inspect_failed"),
+    };
+    if link.to_str() != Some(ns) {
+        return Ok(None);
     }
+    Ok(read_pid_start_ticks_or_vanished(proc_root, pid)?.map(|t| (pid, t)))
 }
 
 pub(super) fn find_pids_in_mnt_ns(

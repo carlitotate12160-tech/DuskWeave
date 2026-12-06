@@ -149,20 +149,15 @@ pub(super) fn validate_child_run(f: ControlFrame) -> DRes<(String, BridgeCase, S
     ))
 }
 
-pub(super) fn drive_parent_handshake<T: Read + Write, F: FnMut(&str) -> DRes<()>>(
+fn await_view_ready<T: Read + Write>(
     io: &mut T,
     run: &ControlFrame,
+    parent_ns: &str,
     exp_sha: &str,
-    req_bytes: usize,
-    mut verify_host: F,
-) -> DRes<ProbeCaseEvidence> {
-    let ControlPayload::Run { parent_ns, .. } = &run.payload else {
-        return Err(E::refused("control_run_frame_expected"));
-    };
+) -> DRes<(String, String)> {
     write_frame(io, run)?;
     let vr = read_frame(io)?;
-    let op = &run.operation_id;
-    let vr_hdr = vr.ok_for(op, run.case);
+    let vr_hdr = vr.ok_for(&run.operation_id, run.case);
     let ControlPayload::ViewReady {
         child_ns,
         manifest_sha,
@@ -173,23 +168,30 @@ pub(super) fn drive_parent_handshake<T: Read + Write, F: FnMut(&str) -> DRes<()>
         return Err(E::refused("control_view_ready_invalid"));
     };
     validate_mnt_ns_id(&child_ns)?;
-    let vr_ok = [vr_hdr, child_ns != *parent_ns, manifest_sha == exp_sha]
+    let vr_ok = [vr_hdr, child_ns != parent_ns, manifest_sha == exp_sha]
         .into_iter()
         .all(|v| v);
     if !vr_ok {
         return Err(E::refused("control_view_ready_invalid"));
     }
-    verify_host(&child_ns)?;
+    Ok((child_ns, manifest_sha))
+}
+
+fn send_proceed_and_await_result<T: Read + Write>(
+    io: &mut T,
+    op: &str,
+    case: BridgeCase,
+) -> DRes<(String, i32)> {
     let go = ControlFrame::new(
         op,
-        run.case,
+        case,
         ControlPayload::Proceed {
             host_unchanged: true,
         },
     );
     write_frame(io, &go)?;
     let res = read_frame(io)?;
-    let res_hdr = res.ok_for(op, run.case);
+    let res_hdr = res.ok_for(op, case);
     let ControlPayload::Result {
         disposition,
         exit_code,
@@ -202,6 +204,22 @@ pub(super) fn drive_parent_handshake<T: Read + Write, F: FnMut(&str) -> DRes<()>
         return Err(E::refused("control_result_correlation_mismatch"));
     }
     expect_channel_eof(io)?;
+    Ok((disposition, exit_code))
+}
+
+pub(super) fn drive_parent_handshake<T: Read + Write, F: FnMut(&str) -> DRes<()>>(
+    io: &mut T,
+    run: &ControlFrame,
+    exp_sha: &str,
+    req_bytes: usize,
+    mut verify_host: F,
+) -> DRes<ProbeCaseEvidence> {
+    let ControlPayload::Run { parent_ns, .. } = &run.payload else {
+        return Err(E::refused("control_run_frame_expected"));
+    };
+    let (child_ns, manifest_sha) = await_view_ready(io, run, parent_ns, exp_sha)?;
+    verify_host(&child_ns)?;
+    let (disposition, exit_code) = send_proceed_and_await_result(io, &run.operation_id, run.case)?;
     Ok(ProbeCaseEvidence {
         disposition,
         exit_code,

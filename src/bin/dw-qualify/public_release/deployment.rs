@@ -337,7 +337,7 @@ fn emit_deploy_error(err: &DeployError) -> ExitCode {
     }
 }
 
-pub(super) fn run_prepare_cli(args: &[&str]) -> ExitCode {
+fn run_prepare_cli(args: &[&str]) -> ExitCode {
     let env = active_env();
     match run_prepare(args, &env) {
         Ok(summary) => {
@@ -348,7 +348,7 @@ pub(super) fn run_prepare_cli(args: &[&str]) -> ExitCode {
     }
 }
 
-pub(super) fn run_reconcile_cli(args: &[&str]) -> ExitCode {
+fn run_reconcile_cli(args: &[&str]) -> ExitCode {
     let env = active_env();
     match run_reconcile(args, &env) {
         Ok(summary) => {
@@ -359,12 +359,18 @@ pub(super) fn run_reconcile_cli(args: &[&str]) -> ExitCode {
     }
 }
 
-pub(super) fn run_candidate_bridge_cli(args: &[&str]) -> ExitCode {
-    candidate_bridge::run_cli(args)
+fn run_internal_probe_cli(args: &[&str]) -> ExitCode {
+    probe_worker::run_internal_probe_cli(args)
 }
 
-pub(super) fn run_internal_probe_cli(args: &[&str]) -> ExitCode {
-    probe_worker::run_internal_probe_cli(args)
+pub(super) fn try_run_cli(cmd: &str, rest: &[&str]) -> Option<ExitCode> {
+    match cmd {
+        "prepare-deployment" => Some(run_prepare_cli(rest)),
+        "reconcile-deployment" => Some(run_reconcile_cli(rest)),
+        "candidate-bridge" => Some(candidate_bridge::run_cli(rest)),
+        "__internal-pg-probe" => Some(run_internal_probe_cli(rest)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

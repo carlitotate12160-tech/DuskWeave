@@ -1,61 +1,30 @@
-//! Bounded bridge receipt, host snapshots, and failure-integrity durable publication.
+//! Bounded bridge receipt schema, invariants, and failure-integrity durable publication.
 
-use super::super::super::custody::{
-    CustodyCtx, fsync_dirs, open_dir_nofollow, open_protected_file_in, stream_hash_file,
-};
-use super::super::super::descriptor::{
-    BINARY_MEMBERS, DESCRIPTOR_FILENAME, ErrorStatus, MAX_DESCRIPTOR_BYTES, MAX_MEMBER_BYTES,
-};
+use super::super::super::custody::fsync_dirs;
 use super::super::binding::QualificationManifest;
 use super::super::files::{
     create_exclusive_owned_stage, finalize_exclusive_owned_file, write_exclusive_owned_bytes_in,
 };
-use super::super::host::{CoreAccount, observe_boot_id};
+use super::super::host::CoreAccount;
 use super::super::input::{
-    DRes, DeployEnv, DeployError as E, MAX_INTENT_BYTES, MAX_MANIFEST_BYTES, PreparationIntent,
-    validate_window_bounds,
+    DRes, DeployEnv, DeployError as E, PreparationIntent, validate_window_bounds,
 };
 use super::super::process::OperationBudget;
 use super::super::reconcile::ReconcileSummary;
 use super::custody::{
-    BRIDGE_FAILURE_LEAF, BRIDGE_RECEIPT_LEAF, BRIDGE_UNSEALED_LEAF, OperationLayout,
+    BRIDGE_FAILURE_LEAF, BRIDGE_RECEIPT_LEAF, BRIDGE_UNSEALED_LEAF, HostSnapshot, OperationLayout,
 };
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, fstat, fsync, renameat, statat};
 use rustix::io::Errno;
 use rustix::process::{getegid, geteuid};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::Path;
-use uuid::Uuid;
+use std::fs::File;
 
 pub(super) const MAX_BRIDGE_RECEIPT_BYTES: usize = 16_384;
 pub(super) const BRIDGE_RECEIPT_SCHEMA_VERSION: u64 = 1;
 pub(super) const BRIDGE_STATUS_VERIFIED: &str = "CANDIDATE_BRIDGE_VERIFIED";
 pub(super) const BRIDGE_SCOPE: &str = "authenticated_launcher_preflight_only";
-const PREP_FILES: [&str; 5] = [
-    "preparation-intent.json",
-    "preparation-receipt.json",
-    "phase-journal.json",
-    "candidate-manifest.json",
-    "candidate-sql-row.json",
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HostFileIdentity {
-    pub sha256: String,
-    pub meta: (u64, u64, u64, u32, u32, u32, u64),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HostSnapshot {
-    pub boot_id: Uuid,
-    pub parent_mnt_ns: String,
-    pub active_manifest: HostFileIdentity,
-    pub preparation_hashes: BTreeMap<String, String>,
-    pub installed_hashes: BTreeMap<String, String>,
-    pub descriptor_sha256: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -213,66 +182,6 @@ impl BridgeReceipt {
     }
 }
 
-pub(super) fn observe_active_manifest_identity(env: &DeployEnv) -> DRes<HostFileIdentity> {
-    let path = &env.active_manifest_path;
-    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-    else {
-        return Err(E::refused("active_manifest_path_invalid"));
-    };
-    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)?;
-    let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused);
-    let lim = MAX_MANIFEST_BYTES as u64;
-    let mut pf = open_protected_file_in(&dir, leaf, ctx, Some(&[0o400, 0o444]), lim)?;
-    let st = fstat(&pf.file).map_err(|_| E::refused("active_manifest_stat_failed"))?;
-    let sha256 = stream_hash_file(&mut pf, leaf, ctx, false)?;
-    let (m, n) = (st.st_mode & 0o7777, u64::from(st.st_nlink));
-    Ok(HostFileIdentity {
-        sha256,
-        meta: (st.st_dev, st.st_ino, pf.len, m, st.st_uid, st.st_gid, n),
-    })
-}
-
-fn hash_many(
-    d: &OwnedFd,
-    ns: &[&str],
-    u: &[u32],
-    m: &'static [u32],
-    max: u64,
-) -> DRes<BTreeMap<String, String>> {
-    let ctx = CustodyCtx::new(u, ErrorStatus::Refused);
-    let mut out = BTreeMap::new();
-    for n in ns {
-        let mut pf = open_protected_file_in(d, n, ctx, Some(m), max)?;
-        out.insert((*n).to_owned(), stream_hash_file(&mut pf, n, ctx, false)?);
-    }
-    Ok(out)
-}
-
-pub(super) fn capture_host_snapshot(
-    env: &DeployEnv,
-    rdir: &OwnedFd,
-    i: &PreparationIntent,
-    pns: &str,
-) -> DRes<HostSnapshot> {
-    let (u, s) = (&env.expected_uids, &env.stop_at);
-    let bdir = open_dir_nofollow(&env.install_bin_dir, u, s)?;
-    let pdir = open_dir_nofollow(Path::new(&i.package_dir), u, s)?;
-    let dlim = MAX_DESCRIPTOR_BYTES as u64;
-    let mut dm = hash_many(&pdir, &[DESCRIPTOR_FILENAME], u, &[0o400, 0o444], dlim)?;
-    let descriptor_sha256 = dm
-        .remove(DESCRIPTOR_FILENAME)
-        .ok_or_else(|| E::refused("descriptor_missing"))?;
-    let bmodes: &[u32] = &[0o555, 0o500, 0o755, 0o700];
-    Ok(HostSnapshot {
-        boot_id: observe_boot_id(env)?,
-        parent_mnt_ns: pns.to_owned(),
-        active_manifest: observe_active_manifest_identity(env)?,
-        preparation_hashes: hash_many(rdir, &PREP_FILES, u, &[0o400], MAX_INTENT_BYTES as u64)?,
-        installed_hashes: hash_many(&bdir, &BINARY_MEMBERS, u, bmodes, MAX_MEMBER_BYTES)?,
-        descriptor_sha256,
-    })
-}
-
 pub(super) fn serialize_bridge_receipt(r: &BridgeReceipt) -> DRes<Vec<u8>> {
     let ok = [
         r.schema_version == BRIDGE_RECEIPT_SCHEMA_VERSION,
@@ -322,12 +231,9 @@ pub(super) fn prod_quarantine(dir: &OwnedFd, from: &str, to: &str) -> DRes<()> {
         .map_err(|_| E::unknown("bridge_receipt_quarantine_failed"))
 }
 
-fn try_quarantine_and_record(
+fn quarantine_canonical_receipt(
     d: &OwnedFd,
-    r: &BridgeReceipt,
     id: (u64, u64),
-    u: &[u32],
-    cause: &str,
     qfn: impl FnOnce(&OwnedFd, &str, &str) -> DRes<()>,
 ) -> DRes<()> {
     let pre_ok = leaf_id(d, BRIDGE_RECEIPT_LEAF) == Ok(id)
@@ -341,6 +247,10 @@ fn try_quarantine_and_record(
     if !post_ok {
         return Err(E::unknown("bridge_quarantine_verify_failed"));
     }
+    Ok(())
+}
+
+fn write_bridge_failure_record(d: &OwnedFd, r: &BridgeReceipt, u: &[u32], cause: &str) -> DRes<()> {
     let rec = BridgeFailureRecord {
         schema_version: BRIDGE_RECEIPT_SCHEMA_VERSION,
         status: "UNKNOWN".into(),
@@ -362,6 +272,52 @@ fn try_quarantine_and_record(
     fsync(d).map_err(|_| E::unknown("bridge_failure_fsync_failed"))
 }
 
+fn try_quarantine_and_record(
+    d: &OwnedFd,
+    r: &BridgeReceipt,
+    id: (u64, u64),
+    u: &[u32],
+    cause: &str,
+    qfn: impl FnOnce(&OwnedFd, &str, &str) -> DRes<()>,
+) -> DRes<()> {
+    quarantine_canonical_receipt(d, id, qfn)?;
+    write_bridge_failure_record(d, r, u, cause)
+}
+
+fn stage_bridge_receipt(
+    l: &OperationLayout,
+    r: &BridgeReceipt,
+    env: &DeployEnv,
+    b: OperationBudget,
+    i: &PreparationIntent,
+) -> DRes<(Vec<u8>, File, (u64, u64))> {
+    b.check_remaining()?;
+    validate_window_bounds(i.valid_from_ms, i.valid_until_ms, env.now_ms()?)?;
+    let raw = serialize_bridge_receipt(r)?;
+    let f = create_exclusive_owned_stage(&l.evidence_dir, BRIDGE_RECEIPT_LEAF)?;
+    let st = fstat(f.as_fd()).map_err(|_| E::unknown("bridge_receipt_stage_stat_failed"))?;
+    Ok((raw, f, (st.st_dev, st.st_ino)))
+}
+
+fn finalize_and_seal_receipt(
+    l: &OperationLayout,
+    f: File,
+    raw: &[u8],
+    env: &DeployEnv,
+    b: OperationBudget,
+    i: &PreparationIntent,
+    sync_fn: impl FnOnce(&OperationLayout) -> DRes<()>,
+) -> DRes<String> {
+    let own = (geteuid().as_raw(), getegid().as_raw());
+    let u = &env.expected_uids;
+    let d = &l.evidence_dir;
+    let sha = finalize_exclusive_owned_file(d, BRIDGE_RECEIPT_LEAF, f, raw, 0o400, own, u)?;
+    sync_fn(l)?;
+    validate_window_bounds(i.valid_from_ms, i.valid_until_ms, env.now_ms()?)?;
+    b.check_remaining()?;
+    Ok(sha)
+}
+
 pub(super) fn publish_bridge_receipt(
     l: &OperationLayout,
     r: &BridgeReceipt,
@@ -371,29 +327,15 @@ pub(super) fn publish_bridge_receipt(
     sync_fn: impl FnOnce(&OperationLayout) -> DRes<()>,
     qfn: impl FnOnce(&OwnedFd, &str, &str) -> DRes<()>,
 ) -> DRes<String> {
-    b.check_remaining()?;
-    validate_window_bounds(i.valid_from_ms, i.valid_until_ms, env.now_ms()?)?;
-    let raw = serialize_bridge_receipt(r)?;
-    let f = create_exclusive_owned_stage(&l.evidence_dir, BRIDGE_RECEIPT_LEAF)?;
-    let st = fstat(f.as_fd()).map_err(|_| E::unknown("bridge_receipt_stage_stat_failed"))?;
-    let (id, own, u) = (
-        (st.st_dev, st.st_ino),
-        (geteuid().as_raw(), getegid().as_raw()),
-        &env.expected_uids,
-    );
-    let post = (|| -> DRes<String> {
-        let d = &l.evidence_dir;
-        let sha = finalize_exclusive_owned_file(d, BRIDGE_RECEIPT_LEAF, f, &raw, 0o400, own, u)?;
-        sync_fn(l)?;
-        validate_window_bounds(i.valid_from_ms, i.valid_until_ms, env.now_ms()?)?;
-        b.check_remaining()?;
-        Ok(sha)
-    })();
-    match post {
+    let (raw, f, id) = stage_bridge_receipt(l, r, env, b, i)?;
+    match finalize_and_seal_receipt(l, f, &raw, env, b, i, sync_fn) {
         Ok(sha) => Ok(sha),
-        Err(e) => match try_quarantine_and_record(&l.evidence_dir, r, id, u, &e.reason, qfn) {
-            Ok(()) => Err(E::unknown(format!("{}:quarantined", e.reason))),
-            Err(_) => Err(E::unknown(format!("{}:disposition_unresolved", e.reason))),
-        },
+        Err(e) => {
+            let u = &env.expected_uids;
+            match try_quarantine_and_record(&l.evidence_dir, r, id, u, &e.reason, qfn) {
+                Ok(()) => Err(E::unknown(format!("{}:quarantined", e.reason))),
+                Err(_) => Err(E::unknown(format!("{}:disposition_unresolved", e.reason))),
+            }
+        }
     }
 }

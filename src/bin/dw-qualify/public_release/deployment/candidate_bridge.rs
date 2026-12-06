@@ -13,7 +13,7 @@ use super::super::descriptor::is_hex_lower;
 use super::super::{emit_json, parse_flags, sanitize_process_env};
 use super::binding::{PreparationReceipt, QualificationManifest};
 use super::emit_deploy_error;
-use super::files::acquire_prepare_lock;
+use super::files::{OperationLock, acquire_prepare_lock};
 use super::host::{CoreAccount, resolve_core_account};
 use super::host_pg::check_quiescence;
 use super::input::{
@@ -21,22 +21,20 @@ use super::input::{
 };
 use super::process::OperationBudget;
 use super::reconcile::ReconcileSummary;
-use context::{run_core_probe, run_private_context};
+use context::run_private_context;
 use custody::{
-    OperationLayout, PROD_BRIDGE_REPORT_ROOT, REQ_POSITIVE_LEAF, STOP_DSN_LEAF,
-    create_operation_layout, load_preparation_docs, remove_transient_context_files,
-    write_context_files,
+    HostSnapshot, OperationLayout, PROD_BRIDGE_REPORT_ROOT, REQ_POSITIVE_LEAF, STOP_DSN_LEAF,
+    capture_host_snapshot, create_operation_layout, load_preparation_docs,
+    remove_transient_context_files, write_context_files,
 };
 use evidence::{
-    BridgePins, BridgeReceipt, HostSnapshot, ProbeCaseEvidence, capture_host_snapshot,
-    prod_quarantine, publish_bridge_receipt, sync_layout_dirs,
+    BridgePins, BridgeReceipt, ProbeCaseEvidence, prod_quarantine, publish_bridge_receipt,
+    sync_layout_dirs,
 };
 use namespace::read_mnt_ns_id;
-use probe::{
-    binding_from_manifest, build_negative_manifest_copy, build_probe_request,
-    classify_negative_exit, gen_synthetic_ids, serialize_and_verify_probe_request,
-};
+use probe::{BridgePayloads, classify_negative_exit, prepare_payloads, run_core_probe};
 use protocol::{BridgeCase, ControlFrame, ControlPayload};
+use rustix::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -149,25 +147,29 @@ trait BridgeOps {
 
 struct ProdBridgeOps;
 
+fn poll_host_probe_quiescence(env: &DeployEnv, b: OperationBudget, end: Instant) -> DRes<bool> {
+    let Err(e) = check_quiescence(env, true, b) else {
+        return Ok(true);
+    };
+    if e.reason != "active_runtime_processes_present" {
+        return Err(e);
+    }
+    let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(E::unknown("host_probe_disposal_unresolved"));
+    }
+    std::thread::sleep(left.min(Duration::from_millis(50)));
+    Ok(false)
+}
+
 fn wait_host_probe_quiescence(env: &DeployEnv, b: OperationBudget) -> DRes<()> {
     let settle = b
         .command_window()?
         .remaining_work()
         .min(Duration::from_secs(5));
     let end = Instant::now() + settle;
-    loop {
-        match check_quiescence(env, true, b) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.reason == "active_runtime_processes_present" => {
-                let left = end.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(E::unknown("host_probe_disposal_unresolved"));
-                }
-                std::thread::sleep(left.min(Duration::from_millis(50)));
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    while !poll_host_probe_quiescence(env, b, end)? {}
+    Ok(())
 }
 
 impl BridgeOps for ProdBridgeOps {
@@ -213,34 +215,25 @@ impl BridgeOps for ProdBridgeOps {
     }
 }
 
-struct BridgePayloads {
-    pos_req: Vec<u8>,
-    neg_req: Vec<u8>,
-    neg_manifest: Vec<u8>,
-    neg_manifest_sha: String,
+struct LoadedPreparation {
+    rdir: OwnedFd,
+    intent: PreparationIntent,
+    prep_rec: PreparationReceipt,
+    cand: QualificationManifest,
+    csha: String,
 }
 
-fn prepare_payloads(cand: &QualificationManifest, until: i64) -> DRes<BridgePayloads> {
-    let pb = binding_from_manifest(cand)?;
-    let p_req = build_probe_request(pb.clone(), until, &gen_synthetic_ids()?);
-    let pos_req = serialize_and_verify_probe_request(&p_req, &pb)?;
-    let (nm, neg_manifest, neg_manifest_sha) = build_negative_manifest_copy(cand)?;
-    let nb = binding_from_manifest(&nm)?;
-    let n_req = build_probe_request(nb.clone(), until, &gen_synthetic_ids()?);
-    let neg_req = serialize_and_verify_probe_request(&n_req, &nb)?;
-    Ok(BridgePayloads {
-        pos_req,
-        neg_req,
-        neg_manifest,
-        neg_manifest_sha,
-    })
-}
-
-fn orchestrate_bridge(cx: BridgeCx<'_>, ops: &mut impl BridgeOps) -> DRes<BridgeReceipt> {
+fn acquire_bridge_lock(cx: BridgeCx<'_>) -> DRes<OperationLock> {
     check_root_euid(cx.env)?;
     let mut lock_env = cx.env.clone();
     lock_env.lock_path = cx.be.lock_path.clone();
-    let _lock = acquire_prepare_lock(&lock_env)?;
+    acquire_prepare_lock(&lock_env)
+}
+
+fn load_and_verify_preparation(
+    cx: BridgeCx<'_>,
+    ops: &mut impl BridgeOps,
+) -> DRes<LoadedPreparation> {
     let rdir = open_dir_nofollow(&cx.env.report_root, &cx.env.expected_uids, &cx.env.stop_at)?;
     let (intent, prep_rec, cand, csha) = load_preparation_docs(&rdir, &cx.inp.prep_sha, cx.env)?;
     ops.verify(cx, &intent)?;
@@ -249,74 +242,129 @@ fn orchestrate_bridge(cx: BridgeCx<'_>, ops: &mut impl BridgeOps) -> DRes<Bridge
         intent.valid_until_ms,
         cx.env.now_ms()?,
     )?;
-    let pre = ops.reconcile(cx, &intent, &prep_rec)?;
+    Ok(LoadedPreparation {
+        rdir,
+        intent,
+        prep_rec,
+        cand,
+        csha,
+    })
+}
+
+fn capture_and_verify_initial_host(
+    cx: BridgeCx<'_>,
+    ops: &mut impl BridgeOps,
+    prep: &LoadedPreparation,
+) -> DRes<(ReconcileSummary, CoreAccount, String, HostSnapshot)> {
+    let pre = ops.reconcile(cx, &prep.intent, &prep.prep_rec)?;
     let core = resolve_core_account(cx.env)?;
     let pns = read_mnt_ns_id(&cx.env.proc_root, None)?;
-    let snap = capture_host_snapshot(cx.env, &rdir, &intent, &pns)?;
+    let snap = capture_host_snapshot(cx.env, &prep.rdir, &prep.intent, &pns)?;
     let ok = [
-        cand.core_uid == core.uid,
-        cand.boot_id == snap.boot_id.to_string(),
-        snap.descriptor_sha256 == intent.descriptor_sha256,
-        snap.installed_hashes == prep_rec.installed_hashes,
+        prep.cand.core_uid == core.uid,
+        prep.cand.boot_id == snap.boot_id.to_string(),
+        snap.descriptor_sha256 == prep.intent.descriptor_sha256,
+        snap.installed_hashes == prep.prep_rec.installed_hashes,
     ]
     .into_iter()
     .all(|v| v);
     if !ok {
         return Err(E::refused("bridge_initial_host_binding_mismatch"));
     }
-    let pl = prepare_payloads(&cand, intent.valid_until_ms)?;
-    let layout = create_operation_layout(&cx.be.report_root, &cx.inp.operation_id, &core, cx.env)?;
+    Ok((pre, core, pns, snap))
+}
+
+fn stage_bridge_context(
+    cx: BridgeCx<'_>,
+    prep: &LoadedPreparation,
+    core: &CoreAccount,
+) -> DRes<(OperationLayout, BridgePayloads)> {
+    let pl = prepare_payloads(&prep.cand, prep.intent.valid_until_ms)?;
+    let layout = create_operation_layout(&cx.be.report_root, &cx.inp.operation_id, core, cx.env)?;
     write_context_files(
         &layout,
-        &core,
+        core,
         cx.env,
         (&pl.pos_req, &pl.neg_req, &pl.neg_manifest),
     )?;
+    Ok((layout, pl))
+}
+
+fn run_bridge_probes(
+    cx: BridgeCx<'_>,
+    ops: &mut impl BridgeOps,
+    core: &CoreAccount,
+    layout: &OperationLayout,
+    snap: &HostSnapshot,
+    ctx: (&str, &str, &BridgePayloads),
+) -> DRes<(ProbeCaseEvidence, ProbeCaseEvidence, ProbeCaseEvidence)> {
+    let (pns, csha, pl) = ctx;
     let mk = |c| {
         let p = ControlPayload::Run {
             prep_sha: cx.inp.prep_sha.clone(),
             bridge_pins: cx.inp.pins.clone(),
-            parent_ns: pns.clone(),
+            parent_ns: pns.to_owned(),
         };
         ControlFrame::new(&cx.inp.operation_id, c, p)
     };
-    let o_ev = ops.host_probe(cx, (&core, &layout, &snap, pl.pos_req.len()))?;
+    let o_ev = ops.host_probe(cx, (core, layout, snap, pl.pos_req.len()))?;
     let p_ev = ops.priv_probe(
         cx,
-        (&snap, &mk(BridgeCase::Positive), &csha, pl.pos_req.len()),
+        (snap, &mk(BridgeCase::Positive), csha, pl.pos_req.len()),
     )?;
     let n_ev = ops.priv_probe(
         cx,
         (
-            &snap,
+            snap,
             &mk(BridgeCase::Negative),
             &pl.neg_manifest_sha,
             pl.neg_req.len(),
         ),
     )?;
-    remove_transient_context_files(&layout)?;
-    if capture_host_snapshot(cx.env, &rdir, &intent, &pns)? != snap {
+    remove_transient_context_files(layout)?;
+    Ok((o_ev, p_ev, n_ev))
+}
+
+fn verify_post_and_publish(
+    cx: BridgeCx<'_>,
+    ops: &mut impl BridgeOps,
+    prep: LoadedPreparation,
+    layout: &OperationLayout,
+    host: (&CoreAccount, &str, HostSnapshot, &ReconcileSummary),
+    probes: (ProbeCaseEvidence, ProbeCaseEvidence, ProbeCaseEvidence),
+) -> DRes<BridgeReceipt> {
+    let (core, pns, snap, pre) = host;
+    if capture_host_snapshot(cx.env, &prep.rdir, &prep.intent, pns)? != snap {
         return Err(E::unknown("host_state_drift_detected"));
     }
-    let post = ops.reconcile(cx, &intent, &prep_rec)?;
+    let post = ops.reconcile(cx, &prep.intent, &prep.prep_rec)?;
     let receipt = BridgeReceipt::verified(
         (&cx.inp.operation_id, &cx.inp.prep_sha, cx.inp.pins.clone()),
-        (&intent, &cand, csha),
-        &core,
+        (&prep.intent, &prep.cand, prep.csha),
+        core,
         snap,
-        (&pre, &post),
-        (o_ev, p_ev, n_ev),
+        (pre, &post),
+        probes,
     );
     publish_bridge_receipt(
-        &layout,
+        layout,
         &receipt,
         cx.env,
         cx.b,
-        &intent,
+        &prep.intent,
         |l| ops.sync_dirs(l),
         prod_quarantine,
     )?;
     Ok(receipt)
+}
+
+fn orchestrate_bridge(cx: BridgeCx<'_>, ops: &mut impl BridgeOps) -> DRes<BridgeReceipt> {
+    let _lock = acquire_bridge_lock(cx)?;
+    let prep = load_and_verify_preparation(cx, ops)?;
+    let (pre, core, pns, snap) = capture_and_verify_initial_host(cx, ops, &prep)?;
+    let (layout, pl) = stage_bridge_context(cx, &prep, &core)?;
+    let probes = run_bridge_probes(cx, ops, &core, &layout, &snap, (&pns, &prep.csha, &pl))?;
+    verify_post_and_publish(cx, ops, prep, &layout, (&core, &pns, snap, &pre), probes)
 }
 
 fn run_bridge_public(args: &[&str]) -> DRes<BridgeReceipt> {
