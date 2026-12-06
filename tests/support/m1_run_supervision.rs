@@ -426,7 +426,10 @@ fn credential_forwarding_follows_the_selected_profile_credential() {
                 "--exact",
                 "m1_run_supervision::tests::credential_forwarding_follows_the_selected_profile_credential",
                 "--test-threads=1",
-            ]).env(CASE, case).env_remove("DEEPSEEK_API_KEY");
+            ])
+            .env(CASE, case)
+            .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY_FILE");
         if case == "present" {
             child.env("DEEPSEEK_API_KEY", "synthetic-forwarding-sentinel");
         }
@@ -454,7 +457,7 @@ fn assert_credential_forwarding(key_present: bool) {
         ] {
             let mut c = Command::new("unused");
             c.env_clear();
-            install_provider_environment(&mut c, phase, &run);
+            install_provider_environment(&mut c, phase, &run).unwrap();
             let entry = c
                 .get_envs()
                 .find(|(k, _)| *k == "DEEPSEEK_API_KEY")

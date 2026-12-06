@@ -28,8 +28,36 @@ still obey their separately admitted caps.
 | Explicit SDK profile | Fixed recipient | Infrastructure credential |
 | --- | --- | --- |
 | `fixture-genai-responses-v1` | `http://127.0.0.1:18083/responses` | Fixed synthetic fixture auth; no provider key |
-| `deepseek-genai-responses-low-v1` | `https://api.deepseek.com/responses` | `DEEPSEEK_API_KEY`; separate fresh authorization required to call |
-| `deepseek-genai-v4-pro-low-v1` | `https://api.deepseek.com/responses` | `DEEPSEEK_API_KEY`; fresh consent must explicitly name Pro |
+| `deepseek-genai-responses-low-v1` | `https://api.deepseek.com/responses` | `DEEPSEEK_API_KEY_FILE` (Linux) or `DEEPSEEK_API_KEY`; separate fresh authorization required to call |
+| `deepseek-genai-v4-pro-low-v1` | `https://api.deepseek.com/responses` | `DEEPSEEK_API_KEY_FILE` (Linux) or `DEEPSEEK_API_KEY`; fresh consent must explicitly name Pro |
+
+For credentialed Genai SDK profiles (`deepseek-genai-responses-low-v1`,
+`deepseek-genai-v4-pro-low-v1`, `deepseek-genai-v4-pro-low-v2`),
+`DEEPSEEK_API_KEY_FILE` selects a Linux protected key file alongside compatible
+historical `DEEPSEEK_API_KEY` environment use:
+
+- **Selector-only handoff**: the supervisor forwards only `DEEPSEEK_API_KEY_FILE`
+  to admitted credentialed SDK decision children and never opens, reads, or
+  copies its bytes into child environment/argv. Credential-free fixtures,
+  acquisition children, unknown explicit profiles, and legacy curl profiles
+  never receive or resolve `DEEPSEEK_API_KEY_FILE`. Retained legacy curl
+  profiles (`deepseek-responses-*` and v1 `autonomous-dns-provider-fixture-v1`)
+  keep their existing `DEEPSEEK_API_KEY` environment behavior.
+- **Linux file policy**: `DEEPSEEK_API_KEY_FILE` requires Linux and an absolute
+  path opened via `openat2` with `NO_SYMLINKS` (rejecting symlinks in any path
+  component), regular file, `nlink == 1`, owner `root` or effective process UID,
+  exact mode `0400` or `0600`, raw content `<= 4096` bytes including at most one
+  trailing LF or CRLF, and one non-empty UTF-8 token with no remaining
+  whitespace or control characters. The file is read as a literal token;
+  dotenv assignments and shell expressions are neither parsed nor evaluated.
+  Store only the raw API key. A `DEEPSEEK_API_KEY=` prefix would become part of
+  the token. Non-Linux file selection refuses safely as `live_key_invalid`.
+- **Conflict and refusal**: when `DEEPSEEK_API_KEY_FILE` is set, `DEEPSEEK_API_KEY`
+  must be absent (including an empty raw variable). Dual-source SDK launch
+  refuses (`live_key_invalid`) without spawning a child, and an empty, missing,
+  unsafe, or malformed file fails inside the SDK boundary (`live_key_invalid`)
+  without falling back to `DEEPSEEK_API_KEY` or sending. Inspect/recover/stop
+  still require neither key nor file selector.
 
 The closed Pro profile uses `deepseek-v4-pro`, low effort, 4096
 reasoning-inclusive output tokens, non-streaming, `store=false` and no tools.
