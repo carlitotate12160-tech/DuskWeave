@@ -283,6 +283,7 @@ fn psql_fractional_timeout_carving_and_exit_classification_reject_zero_and_unkno
         classify_psql_script_output(SubprocessOut {
             code: Some(0),
             stdout: b"ok\n".to_vec(),
+            stderr_bytes: 0,
         })
         .unwrap(),
         "ok\n"
@@ -290,6 +291,7 @@ fn psql_fractional_timeout_carving_and_exit_classification_reject_zero_and_unkno
     let err3 = classify_psql_script_output(SubprocessOut {
         code: Some(3),
         stdout: Vec::new(),
+        stderr_bytes: 0,
     })
     .unwrap_err();
     assert_eq!(
@@ -300,6 +302,7 @@ fn psql_fractional_timeout_carving_and_exit_classification_reject_zero_and_unkno
         let err = classify_psql_script_output(SubprocessOut {
             code,
             stdout: Vec::new(),
+            stderr_bytes: 0,
         })
         .unwrap_err();
         assert_eq!(
@@ -399,6 +402,7 @@ fn process_subprocess_helpers_and_expired_budgets_fail_closed() {
         decode_docker_text(SubprocessOut {
             code: Some(0),
             stdout: b"ok\n".to_vec(),
+            stderr_bytes: 0,
         })
         .unwrap(),
         "ok\n"
@@ -407,6 +411,7 @@ fn process_subprocess_helpers_and_expired_budgets_fail_closed() {
         decode_docker_text(SubprocessOut {
             code: Some(1),
             stdout: Vec::new(),
+            stderr_bytes: 0,
         })
         .unwrap_err()
         .reason,
@@ -416,6 +421,7 @@ fn process_subprocess_helpers_and_expired_budgets_fail_closed() {
         decode_docker_text(SubprocessOut {
             code: Some(0),
             stdout: vec![0xff, 0xfe],
+            stderr_bytes: 0,
         })
         .unwrap_err()
         .reason,
@@ -425,12 +431,14 @@ fn process_subprocess_helpers_and_expired_budgets_fail_closed() {
     check_visudo_exit(SubprocessOut {
         code: Some(0),
         stdout: Vec::new(),
+        stderr_bytes: 0,
     })
     .unwrap();
     assert_eq!(
         check_visudo_exit(SubprocessOut {
             code: Some(1),
             stdout: Vec::new(),
+            stderr_bytes: 0,
         })
         .unwrap_err()
         .reason,
@@ -440,12 +448,14 @@ fn process_subprocess_helpers_and_expired_budgets_fail_closed() {
     check_docker_available_exit(SubprocessOut {
         code: Some(0),
         stdout: Vec::new(),
+        stderr_bytes: 0,
     })
     .unwrap();
     assert_eq!(
         check_docker_available_exit(SubprocessOut {
             code: Some(1),
             stdout: Vec::new(),
+            stderr_bytes: 0,
         })
         .unwrap_err()
         .reason,

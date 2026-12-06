@@ -1,6 +1,7 @@
 //! Autonomous public HTTPS pre-qualification deployment closure (`prepare-deployment`, `reconcile-deployment`).
 
 mod binding;
+mod candidate_bridge;
 mod catalog;
 mod catalog_probes;
 mod catalog_procs;
@@ -356,6 +357,10 @@ pub(super) fn run_reconcile_cli(args: &[&str]) -> ExitCode {
         }
         Err(err) => emit_deploy_error(&err),
     }
+}
+
+pub(super) fn run_candidate_bridge_cli(args: &[&str]) -> ExitCode {
+    candidate_bridge::run_cli(args)
 }
 
 pub(super) fn run_internal_probe_cli(args: &[&str]) -> ExitCode {
