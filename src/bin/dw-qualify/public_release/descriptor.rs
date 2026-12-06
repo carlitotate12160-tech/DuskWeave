@@ -10,8 +10,8 @@ pub(super) const SCHEMA_REVISION: &str = "0041";
 pub(super) const PURPOSE: &str = "LIVE";
 pub(super) const RUN_PROFILE: &str = "autonomous-https-genai-live-v1";
 pub(super) const PLATFORM: &str = "linux/arm64";
-pub(super) const RELEASE_BASELINE_COMMIT: &str = "fda3c043ef5a4988f8cb94f5be760d01a6a58d39";
-pub(super) const RELEASE_BASELINE_TREE: &str = "163c1bb855594cd551fe17e7e13a2c1c0c5f14e9";
+pub(super) const RELEASE_BASELINE_COMMIT: &str = "3da64de9df947ba5dbc4486dc51408b4939b5b93";
+pub(super) const RELEASE_BASELINE_TREE: &str = "65be81af04354a5d443997ffacbb8d43b7a96355";
 pub(super) const PUBLIC_ROOT_VERSION: &str = "curl-cacert-2026-11-05";
 pub(super) const PUBLIC_ROOT_SHA256: &str =
     "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285";
