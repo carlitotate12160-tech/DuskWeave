@@ -39,6 +39,7 @@ use probe::{
 use protocol::{BridgeCase, ControlFrame, ControlPayload};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use verify::{run_orig_reconcile, verify_bridge_identity};
 
@@ -148,6 +149,27 @@ trait BridgeOps {
 
 struct ProdBridgeOps;
 
+fn wait_host_probe_quiescence(env: &DeployEnv, b: OperationBudget) -> DRes<()> {
+    let settle = b
+        .command_window()?
+        .remaining_work()
+        .min(Duration::from_secs(5));
+    let end = Instant::now() + settle;
+    loop {
+        match check_quiescence(env, true, b) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.reason == "active_runtime_processes_present" => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(E::unknown("host_probe_disposal_unresolved"));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl BridgeOps for ProdBridgeOps {
     fn verify(&mut self, cx: BridgeCx<'_>, i: &PreparationIntent) -> DRes<()> {
         verify_bridge_identity(&cx.be.source_root, cx.env, &cx.inp.pins, i, cx.b)
@@ -171,7 +193,7 @@ impl BridgeOps for ProdBridgeOps {
         let req = l.context_dir_path.join(REQ_POSITIVE_LEAF);
         let dsn = l.context_dir_path.join(STOP_DSN_LEAF);
         let out = run_core_probe(&bin, core, &req, &dsn, cx.b)?;
-        check_quiescence(cx.env, true, cx.b)?;
+        wait_host_probe_quiescence(cx.env, cx.b)?;
         Ok(ProbeCaseEvidence {
             disposition: classify_negative_exit(&out)?,
             exit_code: out.code.unwrap_or(-1),
