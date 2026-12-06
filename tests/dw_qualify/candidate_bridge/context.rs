@@ -418,19 +418,8 @@ fn pid_ns_match_and_disposal_never_mask_unreadable_or_malformed_start_ticks() {
     let _ = fs::remove_dir_all(&proc2);
 }
 
-#[test]
-fn spawn_followed_by_start_ticks_inspection_error_still_reaps_child() {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 30"])
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().expect("spawn sleeper");
-    let pid_i32 = child.id() as i32;
-    let (ps, _cs) = UnixStream::pair().unwrap();
-    let env = DeployEnv::production();
-    let snap = HostSnapshot {
+fn dummy_snap() -> HostSnapshot {
+    HostSnapshot {
         boot_id: Uuid::new_v4(),
         parent_mnt_ns: PARENT_NS.into(),
         active_manifest: HostFileIdentity {
@@ -440,14 +429,31 @@ fn spawn_followed_by_start_ticks_inspection_error_still_reaps_child() {
         preparation_hashes: BTreeMap::new(),
         installed_hashes: BTreeMap::new(),
         descriptor_sha256: "e".repeat(64),
-    };
+    }
+}
+
+fn spawn_sh(script: &str, stdin: Stdio) -> std::process::Child {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script])
+        .process_group(0)
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().expect("spawn sh")
+}
+
+#[test]
+fn spawn_followed_by_start_ticks_inspection_error_still_reaps_child() {
+    let mut child = spawn_sh("sleep 30", Stdio::null());
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
+    let (ps, _cs) = UnixStream::pair().unwrap();
     let win =
         CommandWindow::from_durations(Duration::from_secs(2), Duration::from_millis(500)).unwrap();
     let err = drive_spawned_context(
         &mut child,
         ps,
-        &env,
-        &snap,
+        &DeployEnv::production(),
+        &dummy_snap(),
         &sample_run(BridgeCase::Positive),
         &"f".repeat(64),
         1036,
@@ -459,9 +465,33 @@ fn spawn_followed_by_start_ticks_inspection_error_still_reaps_child() {
         (err.status, err.reason.as_str()),
         (DeployStatus::Unknown, "injected_start_ticks_error")
     );
-    let pid = Pid::from_raw(pid_i32).unwrap();
     assert!(matches!(
         test_kill_process(pid),
         Err(rustix::io::Errno::SRCH)
     ));
+}
+
+#[test]
+fn early_child_exit_reports_eof_fast_without_waiting_socket_timeout() {
+    let (ps, cs) = UnixStream::pair().unwrap();
+    ps.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    ps.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut child = spawn_sh("exit 1", Stdio::from(std::os::fd::OwnedFd::from(cs)));
+    let t0 = Instant::now();
+    let win =
+        CommandWindow::from_durations(Duration::from_secs(5), Duration::from_millis(500)).unwrap();
+    let err = drive_spawned_context(
+        &mut child,
+        ps,
+        &DeployEnv::production(),
+        &dummy_snap(),
+        &sample_run(BridgeCase::Positive),
+        &"f".repeat(64),
+        1036,
+        win,
+        |_, _| Ok(42),
+    )
+    .unwrap_err();
+    assert_eq!(err.status, DeployStatus::Unknown);
+    assert!(t0.elapsed() < Duration::from_secs(2));
 }

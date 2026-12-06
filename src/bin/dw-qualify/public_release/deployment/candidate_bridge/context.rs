@@ -159,6 +159,7 @@ pub(super) fn run_private_context(
     let mut child = cmd
         .spawn()
         .map_err(|_| E::blocked("unshare_private_mount_ns_spawn_failed"))?;
+    drop(cmd);
     drive_spawned_context(
         &mut child,
         ps,

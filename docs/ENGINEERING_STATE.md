@@ -183,11 +183,14 @@ profiles and M0 consumers.
 
 **Next product action:** Complete delivery review and exact-head CI for
 `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1` (operator-only candidate bridge over
-retained unapplied preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`). After
-reviewed and authorized merge, proceed to separate public native
-containment/egress, acquisition STOP/deadline/UNKNOWN/disposal qualification,
-and explicit qualification publication/activation before any separately
-assigned and authorized bounded apex+www HEAD-first pilot using fresh
+retained unapplied preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`; native
+bridge proof is currently `BLOCKED_NATIVE` because the installed debug-profile
+runtime binaries exceed `duskweave`'s 1000 ms `HostQualify` read timeout on
+pica-arm-01). After reviewed and authorized merge and release-profile
+repackaging/re-preparation, re-run the bridge proof and proceed to separate
+public native containment/egress, acquisition STOP/deadline/UNKNOWN/disposal
+qualification, and explicit qualification publication/activation before any
+separately assigned and authorized bounded apex+www HEAD-first pilot using fresh
 owner-admitted DNS, actual Pro-v2, consent, disclosure, concrete window, and
 shared domain budgets. Same-run public DNS acquisition/refresh remains deferred;
 AUD-005 remains after pilot review and before another capability; native

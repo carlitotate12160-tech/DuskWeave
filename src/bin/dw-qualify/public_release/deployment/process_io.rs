@@ -366,6 +366,7 @@ pub(super) fn run_command_window(
     let mut child = cmd
         .spawn()
         .map_err(|_| DeployError::unknown(format!("{tag}_spawn_failed")))?;
+    drop(cmd);
     let pgid = child.id();
     let res = collect_child(&mut child, window.work_end, tag);
     if res.is_err() {
