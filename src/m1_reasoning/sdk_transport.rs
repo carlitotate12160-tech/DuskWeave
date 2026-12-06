@@ -77,6 +77,9 @@ fn sdk_client(left: Duration) -> Res<Client> {
         .map_err(|_| "inference_transport_unavailable")
 }
 fn infrastructure_key(profile: profiles::Profile) -> Res<String> {
+    if profile.backend != Backend::Genai {
+        return Err("inference_unsupported_profile");
+    }
     let Some(variable) = profile.connection.credential_environment else {
         return matches!(
             profile.name,
@@ -85,11 +88,7 @@ fn infrastructure_key(profile: profiles::Profile) -> Res<String> {
         .then(|| FIXTURE_KEY.to_owned())
         .ok_or("inference_unsupported_profile");
     };
-    let key = std::env::var(variable).map_err(|_| "live_key_missing")?;
-    if key.is_empty() || key.chars().any(|c| c.is_control()) {
-        return Err("live_key_invalid");
-    }
-    Ok(key)
+    super::provider_key::resolve(variable)
 }
 fn service_target(profile: profiles::Profile, key: &str) -> Res<ServiceTarget> {
     if profile.backend != Backend::Genai
@@ -375,6 +374,9 @@ fn exchange(
         .ok_or("provider_cancelled_uncertain")
 }
 
+#[cfg(test)]
+#[path = "../../tests/support/m1_provider_key_sdk.rs"]
+mod provider_key_tests;
 #[cfg(test)]
 #[path = "../../tests/support/m1_genai_transport.rs"]
 mod tests;

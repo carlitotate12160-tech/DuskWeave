@@ -105,15 +105,16 @@ document or owner direction is proposed, not accepted.
 
 ## 6. Current slices and next action
 
-**Active work:** [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
-(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`, active correction
-`DW-PR180-TERMINAL-SYNC-FAILURE-R1` over the retained `f11c90b`
-terminal-deadline and fixture-custody increments; unified terminal-tail
-`UNKNOWN` disposition for journal post-rename fsync and final report-sync
-errors, failed-failure-publication `UNKNOWN` handling, and external delivery
-review plus disposition of the two CodeRabbit fixture-concurrency threads remain
-required before merge)
-extends opt-in
+**Active work:** `DW-M1-SDK-PROVIDER-KEY-FILE-R1` (`fix/m1-sdk-provider-key-file-r1`,
+over merged [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
+/ `efb6605c1160201664eb76990e0d1e403f8bc10e`) extends the credentialed Genai
+SDK path with explicit Linux protected provider-key file loading
+(`DEEPSEEK_API_KEY_FILE`): the supervisor forwards only the non-secret selector
+to admitted credentialed SDK decision children, refuses dual-source conflicts
+before spawning, and resolves/validates the protected file inside the SDK
+boundary without fallback while preserving historical `DEEPSEEK_API_KEY`,
+credential-free fixtures, and legacy curl profiles. Prior merged PR #180
+(`DW-M1-PUBLIC-HTTPS-DEPLOYMENT-CLOSURE-R1`) extended opt-in
 `dw-qualify public-release` (`--features operator-tooling`, Linux) with
 `prepare-deployment` (`PREPARED_UNAPPLIED`) and fresh-process read-only
 `reconcile-deployment` (`CONSISTENT_UNAPPLIED`) over the
@@ -170,18 +171,16 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Complete the terminal-sync correction verification, the
-native Oracle `operator-tooling` gate, exact-head CI, external delivery review,
-and disposition of the two fixture-concurrency threads for
-[PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180).
-Subsequent assigned work covers remaining necessary release-tooling
-prerequisites (including provider-key file
-loading where required by the selected release), followed by native
-host/root/network qualification on the prepared public release before any
-separately authorized first target/provider pilot using fresh owner-admitted
-DNS, actual Pro-v2, consent, disclosure, and finite budget. Same-run public DNS
-acquisition/refresh remains deferred; native host/root/network release
-qualification, historical evidence gaps, and M1 seal remain closed/unclaimed.
+**Next product action:** Complete delivery review and exact-head CI for
+`DW-M1-SDK-PROVIDER-KEY-FILE-R1`. After reviewed and authorized merge, proceed
+through final release selection -> prepare/reconcile without activation ->
+native host/root/network release qualification on the prepared public release
+before any separately authorized bounded apex+www HEAD-first pilot using fresh
+owner-admitted DNS, actual Pro-v2, consent, disclosure, concrete window, and
+shared domain budgets. Same-run public DNS acquisition/refresh remains deferred;
+AUD-005 remains after pilot review and before another capability; native
+host/root/network release qualification, historical evidence gaps, and M1 seal
+remain closed/unclaimed.
 
 ## 7. Unresolved constraints
 

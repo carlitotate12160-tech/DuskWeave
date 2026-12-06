@@ -1191,7 +1191,9 @@ protocol adaptation and data custody.
 - Explicit OpenAIResp routing: the adapter supplies a complete
   `ServiceTarget` — `Endpoint::from_static("https://api.deepseek.com/")`
   resolving to the `/responses` suffix, `AuthData::from_single` containing
-  the key read from the explicitly configured credential variable, and
+  the key resolved from the explicitly configured credential source
+  (`DEEPSEEK_API_KEY_FILE` on Linux when selected, otherwise the profile's
+  credential environment variable), and
   `ModelIden::new(AdapterKind::OpenAIResp, profile.settings.model)`. Name inference
   would resolve `deepseek-*` to the chat-completions DeepSeek adapter, so
   routing is bound explicitly from the admitted permission's
@@ -1226,7 +1228,16 @@ protocol adaptation and data custody.
   requires executed per-call evidence, not a preflight estimate.
 - Credential custody: the key stays in adapter-only infrastructure secret
   configuration selected by the explicit profile, outside the pack, intent,
-  SQL, diagnostics and receipts; no ambient credential discovery. Raw
+  SQL, diagnostics and receipts; no ambient credential discovery. Credentialed
+  SDK profiles admit `DEEPSEEK_API_KEY_FILE` on Linux (enforcing single-source
+  selection with `DEEPSEEK_API_KEY` absent, an absolute non-symlink regular
+  file, `nlink == 1`, root or process EUID owner, mode `0400`/`0600`, a
+  4096-byte raw bound, and one non-empty UTF-8 token) alongside compatible
+  historical raw-environment use; the supervisor passes only the selector to
+  admitted credentialed SDK decision children, and the SDK resolves and
+  validates the file inside its boundary without fallback. Credential-free
+  fixtures, acquisition children and legacy profiles never resolve or receive
+  the file selector. Raw
   request/response/error/reasoning content stays transient inside the
   adapter: `ChatResponse.reasoning_content`, `captured_raw_body`, error
   bodies and the SDK's `tracing::trace!` payloads never leave the boundary,
