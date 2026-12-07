@@ -5,6 +5,7 @@ mod candidate_bridge;
 mod catalog;
 mod catalog_probes;
 mod catalog_procs;
+mod dev_deploy;
 mod env;
 mod files;
 mod host;
@@ -371,6 +372,10 @@ pub(super) fn try_run_cli(cmd: &str, rest: &[&str]) -> Option<ExitCode> {
         "__internal-pg-probe" => Some(run_internal_probe_cli(rest)),
         _ => None,
     }
+}
+
+pub(super) fn run_dev_deploy_cli(args: &[&str]) -> ExitCode {
+    dev_deploy::run_cli(args)
 }
 
 #[cfg(test)]

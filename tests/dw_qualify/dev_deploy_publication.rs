@@ -1,0 +1,302 @@
+//! Publication faults, native witness/quarantine unit tests, SQL lost-ACK, durability, and `--inspect`.
+
+use super::super::super::descriptor::{BINARY_MEMBERS, sha256_hex};
+use super::super::dev_deploy::{
+    DevDeployRequest, classify_sentinel_output_for_test, clear_test_hooks,
+    create_manifest_for_test, observe_existing_manifest_for_test, quarantine_failure_for_test,
+    run_dev_deploy, run_dev_inspect_with_now, validate_witness_for_test,
+};
+use super::super::host::{CoreAccount, HostSinks, observe_boot_id, resolve_core_account};
+use super::super::input::{DeployError, DeployStatus, new_random_uuid_v4, system_now_ms};
+use super::super::process_io::SubprocessOut;
+use super::super::test_hooks;
+use super::deployment_fixture::TestWorkspace;
+use super::dev_deploy::helpers;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn dev_deploy_unit_native_witness_and_manifest_profile_validation() {
+    let ws = TestWorkspace::create("dd_u_wit", false, false);
+    let env = ws.deploy_env(false);
+    let now = 1_796_000_000_000i64;
+    let nreq = helpers::sample_native_req(&ws.root);
+    let good = helpers::build_witness_bytes(&nreq, true, true, true, None);
+    assert!(validate_witness_for_test(&good, &nreq).is_ok());
+    let mut bad_req = nreq.clone();
+    bad_req.nonce = "ffffffffffffffffffffffffffffffff".into();
+    let bad_nonce = helpers::build_witness_bytes(&bad_req, true, true, true, None);
+    assert_eq!(
+        validate_witness_for_test(&bad_nonce, &nreq)
+            .unwrap_err()
+            .reason,
+        "native_witness_identity_or_state_mismatch"
+    );
+    let bad_disp = helpers::build_witness_bytes(&nreq, false, true, true, None);
+    assert!(validate_witness_for_test(&bad_disp, &nreq).is_err());
+    let bad_scen = helpers::build_witness_bytes(
+        &nreq,
+        true,
+        true,
+        true,
+        Some("negative_revoke_including_established"),
+    );
+    assert_eq!(
+        validate_witness_for_test(&bad_scen, &nreq)
+            .unwrap_err()
+            .reason,
+        "native_witness_scenario_failed"
+    );
+
+    assert!(
+        !observe_existing_manifest_for_test(&env, now)
+            .unwrap()
+            .record
+            .present
+    );
+    helpers::write_manifest_file(
+        &ws.active_manifest,
+        "autonomous-https-genai-live-v1",
+        "LIVE",
+        now - 5000,
+    );
+    assert!(
+        observe_existing_manifest_for_test(&env, now)
+            .unwrap()
+            .record
+            .present
+    );
+    helpers::write_manifest_file(
+        &ws.active_manifest,
+        "autonomous-https-genai-live-v1",
+        "LIVE",
+        now + 5000,
+    );
+    assert_eq!(
+        observe_existing_manifest_for_test(&env, now)
+            .unwrap_err()
+            .reason,
+        "active_manifest_still_unexpired"
+    );
+
+    let ok_out = SubprocessOut {
+        code: Some(1),
+        stdout: b"config_owner=core\nerror=missing_database_url_file\n".to_vec(),
+        stderr_bytes: 0,
+    };
+    assert!(classify_sentinel_output_for_test(&ok_out).is_ok());
+    let bad_err = SubprocessOut {
+        stderr_bytes: 1,
+        ..ok_out
+    };
+    assert!(classify_sentinel_output_for_test(&bad_err).is_err());
+}
+
+#[test]
+fn dev_deploy_unit_quarantine_unresolved_invalidation_and_inspect() {
+    let ws = TestWorkspace::create("dd_u_q", false, false);
+    let env = ws.deploy_env(false);
+    let now = 1_796_000_000_000i64;
+    let op_id = new_random_uuid_v4().unwrap().to_string();
+    let op_dir_path = ws.report_root.join(&op_id);
+    fs::create_dir_all(&op_dir_path).unwrap();
+    fs::set_permissions(&op_dir_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let op_fd = super::super::super::custody::open_dir_nofollow(
+        &op_dir_path,
+        &env.expected_uids,
+        &env.stop_at,
+    )
+    .unwrap();
+    let art = helpers::write_dev_artifacts(&ws.root, "art_q", 5);
+    let nat = helpers::write_native_exe(&ws.root, "nat_q");
+    let req: DevDeployRequest = serde_json::from_value(helpers::build_req_json(
+        &ws,
+        &op_id,
+        &art,
+        &nat,
+        now - 1000,
+        now + 60_000,
+        "1.1.1.1",
+    ))
+    .unwrap();
+    let installed = BINARY_MEMBERS
+        .iter()
+        .map(|&n| (n.to_owned(), sha256_hex(&fs::read(art.join(n)).unwrap())))
+        .collect();
+    let host = HostSinks {
+        core: CoreAccount {
+            uid: 65534,
+            gid: 65534,
+        },
+        boot_id: observe_boot_id(&env).unwrap(),
+    };
+    let _ = create_manifest_for_test(&env, &op_fd, &req, &installed, &host).unwrap();
+
+    test_hooks::set_env(Some(env.clone()));
+    test_hooks::set_fail_stage(Some("manifest_disable".to_owned()));
+    let err = quarantine_failure_for_test(
+        &env,
+        &op_fd,
+        &op_id,
+        DeployError::unknown("sql_lost_ack"),
+        true,
+        "sql_qualification",
+    );
+    test_hooks::set_fail_stage(None);
+    test_hooks::set_env(None);
+    assert_eq!(err.status, DeployStatus::Unknown);
+    assert!(
+        err.reason.contains("manifest_invalidation_unresolved"),
+        "{err:?}"
+    );
+    assert!(ws.active_manifest.exists(), "manifest remained present");
+    let insp = run_dev_inspect_with_now(&op_id, &env, now).unwrap();
+    assert_eq!(
+        insp.effective_disposition,
+        "UNKNOWN_UNRESOLVED_ACTIVE_MANIFEST_PRESENT"
+    );
+    assert!(!insp.failure_record.unwrap().runtime_refusal_guaranteed);
+}
+
+#[test]
+fn dev_deploy_fault_staging_disables_old_manifest_never_restores() {
+    let ws = TestWorkspace::create("dd_stg", true, true);
+    let env = ws.deploy_env(false);
+    let now = system_now_ms().unwrap();
+    let op_id = new_random_uuid_v4().unwrap().to_string();
+    let core = resolve_core_account(&env).unwrap();
+    let _ = helpers::provision_test_pg(&env, &op_id, &core);
+    helpers::write_manifest_file(
+        &ws.active_manifest,
+        "autonomous-https-genai-live-v1",
+        "LIVE",
+        now - 10_000,
+    );
+    let art = helpers::write_dev_artifacts(&ws.root, "art_s", 10);
+    let nat = helpers::write_native_exe(&ws.root, "nat_s");
+    let req = helpers::write_protected_req(
+        &ws,
+        "reqs.json",
+        &op_id,
+        &art,
+        &nat,
+        now - 10_000,
+        now + 120_000,
+    );
+
+    test_hooks::set_env(Some(env.clone()));
+    test_hooks::set_fail_stage(Some("after_stage_sync".to_owned()));
+    let err = run_dev_deploy(&["--input", req.to_str().unwrap()], &env, now).unwrap_err();
+    test_hooks::set_fail_stage(None);
+    test_hooks::set_env(None);
+    assert_eq!(err.status, DeployStatus::Incomplete);
+    assert!(
+        !ws.active_manifest.exists(),
+        "old manifest must remain disabled after install fault"
+    );
+    assert!(
+        ws.report_root
+            .join(&op_id)
+            .join("install-backup/backup-manifest.json")
+            .exists()
+    );
+}
+
+#[test]
+fn dev_deploy_fault_host_qualify_refusal_quarantines_manifest_and_inspect() {
+    let ws = TestWorkspace::create("dd_hq", true, true);
+    let env = ws.deploy_env(false);
+    let now = system_now_ms().unwrap();
+    let op_id = new_random_uuid_v4().unwrap().to_string();
+    let core = resolve_core_account(&env).unwrap();
+    let _ = helpers::provision_test_pg(&env, &op_id, &core);
+    let art = helpers::write_dev_artifacts(&ws.root, "art_h", 11);
+    let nat = helpers::write_native_exe(&ws.root, "nat_h");
+    let req = helpers::write_protected_req(
+        &ws,
+        "reqh.json",
+        &op_id,
+        &art,
+        &nat,
+        now - 10_000,
+        now + 120_000,
+    );
+
+    helpers::install_sentinel_fail_hooks();
+    let err = run_dev_deploy(&["--input", req.to_str().unwrap()], &env, now).unwrap_err();
+    clear_test_hooks();
+    assert_eq!(err.status, DeployStatus::Incomplete);
+    assert!(!ws.active_manifest.exists());
+    let insp = run_dev_inspect_with_now(&op_id, &env, now).unwrap();
+    assert_eq!(insp.effective_disposition, "FAILED_MANIFEST_DISABLED");
+    assert!(insp.failure_record.unwrap().runtime_refusal_guaranteed);
+}
+
+#[test]
+fn dev_deploy_fault_sql_lost_ack_confirmed_disablement_and_inspect() {
+    let ws = TestWorkspace::create("dd_ack", true, true);
+    let env = ws.deploy_env(false);
+    let now = system_now_ms().unwrap();
+    let op1 = new_random_uuid_v4().unwrap().to_string();
+    let core = resolve_core_account(&env).unwrap();
+    let _ = helpers::provision_test_pg(&env, &op1, &core);
+    let art = helpers::write_dev_artifacts(&ws.root, "art_a", 12);
+    let nat = helpers::write_native_exe(&ws.root, "nat_a");
+    let req1 = helpers::write_protected_req(
+        &ws,
+        "reqa1.json",
+        &op1,
+        &art,
+        &nat,
+        now - 10_000,
+        now + 120_000,
+    );
+
+    helpers::install_pass_hooks();
+    test_hooks::set_env(Some(env.clone()));
+    test_hooks::set_fail_stage(Some("sql_lost_ack".to_owned()));
+    let err_a = run_dev_deploy(&["--input", req1.to_str().unwrap()], &env, now).unwrap_err();
+    test_hooks::set_fail_stage(None);
+    test_hooks::set_env(None);
+    clear_test_hooks();
+    assert_eq!(err_a.status, DeployStatus::Unknown);
+    assert!(err_a.reason.contains("manifest_disabled"), "{err_a:?}");
+    assert!(!ws.active_manifest.exists());
+    let insp_a = run_dev_inspect_with_now(&op1, &env, now).unwrap();
+    assert_eq!(
+        insp_a.effective_disposition,
+        "MANIFEST_DISABLED_SQL_COMMITTED_REFUSED"
+    );
+    assert!(insp_a.sql_row.is_some());
+}
+
+#[test]
+fn dev_deploy_fault_final_sync_deadline_quarantines_and_never_returns_ready() {
+    let ws = TestWorkspace::create("dd_fin", true, true);
+    let env = ws.deploy_env(false);
+    let now = system_now_ms().unwrap();
+    let op_id = new_random_uuid_v4().unwrap().to_string();
+    let core = resolve_core_account(&env).unwrap();
+    let _ = helpers::provision_test_pg(&env, &op_id, &core);
+    let art = helpers::write_dev_artifacts(&ws.root, "art_f", 13);
+    let nat = helpers::write_native_exe(&ws.root, "nat_f");
+    let req = helpers::write_protected_req(
+        &ws,
+        "reqf.json",
+        &op_id,
+        &art,
+        &nat,
+        now - 10_000,
+        now + 120_000,
+    );
+
+    helpers::install_pass_hooks();
+    test_hooks::set_env(Some(env.clone()));
+    test_hooks::set_fail_stage(Some("final_sync_or_deadline".to_owned()));
+    let err = run_dev_deploy(&["--input", req.to_str().unwrap()], &env, now).unwrap_err();
+    test_hooks::set_fail_stage(None);
+    test_hooks::set_env(None);
+    clear_test_hooks();
+    assert_eq!(err.status, DeployStatus::Unknown);
+    assert!(!ws.active_manifest.exists());
+}

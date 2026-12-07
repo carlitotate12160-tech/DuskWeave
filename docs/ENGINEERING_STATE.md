@@ -112,7 +112,12 @@ and [ADR-015 section 8](adr/ADR-015-execution-boundary.md#8-mvp-dev-host-deliver
 The unimplemented `DW-M1-PUBLIC-HTTPS-RUNTIME-RELEASE-R2` and
 `DW-M1-PUBLIC-HTTPS-R2-CLOSURE-R1` assignments are superseded as next work;
 do not restart their fixed-slot rollover, repinning or artifact-only handoffs.
-This direction has no delivered dev-lane implementation or new live authority.
+This repository candidate (`DW-M1-DEV-HOST-DEPLOY-R1`) implements
+`dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
+and read-only `--inspect --operation-id UUID` plus the embedded
+`dw-boundary-launcher` native boundary verifier (`dev_host_native`); host
+activation on `pica-arm-01` and live SQL/Docker qualification are not claimed
+until executed on coordinated host/CI infrastructure.
 
 **Latest merged delivery:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
 [PR #183](https://github.com/carlitotate12160-tech/DuskWeave/pull/183), candidate
@@ -191,14 +196,15 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Deliver one dev-host operation through the existing
-operator, launcher and admission owners: deploy the reviewed candidate, verify
-its current binding and actual public boundary, then run the explicitly
-authorized bounded functional episode. Reuse compatible owned dev DB/roles;
-do not require formal release packaging/pinning or separate artifact-only
-delivery between these steps. The dev lane must be implemented and reviewed;
-public execution still requires current qualification and SQL authority.
-Retain the R1 native `BLOCKED_NATIVE` observation: debug binaries exceeded the
+**Next product action:** Review and merge `DW-M1-DEV-HOST-DEPLOY-R1`, run
+`dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
+with release-profile ARM64 artifacts on coordinated `pica-arm-01` to establish
+a current `READY_DEV_HOST` binding reusing `dw_native_public_https_deploy_r1_20261202`
+and `/etc/duskweave/m1/public-https-deployment-r1`, then invoke
+`duskweave m1-run` directly for the separately authorized bounded apex+www
+HEAD-first functional episode (using current DB file selectors and protected
+`DEEPSEEK_API_KEY_FILE`; no extra package/prepare/reconcile/bridge packet is
+required between deploy and run). Retain the R1 native `BLOCKED_NATIVE` observation: debug binaries exceeded the
 1000 ms `HostQualify` read window on pica-arm-01; this is not the HTTPS attempt
 deadline or current-candidate native evidence. Retained preparation
 `06696693-5b7b-4af4-8d22-5e38e8098bee` expires at

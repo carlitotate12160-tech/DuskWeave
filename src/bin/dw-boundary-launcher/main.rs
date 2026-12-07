@@ -29,6 +29,10 @@ fn main() {
     std::process::exit(run());
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/dw_qualify/dev_host_native.rs"]
+mod dev_host_native;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -285,3 +285,77 @@ fn probe_one_role_acl(client: &mut Client, key: &str, err_status: DeployStatus) 
         check_terrain_probe(key, res, err_status)
     })
 }
+
+pub(super) const DEV_ACTIVE_STATE_CHECKS: [(&str, &str); 4] = [
+    (
+        "SELECT count(*) FROM execution.autonomous_control WHERE status = 'running'",
+        "active_autonomous_control_present",
+    ),
+    (
+        "SELECT count(*) FROM execution.session_fences WHERE phase <> 'idle' OR operation_id IS NOT NULL",
+        "active_session_fence_present",
+    ),
+    (
+        "SELECT count(*) FROM execution.https_loop_steps WHERE status IN ('pending','decision_running','decision_completed','acquisition_pending','acquisition_running') OR protection_state = 'protected'",
+        "active_or_protected_https_steps_present",
+    ),
+    (
+        "SELECT count(*) FROM execution.live_effect_control WHERE phase <> 'closed' OR NOT disposal_confirmed",
+        "active_or_unconfirmed_effect_control_present",
+    ),
+];
+
+pub(super) const DEV_CURRENT_GRANTS_SQL: &str = "SELECT count(*) FROM execution.live_qualifications WHERE valid_until_ms > LEAST($1, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint)";
+
+pub(super) fn verify_zero_count(
+    client: &mut Client,
+    sql: &str,
+    params: &[&(dyn postgres::types::ToSql + Sync)],
+    err_status: DeployStatus,
+    query_prefix: &str,
+    tag: &str,
+    nz_prefix: &str,
+) -> DRes<()> {
+    let cnt: i64 = client
+        .query_one(sql, params)
+        .and_then(|row| row.try_get(0))
+        .map_err(|_| DeployError::at(err_status, format!("{query_prefix}:{tag}")))?;
+    if cnt != 0 {
+        return Err(DeployError::at(
+            err_status,
+            if nz_prefix.is_empty() {
+                tag.to_owned()
+            } else {
+                format!("{nz_prefix}:{tag}")
+            },
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_dev_reusable_state(
+    client: &mut Client,
+    err_status: DeployStatus,
+    now_ms: i64,
+) -> DRes<()> {
+    for (sql, reason) in DEV_ACTIVE_STATE_CHECKS {
+        verify_zero_count(
+            client,
+            sql,
+            &[],
+            err_status,
+            "dev_state_check_failed",
+            reason,
+            "",
+        )?;
+    }
+    verify_zero_count(
+        client,
+        DEV_CURRENT_GRANTS_SQL,
+        &[&now_ms],
+        err_status,
+        "dev_state_check_failed",
+        "current_qualification_grant_present",
+        "",
+    )
+}

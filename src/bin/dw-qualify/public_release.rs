@@ -367,6 +367,10 @@ pub(super) fn run(args: &[&str]) -> ExitCode {
     }
 }
 
+pub(super) fn run_dev_deploy(args: &[&str]) -> ExitCode {
+    deployment::run_dev_deploy_cli(args)
+}
+
 #[cfg(test)]
 #[path = "../../../tests/dw_qualify/public_release.rs"]
 mod tests;

@@ -1,6 +1,9 @@
 //! Read-only cluster ownership checks and worker-side PostgreSQL 0041 catalog + 7-login probes.
 
-use super::catalog_probes::{connect_login, probe_login_capabilities};
+pub(super) use super::catalog_probes::{
+    DEV_ACTIVE_STATE_CHECKS, DEV_CURRENT_GRANTS_SQL, verify_dev_reusable_state,
+};
+use super::catalog_probes::{connect_login, probe_login_capabilities, verify_zero_count};
 use super::catalog_procs::{extract_required_bool, verify_29_procs_and_acls};
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
 use super::probe_worker::run_bounded_pg_probe;
@@ -245,19 +248,15 @@ fn verify_roles_and_object_owners(
 
 fn verify_zero_rows(client: &mut Client, err_status: DeployStatus) -> DRes<()> {
     for tbl in EMPTY_TABLES {
-        let q = format!("SELECT count(*) FROM {tbl}");
-        let row = client
-            .query_one(&q, &[])
-            .map_err(|_| DeployError::at(err_status, format!("empty_table_check_failed:{tbl}")))?;
-        let cnt: i64 = row
-            .try_get(0)
-            .map_err(|_| DeployError::at(err_status, format!("empty_table_check_failed:{tbl}")))?;
-        if cnt != 0 {
-            return Err(DeployError::at(
-                err_status,
-                format!("table_not_empty:{tbl}"),
-            ));
-        }
+        verify_zero_count(
+            client,
+            &format!("SELECT count(*) FROM {tbl}"),
+            &[],
+            err_status,
+            "empty_table_check_failed",
+            tbl,
+            "table_not_empty",
+        )?;
     }
     Ok(())
 }
@@ -270,29 +269,56 @@ fn verify_admin_session(
     let row = admin
         .query_one("SELECT session_user::text, current_database()::text", &[])
         .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
-    let su: String = row
-        .try_get(0)
-        .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
-    let db: String = row
-        .try_get(1)
-        .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
-    if (su, db) != (doc.admin_role.clone(), doc.database.clone()) {
+    let pair = (|| -> Result<(String, String), postgres::Error> {
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    })()
+    .map_err(|_| DeployError::at(err_status, "admin_identity_probe_failed"))?;
+    if pair != (doc.admin_role.clone(), doc.database.clone()) {
         return Err(DeployError::at(err_status, "admin_identity_mismatch"));
     }
     Ok(())
 }
 
-fn verify_admin_catalog(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<()> {
+fn verify_admin_and_state<F>(
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+    state_check: &F,
+) -> DRes<()>
+where
+    F: Fn(&mut Client) -> DRes<()>,
+{
     let mut admin = connect_login(&doc.admin_dsn, "admin", err_status)?;
     verify_admin_session(&mut admin, doc, err_status)?;
     verify_roles_and_object_owners(&mut admin, doc, err_status)?;
-    verify_zero_rows(&mut admin, err_status)?;
-    verify_29_procs_and_acls(&mut admin, doc, err_status)
+    verify_29_procs_and_acls(&mut admin, doc, err_status)?;
+    state_check(&mut admin)
 }
 
-fn verify_admin_zero_rows_again(doc: &OwnerCustodyDoc, err_status: DeployStatus) -> DRes<()> {
-    let mut admin = connect_login(&doc.admin_dsn, "admin_post", err_status)?;
-    verify_zero_rows(&mut admin, err_status)
+fn run_admin_and_login_probes<F>(
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+    state_check: F,
+) -> DRes<BTreeMap<String, String>>
+where
+    F: Fn(&mut Client) -> DRes<()>,
+{
+    verify_admin_and_state(doc, err_status, &state_check)?;
+    let mut out = BTreeMap::from([("admin".to_owned(), doc.admin_role.clone())]);
+    out.extend(probe_login_capabilities(doc, err_status)?);
+    let mut admin_post = connect_login(&doc.admin_dsn, "admin_post", err_status)?;
+    state_check(&mut admin_post)?;
+    Ok(out)
+}
+
+/// Runs compatible admin catalog, active-state/grant, and 7-login probes for dev reuse.
+pub(super) fn execute_compatible_pg_probe(
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+    now_ms: i64,
+) -> DRes<BTreeMap<String, String>> {
+    run_admin_and_login_probes(doc, err_status, |c| {
+        verify_dev_reusable_state(c, err_status, now_ms)
+    })
 }
 
 /// Runs all direct synchronous PostgreSQL catalog and login probes inside the bounded probe child.
@@ -300,12 +326,17 @@ pub(super) fn execute_direct_pg_probe(
     doc: &OwnerCustodyDoc,
     err_status: DeployStatus,
 ) -> DRes<BTreeMap<String, String>> {
-    verify_admin_catalog(doc, err_status)?;
-    let mut out = BTreeMap::new();
-    out.insert("admin".to_owned(), doc.admin_role.clone());
-    out.extend(probe_login_capabilities(doc, err_status)?);
-    verify_admin_zero_rows_again(doc, err_status)?;
-    Ok(out)
+    run_admin_and_login_probes(doc, err_status, |c| verify_zero_rows(c, err_status))
+}
+
+pub(super) fn verify_compatible_catalog_preamble(
+    env: &DeployEnv,
+    doc: &OwnerCustodyDoc,
+    err_status: DeployStatus,
+    budget: OperationBudget,
+) -> DRes<()> {
+    validate_custody_binding(env, doc, None, err_status)?;
+    verify_cluster_and_ownership_via_psql(env, doc, err_status, budget)
 }
 
 pub(super) fn verify_catalog_and_logins(
@@ -314,7 +345,6 @@ pub(super) fn verify_catalog_and_logins(
     err_status: DeployStatus,
     budget: OperationBudget,
 ) -> DRes<BTreeMap<String, String>> {
-    validate_custody_binding(env, doc, None, err_status)?;
-    verify_cluster_and_ownership_via_psql(env, doc, err_status, budget)?;
+    verify_compatible_catalog_preamble(env, doc, err_status, budget)?;
     run_bounded_pg_probe(env, doc, err_status, budget)
 }

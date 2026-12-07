@@ -38,6 +38,9 @@ mod deployment_reconcile_fixture;
 mod deployment_resources;
 #[path = "deployment_source.rs"]
 mod deployment_source;
+mod dev_deploy;
+#[path = "dev_deploy_publication.rs"]
+mod dev_deploy_publication;
 
 use super::super::descriptor::{BINARY_MEMBERS, PUBLIC_ROOT_MEMBER, sha256_hex};
 use super::files::PhaseJournal;
