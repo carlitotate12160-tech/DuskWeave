@@ -77,19 +77,25 @@ fn leave_descendant_on_stdout(corr: &str, escape: bool) {
     std::process::exit(0);
 }
 
-fn run_io_event_modes(mode: &str, corr: &str) {
-    if let "inherit_pipe" | "escape_pipe" = mode {
-        leave_descendant_on_stdout(corr, mode == "escape_pipe");
+fn emit_many_events(corr: &str) {
+    for n in 0..64 {
+        emit_event("tcp_probe", corr, &format!("EVENT_{n}"));
     }
-    if let "many_events" | "many_events_stall" = mode {
-        for n in 0..64 {
-            emit_event("tcp_probe", corr, &format!("EVENT_{n}"));
-        }
-        if mode == "many_events_stall" {
+}
+
+fn run_io_pipe_modes(mode: &str, corr: &str) {
+    match mode {
+        "inherit_pipe" | "escape_pipe" => leave_descendant_on_stdout(corr, mode == "escape_pipe"),
+        "many_events" => emit_many_events(corr),
+        "many_events_stall" => {
+            emit_many_events(corr);
             std::thread::sleep(Duration::from_secs(10));
         }
-        return;
+        _ => run_io_exit_and_fault_modes(mode, corr),
     }
+}
+
+fn run_io_event_modes(mode: &str, corr: &str) {
     match mode {
         "fragmented_ok" => {
             println!("\nbanner noise before event");
@@ -105,7 +111,7 @@ fn run_io_event_modes(mode: &str, corr: &str) {
             emit_event("tcp_probe", corr, "CONNECTED");
             emit_event("tcp_probe", corr, "CONNECTED");
         }
-        _ => run_io_exit_and_fault_modes(mode, corr),
+        _ => run_io_pipe_modes(mode, corr),
     }
 }
 

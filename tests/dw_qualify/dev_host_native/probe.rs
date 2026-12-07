@@ -57,6 +57,7 @@ pub(super) fn parse_event_line(
 }
 
 /// Parsed stdout of one helper. The first fault is sticky; events parsed before it stay visible.
+#[derive(Default)]
 struct EventStream {
     role: String,
     correlation: String,
@@ -104,6 +105,12 @@ impl EventStream {
         }
     }
 
+    fn read_error(&mut self, kind: ErrorKind) {
+        if kind != ErrorKind::Interrupted {
+            self.fault = Some(Fail::State("probe_stdout_read_failed"));
+        }
+    }
+
     fn saw(&self, wanted: &str) -> bool {
         self.events.iter().any(|e| e.event == wanted)
     }
@@ -144,10 +151,7 @@ impl ProbeProcess {
             stream: EventStream {
                 role: expected_role.to_owned(),
                 correlation: expected_corr.to_owned(),
-                pending: Vec::new(),
-                total: 0,
-                events: Vec::new(),
-                fault: None,
+                ..EventStream::default()
             },
             cleanup_end: None,
         };
@@ -179,9 +183,8 @@ impl ProbeProcess {
                     self.stream.finish();
                 }
                 Ok(n) => self.stream.feed(&chunk[..n]),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
-                Err(_) => self.stream.fault = Some(Fail::State("probe_stdout_read_failed")),
+                Err(e) => self.stream.read_error(e.kind()),
             }
         }
     }
@@ -216,6 +219,13 @@ impl ProbeProcess {
         Ok(status)
     }
 
+    fn reap_after_eof(&mut self) -> Res<Option<ExitStatus>> {
+        match self.stdout {
+            Some(_) => Ok(None),
+            None => self.try_reap(),
+        }
+    }
+
     /// Signals only the unreaped leader and the group created for it at spawn.
     fn signal_owned(&mut self) {
         let Some(child) = self.child.as_mut() else {
@@ -228,17 +238,11 @@ impl ProbeProcess {
     }
 
     fn dispose_after(&mut self, original: Fail) -> Fail {
-        match self.kill_and_reap() {
-            Ok(()) => original,
-            Err(unresolved) => unresolved,
-        }
+        self.kill_and_reap().err().unwrap_or(original)
     }
 
     pub(super) fn wait_for_event(&mut self, wanted: &str, deadline: Instant) -> Res<()> {
         loop {
-            if self.stream.saw(wanted) {
-                return Ok(());
-            }
             self.pump();
             if self.stream.saw(wanted) {
                 return Ok(());
@@ -267,9 +271,7 @@ impl ProbeProcess {
             if let Some(fault) = self.stream.fault {
                 return Err(self.dispose_after(fault));
             }
-            if self.stdout.is_none()
-                && let Some(status) = self.try_reap()?
-            {
+            if let Some(status) = self.reap_after_eof()? {
                 break status;
             }
             if Instant::now() >= deadline {
@@ -293,7 +295,7 @@ impl ProbeProcess {
             .get_or_insert_with(|| Instant::now() + CLEANUP_ALLOWANCE);
         loop {
             self.discard_stdout(end);
-            if self.stdout.is_none() && self.try_reap()?.is_some() {
+            if self.reap_after_eof()?.is_some() {
                 return Ok(());
             }
             if Instant::now() >= end {

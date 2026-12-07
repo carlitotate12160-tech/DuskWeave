@@ -6,7 +6,7 @@ use super::super::super::binding::{
     CandidateSqlRow, QualificationManifest, build_candidate_sql_row,
 };
 use super::super::super::files::{PhaseJournal, read_strict_json_in};
-use super::super::super::host::{CoreAccount, observe_host_sinks, resolve_core_account};
+use super::super::super::host::{observe_host_sinks, resolve_core_account};
 use super::super::super::input::{
     DRes, DeployEnv, DeployError, DeployStatus, MAX_INTENT_BYTES, MAX_MANIFEST_BYTES,
 };
@@ -65,12 +65,15 @@ impl SqlObservation {
 fn inspect_pg_if_custody(
     env: &DeployEnv,
     op_id: &str,
-    core: &CoreAccount,
     cand_qref: Option<&str>,
     now_ms: i64,
     budget: OperationBudget,
 ) -> SqlObservation {
-    let Ok((custody, _)) = verify_config_custody_readonly(env, core, None, DeployStatus::Unknown)
+    let sinks = observe_host_sinks(env, budget).map(|h| h.core);
+    let Ok(core) = sinks.or_else(|_| resolve_core_account(env)) else {
+        return SqlObservation::Unobserved;
+    };
+    let Ok((custody, _)) = verify_config_custody_readonly(env, &core, None, DeployStatus::Unknown)
     else {
         return SqlObservation::Unobserved;
     };
@@ -252,13 +255,7 @@ pub(in super::super) fn inspect_operation(
         .candidate_manifest
         .as_ref()
         .map(|m| m.qualification_ref.as_str());
-    let sql = match observe_host_sinks(env, budget)
-        .map(|h| h.core)
-        .or_else(|_| resolve_core_account(env))
-    {
-        Ok(core) => inspect_pg_if_custody(env, op_id, &core, cand_qref, now_ms, budget),
-        Err(_) => SqlObservation::Unobserved,
-    };
+    let sql = inspect_pg_if_custody(env, op_id, cand_qref, now_ms, budget);
     let effective_disposition =
         classify_inspect_disposition(op_id, &art, &active_manifest, &sql, installed_hashes_match)
             .to_owned();
