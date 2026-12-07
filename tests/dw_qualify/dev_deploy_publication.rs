@@ -109,7 +109,7 @@ fn dev_deploy_unit_quarantine_unresolved_invalidation_and_inspect() {
         &env.stop_at,
     )
     .unwrap();
-    let art = helpers::write_dev_artifacts(&ws.root, "art_q", 5);
+    let art = helpers::write_dev_artifacts(&ws, "art_q", 5);
     let nat = helpers::write_native_exe(&ws.root, "nat_q");
     let req: DevDeployRequest = serde_json::from_value(helpers::build_req_json(
         &ws,
@@ -174,7 +174,7 @@ fn dev_deploy_fault_staging_disables_old_manifest_never_restores() {
         "LIVE",
         now - 10_000,
     );
-    let art = helpers::write_dev_artifacts(&ws.root, "art_s", 10);
+    let art = helpers::write_dev_artifacts(&ws, "art_s", 10);
     let nat = helpers::write_native_exe(&ws.root, "nat_s");
     let req = helpers::write_protected_req(
         &ws,
@@ -212,7 +212,7 @@ fn dev_deploy_fault_host_qualify_refusal_quarantines_manifest_and_inspect() {
     let op_id = new_random_uuid_v4().unwrap().to_string();
     let core = resolve_core_account(&env).unwrap();
     let _ = helpers::provision_test_pg(&env, &op_id, &core);
-    let art = helpers::write_dev_artifacts(&ws.root, "art_h", 11);
+    let art = helpers::write_dev_artifacts(&ws, "art_h", 11);
     let nat = helpers::write_native_exe(&ws.root, "nat_h");
     let req = helpers::write_protected_req(
         &ws,
@@ -242,7 +242,7 @@ fn dev_deploy_fault_sql_lost_ack_confirmed_disablement_and_inspect() {
     let op1 = new_random_uuid_v4().unwrap().to_string();
     let core = resolve_core_account(&env).unwrap();
     let _ = helpers::provision_test_pg(&env, &op1, &core);
-    let art = helpers::write_dev_artifacts(&ws.root, "art_a", 12);
+    let art = helpers::write_dev_artifacts(&ws, "art_a", 12);
     let nat = helpers::write_native_exe(&ws.root, "nat_a");
     let req1 = helpers::write_protected_req(
         &ws,
@@ -280,7 +280,7 @@ fn dev_deploy_fault_final_sync_deadline_quarantines_and_never_returns_ready() {
     let op_id = new_random_uuid_v4().unwrap().to_string();
     let core = resolve_core_account(&env).unwrap();
     let _ = helpers::provision_test_pg(&env, &op_id, &core);
-    let art = helpers::write_dev_artifacts(&ws.root, "art_f", 13);
+    let art = helpers::write_dev_artifacts(&ws, "art_f", 13);
     let nat = helpers::write_native_exe(&ws.root, "nat_f");
     let req = helpers::write_protected_req(
         &ws,
@@ -339,7 +339,7 @@ fn dev_deploy_unit_selector_summary_probe_dir_and_install_dir_native_refusal() {
         bins.insert(name.to_owned(), "a".repeat(64));
     }
     let op_id = new_random_uuid_v4().unwrap().to_string();
-    let art = helpers::write_dev_artifacts(&ws.root, "art_n", 5);
+    let art = helpers::write_dev_artifacts(&ws, "art_n", 5);
     let inside_nat = ws.install_bin_dir.join("dw-boundary-launcher");
     let req_inside: DevDeployRequest = serde_json::from_slice(
         &fs::read(helpers::write_protected_req(

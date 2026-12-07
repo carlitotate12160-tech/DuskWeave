@@ -92,7 +92,7 @@ pub(super) fn outer_guard_rules(
          chain f {{ type filter hook forward priority -10; \
          iifname \"{attempt_host_if}\" oifname \"{responder_host_if}\" ip daddr {{ {TARGET_IPV4}, {WRONG_IPV4} }} accept; \
          iifname \"{attempt_host_if}\" drop; \
-         oifname \"{responder_host_if}\" iifname \"{attempt_host_if}\" ip saddr {{ {TARGET_IPV4}, {WRONG_IPV4} }} ct state established accept; \
+         iifname \"{responder_host_if}\" oifname \"{attempt_host_if}\" ip saddr {{ {TARGET_IPV4}, {WRONG_IPV4} }} ct state established accept; \
          oifname \"{responder_host_if}\" drop; }}\n\
          chain o {{ type filter hook output priority -10; ip daddr {{ {TARGET_IPV4}, {WRONG_IPV4} }} oifname != \"{responder_host_if}\" drop; }}\n\
          }}\n"

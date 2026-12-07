@@ -41,14 +41,19 @@ pub(super) mod helpers {
         "cleanup_disposal_confirmed",
     ];
 
-    pub fn write_dev_artifacts(root: &Path, sub: &str, seed: u8) -> PathBuf {
-        let dir = root.join(sub);
+    pub fn write_dev_artifacts(ws: &TestWorkspace, sub: &str, seed: u8) -> PathBuf {
+        let dir = ws.root.join(sub);
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         for name in BINARY_MEMBERS {
-            let mut bytes = make_elf64_aarch64_bytes(name);
-            bytes.extend_from_slice(&[seed; 64]);
             let p = dir.join(name);
+            let bytes = if matches!(name, "dw-dns-capture" | "dw-dns-exporter") {
+                fs::read(ws.pkg_dir.join(name)).unwrap()
+            } else {
+                let mut b = make_elf64_aarch64_bytes(name);
+                b.extend_from_slice(&[seed; 64]);
+                b
+            };
             fs::write(&p, &bytes).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o555)).unwrap();
         }
@@ -66,8 +71,15 @@ pub(super) mod helpers {
     }
 
     pub fn provision_test_pg(env: &DeployEnv, op_id: &str, core: &CoreAccount) -> OwnerCustodyDoc {
+        let bootstrap = env
+            .report_root
+            .parent()
+            .unwrap()
+            .join(format!("boot-{op_id}"));
+        fs::create_dir_all(&bootstrap).unwrap();
+        fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o700)).unwrap();
         let rep = super::super::super::super::custody::open_dir_nofollow(
-            &env.report_root,
+            &bootstrap,
             &env.expected_uids,
             &env.stop_at,
         )
@@ -240,7 +252,7 @@ fn dev_deploy_unit_input_custody_and_manifest_window_refusals() {
     let env = ws.deploy_env(false);
     let now = 1_796_000_000_000i64;
     let op_id = new_random_uuid_v4().unwrap().to_string();
-    let art_dir = helpers::write_dev_artifacts(&ws.root, "art1", 0);
+    let art_dir = helpers::write_dev_artifacts(&ws, "art1", 0);
     let native_exe = helpers::write_native_exe(&ws.root, "native_verifier");
     let req_val = helpers::build_req_json(
         &ws,
@@ -311,7 +323,7 @@ fn dev_deploy_pg_first_deploy_and_second_reuse_preserves_history() {
         "LIVE",
         now - 1_000,
     );
-    let art1 = helpers::write_dev_artifacts(&ws.root, "art_v1", 1);
+    let art1 = helpers::write_dev_artifacts(&ws, "art_v1", 1);
     let native1 = helpers::write_native_exe(&ws.root, "nat_v1");
     let req1 = helpers::write_protected_req(
         &ws,
@@ -331,19 +343,24 @@ fn dev_deploy_pg_first_deploy_and_second_reuse_preserves_history() {
 
     let ctr = ws.pg_container.as_deref().unwrap();
     let exp = now - 5_000;
-    let _ = run_psql_admin_strict(
+    run_psql_admin_strict(
         ctr,
         &ws.database,
         &format!(
-            "UPDATE execution.live_qualifications SET valid_until_ms = {exp} WHERE qualification_ref = '{}';",
-            rec1.qualification_ref
+            "UPDATE execution.live_qualifications SET valid_until_ms = {exp} WHERE qualification_ref = '{}';\n\
+             INSERT INTO execution.autonomous_runs(run_id, e, c, writer_oid, request, decision_one, decision_two, attempt, result, terrain_operation, release_sha256, qualification_ref, deadline_at_ms) \
+             VALUES ('55555555-5555-4555-8555-555555555555','11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',10,'{{}}','66666666-6666-4666-8666-666666666661','66666666-6666-4666-8666-666666666662','44444444-4444-4444-8444-444444444444','66666666-6666-4666-8666-666666666663','66666666-6666-4666-8666-666666666664','{h}','{}',1);\n\
+             INSERT INTO execution.live_effect_sessions(run_id, e, c, generation, writer_oid, mission_revision, decision, attempt, result_ref, request, qualification_ref, deadline_at_ms) \
+             VALUES ('55555555-5555-4555-8555-555555555555','11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',1,10,1,'66666666-6666-4666-8666-666666666661','44444444-4444-4444-8444-444444444444','66666666-6666-4666-8666-666666666665','{{}}','{}',1);\n\
+             INSERT INTO execution.live_effect_control(attempt, run_id, phase, granted_phase, disposal_confirmed, attempt_deadline_at_ms) \
+             VALUES ('44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555555','closed','head',true,1);",
+            rec1.qualification_ref,
+            rec1.qualification_ref,
+            rec1.qualification_ref,
+            h = "a".repeat(64),
         ),
-    );
-    let _ = run_psql_admin_strict(
-        ctr,
-        &ws.database,
-        "INSERT INTO execution.live_effect_control(attempt, run_id, phase, granted_phase, disposal_confirmed, deadline_at_ms) VALUES ('44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555555','closed','head',true,1) ON CONFLICT DO NOTHING;",
-    );
+    )
+    .unwrap();
     helpers::write_manifest_file(
         &ws.active_manifest,
         "autonomous-https-genai-live-v1",
@@ -352,7 +369,7 @@ fn dev_deploy_pg_first_deploy_and_second_reuse_preserves_history() {
     );
 
     let op2 = new_random_uuid_v4().unwrap().to_string();
-    let art2 = helpers::write_dev_artifacts(&ws.root, "art_v2", 2);
+    let art2 = helpers::write_dev_artifacts(&ws, "art_v2", 2);
     let req2 = helpers::write_protected_req(
         &ws,
         "req2.json",
@@ -380,7 +397,7 @@ fn dev_deploy_pg_refuses_incompatible_active_and_protected_states() {
     let core = resolve_core_account(&env).unwrap();
     let _ = helpers::provision_test_pg(&env, &op1, &core);
     let ctr = ws.pg_container.as_deref().unwrap();
-    let art = helpers::write_dev_artifacts(&ws.root, "art_b", 3);
+    let art = helpers::write_dev_artifacts(&ws, "art_b", 3);
     let nat = helpers::write_native_exe(&ws.root, "nat_b");
     let req_p = helpers::write_protected_req(
         &ws,
@@ -392,29 +409,32 @@ fn dev_deploy_pg_refuses_incompatible_active_and_protected_states() {
         now + 300_000,
     );
 
-    let _ = run_psql_admin_strict(
+    run_psql_admin_strict(
         ctr,
         &ws.database,
-        "UPDATE execution.session_fences SET phase = 'fixture_effects', operation_id = '66666666-6666-4666-8666-666666666666';",
-    );
+        "INSERT INTO execution.session_fences(engagement_id, campaign_id, phase, operation_id) \
+         VALUES ('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222','fixture_effects','66666666-6666-4666-8666-666666666666');",
+    )
+    .unwrap();
     assert_eq!(
         run_dev_deploy(&["--input", req_p.to_str().unwrap()], &env, now)
             .unwrap_err()
             .reason,
         "active_session_fence_present"
     );
-    let _ = run_psql_admin_strict(
+    run_psql_admin_strict(
         ctr,
         &ws.database,
         "UPDATE execution.session_fences SET phase = 'idle', operation_id = NULL;",
-    );
+    )
+    .unwrap();
 
     let grant_sql = format!(
         "INSERT INTO execution.live_qualifications VALUES ('77777777-7777-4777-8777-777777777777','autonomous-https-genai-live-v1','LIVE','{h}','{h}','{h}','{h}','sha256:{h}','{h}','88888888-8888-4888-8888-888888888888','1.1.1.1'::inet,1,{});",
         now + 100_000,
         h = "a".repeat(64)
     );
-    let _ = run_psql_admin_strict(ctr, &ws.database, &grant_sql);
+    run_psql_admin_strict(ctr, &ws.database, &grant_sql).unwrap();
     let err2 = run_dev_deploy(&["--input", req_p.to_str().unwrap()], &env, now).unwrap_err();
     assert_eq!(
         (err2.status, err2.reason.as_str()),

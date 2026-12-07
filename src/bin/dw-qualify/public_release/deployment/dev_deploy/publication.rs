@@ -265,7 +265,8 @@ fn write_and_insert_sql_row(
         "candidate-sql-row.json",
         &sql_row,
         &env.expected_uids,
-    )?;
+    )
+    .map_err(|e| quarantine_failure(env, args.op_dir, op_id, e, false, "candidate_sql_row"))?;
     let now_ms = system_now_ms()
         .map_err(|e| quarantine_failure(env, args.op_dir, op_id, e, false, "sql_clock"))?;
     insert_and_readback_qualification(env, op_id, args.custody, &sql_row, now_ms, budget)
