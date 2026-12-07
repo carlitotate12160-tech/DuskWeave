@@ -464,15 +464,26 @@ fn root_request_custody_allows_core_read_and_forbids_core_write_chmod_or_replace
             let mut wr_cmd = setpriv_core_cmd(&uid_s, &gid_s);
             wr_cmd.args(["/bin/sh", "-c", &mut_cmd]);
             let denied = wr_cmd.status().expect("core mutation check");
-            assert_eq!(denied.code(), Some(0), "core must not write, chmod, or unlink request");
+            assert_eq!(
+                denied.code(),
+                Some(0),
+                "core must not write, chmod, or unlink request"
+            );
             assert_eq!(fs::read(&req).unwrap(), pl.pos_req);
-            assert_eq!(fs::metadata(&req).unwrap().permissions().mode() & 0o7777, 0o440);
+            assert_eq!(
+                fs::metadata(&req).unwrap().permissions().mode() & 0o7777,
+                0o440
+            );
 
             // Positive control: explicitly granting group write (0660) to this disposable fixture
             // file and re-running the exact same command MUST surface exit 10 (not mask it).
             fs::set_permissions(&req, fs::Permissions::from_mode(0o660)).unwrap();
             let permitted = wr_cmd.status().expect("permitted core mutation control");
-            assert_eq!(permitted.code(), Some(10), "permitted group append must surface exit 10");
+            assert_eq!(
+                permitted.code(),
+                Some(10),
+                "permitted group append must surface exit 10"
+            );
         },
     );
 }
