@@ -105,20 +105,25 @@ document or owner direction is proposed, not accepted.
 
 ## 6. Current slices and next action
 
-**Active work:** `DW-M1-PUBLIC-HTTPS-RELEASE-PIN-R2` (`implement/m1-public-https-release-pin-r2`,
-over merged [PR #180](https://github.com/carlitotate12160-tech/DuskWeave/pull/180)
-/ `efb6605c1160201664eb76990e0d1e403f8bc10e` and
-[PR #181](https://github.com/carlitotate12160-tech/DuskWeave/pull/181) /
-`3da64de9df947ba5dbc4486dc51408b4939b5b93`) advances the opt-in
+**Active work:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`
+(`implement/m1-public-https-candidate-bridge-r1`, over merged
+[PR #182](https://github.com/carlitotate12160-tech/DuskWeave/pull/182) /
+`82139e4be3ba4ffac5624be81382fb4f62c723aa`) adds the operator-only
+`dw-qualify public-release candidate-bridge` walking skeleton over retained
+unapplied preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`
+(`PREPARED_UNAPPLIED`, fresh reconcile `CONSISTENT_UNAPPLIED`, intent SHA256
+`87d9da6210e0b06d939929751fd2c15960be059464f76181fc8668105e9712c9`, descriptor
+SHA256 `880d0fb88ff14360ce293f9a7fac9877646b622bb67aede6948cd76b8f223971`),
+exercising a root-owned private mount-namespace candidate manifest view through
+the unchanged installed core and sudo launcher to a deliberate
+fail-before-connect sentinel without host activation
+(`current_qualified=false`, `native_qualification="UNVERIFIED"`,
+`pilot_ready=false`, `applied_manifest=false`, `applied_sql_row=false`; no
+native PASS, acceptance, or seal claimed here). Prior merged PR #182
+(`DW-M1-PUBLIC-HTTPS-RELEASE-PIN-R2`) advanced the opt-in
 `dw-qualify public-release` (`--features operator-tooling`, Linux) baseline
 source pins (`RELEASE_BASELINE_COMMIT` / `RELEASE_BASELINE_TREE`) to the
-reviewed source containing merged PR #180 and PR #181 and packages a Linux
-ARM64 candidate bundle for review while preserving schema `4`,
-`schema_revision="0041"`, `purpose="LIVE"`,
-`run_profile="autonomous-https-genai-live-v1"`, public-root constants, member
-inventory, and source-admission/custody rules
-(`image_host_qualification_established=false`, `current_qualified=false`,
-`native_qualification="UNVERIFIED"`, `pilot_ready=false`). Prior merged PR #181
+reviewed source containing merged PR #180 and PR #181; prior merged PR #181
 (`DW-M1-SDK-PROVIDER-KEY-FILE-R1`) extended credentialed Genai SDK inference
 profiles with explicit Linux protected provider-key file loading
 (`DEEPSEEK_API_KEY_FILE`) while preserving `DEEPSEEK_API_KEY`, credential-free
@@ -177,17 +182,20 @@ qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
 **Next product action:** Complete delivery review and exact-head CI for
-`DW-M1-PUBLIC-HTTPS-RELEASE-PIN-R2` (source pin advancement and candidate
-bundle for review). After reviewed and authorized merge, proceed through final
-merged release packaging -> actual `prepare-deployment` (`PREPARED_UNAPPLIED`)
-and fresh `reconcile-deployment` (`CONSISTENT_UNAPPLIED`) without activation ->
-public native host/root/network release qualification on the prepared public
-release before any separately assigned and authorized bounded apex+www
-HEAD-first pilot using fresh owner-admitted DNS, actual Pro-v2, consent,
-disclosure, concrete window, and shared domain budgets. Same-run public DNS
-acquisition/refresh remains deferred; AUD-005 remains after pilot review and
-before another capability; native host/root/network release qualification,
-historical evidence gaps, and M1 seal remain closed/unclaimed.
+`DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1` (operator-only candidate bridge over
+retained unapplied preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`; native
+bridge proof is currently `BLOCKED_NATIVE` because the installed debug-profile
+runtime binaries exceed `duskweave`'s 1000 ms `HostQualify` read timeout on
+pica-arm-01). After reviewed and authorized merge and release-profile
+repackaging/re-preparation, re-run the bridge proof and proceed to separate
+public native containment/egress, acquisition STOP/deadline/UNKNOWN/disposal
+qualification, and explicit qualification publication/activation before any
+separately assigned and authorized bounded apex+www HEAD-first pilot using fresh
+owner-admitted DNS, actual Pro-v2, consent, disclosure, concrete window, and
+shared domain budgets. Same-run public DNS acquisition/refresh remains deferred;
+AUD-005 remains after pilot review and before another capability; native
+host/root/network release qualification, historical evidence gaps, and M1 seal
+remain closed/unclaimed.
 
 ## 7. Unresolved constraints
 

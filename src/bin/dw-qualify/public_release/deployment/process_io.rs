@@ -38,12 +38,10 @@ impl CommandWindow {
         self.work_end.saturating_duration_since(Instant::now())
     }
 
-    #[cfg(test)]
     pub(super) fn work_end(self) -> Instant {
         self.work_end
     }
 
-    #[cfg(test)]
     pub(super) fn reap_end(self) -> Instant {
         self.reap_end
     }
@@ -132,6 +130,7 @@ impl OperationBudget {
 pub(super) struct SubprocessOut {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    pub stderr_bytes: usize,
 }
 
 fn set_nonblocking_fd<Fd: rustix::fd::AsFd>(fd: &Fd) -> DRes<()> {
@@ -229,7 +228,12 @@ fn poll_reap_once(child: &mut Child, end: Instant, tag: &str) -> DRes<bool> {
     Ok(false)
 }
 
-fn kill_and_reap(child: &mut Child, pgid: u32, reap_end: Instant, tag: &str) -> DRes<()> {
+pub(super) fn kill_and_reap(
+    child: &mut Child,
+    pgid: u32,
+    reap_end: Instant,
+    tag: &str,
+) -> DRes<()> {
     send_pgid_kill(pgid);
     let _ = child.kill();
     loop {
@@ -339,6 +343,7 @@ fn collect_child(child: &mut Child, work_end: Instant, tag: &str) -> DRes<Subpro
             return Ok(SubprocessOut {
                 code: status.code(),
                 stdout: ps.out,
+                stderr_bytes: ps.err_bytes,
             });
         }
     }
@@ -360,6 +365,7 @@ pub(super) fn run_command_window(
     let mut child = cmd
         .spawn()
         .map_err(|_| DeployError::unknown(format!("{tag}_spawn_failed")))?;
+    drop(cmd);
     let pgid = child.id();
     let res = collect_child(&mut child, window.work_end, tag);
     if res.is_err() {

@@ -9,6 +9,10 @@ mod public_release_cli;
 #[path = "dw_qualify/deployment_cli.rs"]
 mod deployment_cli;
 
+#[cfg(target_os = "linux")]
+#[path = "dw_qualify/candidate_bridge_cli.rs"]
+mod candidate_bridge_cli;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

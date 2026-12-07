@@ -46,7 +46,7 @@ use super::input::{DeployEnv, DeployStatus, system_now_ms};
 use super::process::OperationBudget;
 use super::{run_prepare, test_hooks};
 use deployment_fixture::TestWorkspace;
-use deployment_harness::run_as_root_with_witness;
+pub(super) use deployment_harness::run_as_root_with_witness;
 use deployment_image_fixture::{build_and_load_oci_arm64_image, make_elf64_aarch64_bytes};
 use std::collections::BTreeMap;
 use std::fs;
