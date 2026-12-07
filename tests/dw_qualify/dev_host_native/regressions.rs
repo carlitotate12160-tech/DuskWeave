@@ -2,12 +2,18 @@
 
 use super::probe::{
     MAX_CHILD_STDOUT_BYTES, ProbeProcess, emit_event, helper_disposal_unconfirmed,
-    parse_event_line, validate_persistent_drop_result,
+    parse_event_line, revoke_before_original_expiry, validate_persistent_drop_result,
 };
 use super::scenarios::{
-    CleanupOps, classify_watchdog_outcome, dispose_attempt_with, verify_stop_case_constraints,
+    CleanupOps, advance_to_tls, classify_watchdog_outcome, denied_while_live, dispose_attempt_with,
+    verify_stop_case_constraints,
 };
 use super::topology::partial_setup_error;
+use crate::attempt::https::{self, tests::sample_request};
+use crate::attempt::tests::TestRootGuard;
+use crate::custody::tests::{install_fixture_map, simulate_root_directory, simulate_root_file};
+use crate::network::tests::fixture::Network;
+use duskweave::m1_https::ipc::HttpsIpcRequest;
 use duskweave::{Fail, Res};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -359,6 +365,94 @@ fn unit_child_io_deadline_bounds_descendants_that_keep_stdout() {
     );
     assert!(helper_disposal_unconfirmed());
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[test]
+fn unit_revoke_must_cut_the_flow_before_the_original_expiry() {
+    let lease = Duration::from_millis(600);
+    let quick = Duration::from_millis(10);
+    // A slow probe start: the drop itself is quick, yet natural expiry could explain the loss.
+    let late = revoke_before_original_expiry(
+        lease,
+        || Ok(()),
+        || {
+            std::thread::sleep(lease);
+            Ok(quick)
+        },
+    );
+    assert_eq!(
+        late,
+        Err(Fail::State("revoke_loss_not_before_original_expiry"))
+    );
+    assert_eq!(
+        revoke_before_original_expiry(lease, || Ok(()), || Ok(quick)),
+        Ok(())
+    );
+    let refused = revoke_before_original_expiry(
+        lease,
+        || Err(Fail::State("grant_refused")),
+        || panic!("no probe without a lease"),
+    );
+    assert_eq!(refused, Err(Fail::State("grant_refused")));
+}
+
+#[test]
+fn unit_phase_denial_after_the_deadline_is_not_stop_evidence() {
+    let refused = || Err(Fail::State("live_effect_start_refused"));
+    assert!(denied_while_live(refused(), 9, 10));
+    assert!(!denied_while_live(refused(), 10, 10));
+    assert!(!denied_while_live(Ok(()), 9, 10));
+}
+
+/// A LAB attempt brought to the connect phase on the launcher's fixture-backed state.
+fn connected_fixture_attempt(attempt: Uuid) -> HttpsIpcRequest {
+    let now = crate::qualification::now_ms().expect("now");
+    let req = sample_request(attempt, now);
+    crate::docker::tests::simulate_absent_attempt(attempt);
+    crate::network::create_https(
+        attempt,
+        42,
+        &req.ipv4,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .expect("create_https");
+    https::open(Uuid::new_v4(), &req).expect("open");
+    journal_is_root_owned(attempt);
+    https::ready_connect(attempt, 1).expect("ready");
+    journal_is_root_owned(attempt);
+    https::start_connect(attempt, 1, req.deadline_at_ms, || Ok(())).expect("connect");
+    journal_is_root_owned(attempt);
+    req
+}
+
+fn journal_is_root_owned(attempt: Uuid) {
+    simulate_root_file(&crate::attempt::dir(attempt).join("session.json"));
+}
+
+#[test]
+fn unit_phase_control_advances_and_stop_refuses_the_same_transition() {
+    let root = TestRootGuard::new();
+    let _net = Network::new();
+    let _custody = install_fixture_map();
+    simulate_root_directory(root.path());
+    let control = Uuid::new_v4();
+    // The fixture has four network slots; the two attempts must not share one.
+    let stopped = std::iter::repeat_with(Uuid::new_v4)
+        .find(|u| u.as_bytes()[6] & 0xfc != control.as_bytes()[6] & 0xfc)
+        .expect("independent slot");
+    let control_req = connected_fixture_attempt(control);
+    let stopped_req = connected_fixture_attempt(stopped);
+    let (eng, camp) = (stopped_req.engagement_id, stopped_req.campaign_id);
+    assert!(crate::attempt::stop(eng, camp, 1));
+
+    advance_to_tls(control, control_req.deadline_at_ms).expect("positive control");
+    let after_stop = advance_to_tls(stopped, stopped_req.deadline_at_ms);
+    let now = crate::qualification::now_ms().expect("now");
+    assert!(denied_while_live(
+        after_stop,
+        now,
+        stopped_req.deadline_at_ms
+    ));
 }
 
 #[test]

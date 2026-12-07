@@ -318,3 +318,28 @@ fn dev_deploy_unit_native_runners_and_sentinel_outputs() {
         assert!(classify_sentinel_output_for_test(&out).is_err());
     }
 }
+
+#[test]
+fn dev_deploy_unit_native_timeout_stays_unknown() {
+    use super::dev_deploy::run_native_verifier_subprocess;
+    use dev_deploy::helpers;
+    use std::time::Duration;
+
+    let ws = TestWorkspace::create("dd_nat_to", false, false);
+    let stall = ws.root.join("stall.sh");
+    fs::write(&stall, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\n'\n  exit 0\nfi\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&stall, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut nreq = helpers::sample_native_req(&ws.root);
+    nreq.native_test_exe = stall.to_string_lossy().into_owned();
+    let budget = OperationBudget::with_caps(
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+        Duration::from_millis(500),
+    );
+    // A verifier killed at its deadline never confirmed disposal: unresolved, not a refusal.
+    let err = run_native_verifier_subprocess(&nreq, budget).unwrap_err();
+    assert_eq!(
+        (err.status, err.reason.as_str()),
+        (DeployStatus::Unknown, "native_verifier_timeout")
+    );
+}

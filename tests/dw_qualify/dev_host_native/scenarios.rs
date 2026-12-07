@@ -1,7 +1,9 @@
 //! Real Docker/network/attempt/HttpsPair native scenarios, confinement audit, and disposal checks.
 
 use super::evidence::{NativeScenarioOutcome, NativeVerifierRequest, verify_worker_host_config};
-use super::probe::{run_tcp_probe_once, test_persistent_drop};
+use super::probe::{
+    REVOKE_LEASE_MS, revoke_before_original_expiry, run_tcp_probe_once, test_persistent_drop,
+};
 use super::topology::{
     ResponderTopology, TARGET_IPV4, TARGET_PORT, WRONG_IPV4, WRONG_PORT,
     probe_host_positive_control,
@@ -132,6 +134,16 @@ pub(super) fn verify_stop_case_constraints(
     Ok(())
 }
 
+/// The one transition observed by both the positive control and the STOP denial.
+pub(super) fn advance_to_tls(attempt: Uuid, deadline: i64) -> Res<()> {
+    crate::attempt::https::advance_phase(attempt, 1, HttpsPhase::Tls, deadline, || Ok(()))
+}
+
+/// A refusal counts only while the deadline was still live, so expiry cannot explain it.
+pub(super) fn denied_while_live(transition: Res<()>, now_ms: i64, deadline: i64) -> bool {
+    transition.is_err() && now_ms < deadline
+}
+
 pub(super) trait CleanupOps {
     fn revoke_egress(&mut self, attempt: Uuid, end: Instant);
     fn remove_capture(&mut self, attempt: Uuid, end: Instant) -> Res<()>;
@@ -160,8 +172,7 @@ impl CleanupOps for RealCleanupOps {
         crate::attempt::dispose(attempt)
     }
     fn verify_absent(&mut self, attempt: Uuid) -> bool {
-        !Path::new(&crate::network::netns_path(attempt)).exists()
-            && !crate::attempt::dir(attempt).exists()
+        attempt_absent(attempt)
     }
 }
 
@@ -344,48 +355,34 @@ fn run_positive_and_tls_ready(
     Ok(())
 }
 
-fn run_one_persistent_case(
-    attempt: Uuid,
-    ttl_ms: i64,
-    case: &str,
-    name: &str,
-    detail: &str,
-    action: impl FnOnce() -> Res<()>,
-    map: &mut BTreeMap<String, NativeScenarioOutcome>,
-) -> Res<Duration> {
-    let t = Instant::now();
-    crate::network::grant_https(attempt, crate::qualification::now_ms()? + ttl_ms)?;
-    let elapsed = test_persistent_drop(attempt, case, action, Duration::from_millis(1_500))?;
-    record_outcome(map, name, t, true, detail)?;
-    Ok(elapsed)
-}
-
 fn run_revoke_and_expiry_scenarios(
     attempt: Uuid,
     map: &mut BTreeMap<String, NativeScenarioOutcome>,
 ) -> Res<()> {
-    let rev_elapsed = run_one_persistent_case(
-        attempt,
-        2_000,
-        "revoke",
+    let (t_rev, wait) = (Instant::now(), Duration::from_millis(1_500));
+    let lease_end = || Ok(crate::qualification::now_ms()? + REVOKE_LEASE_MS as i64);
+    revoke_before_original_expiry(
+        Duration::from_millis(REVOKE_LEASE_MS),
+        || crate::network::grant_https(attempt, lease_end()?),
+        || test_persistent_drop(attempt, "revoke", || crate::network::revoke(attempt), wait),
+    )?;
+    record_outcome(
+        map,
         "negative_revoke_including_established",
+        t_rev,
+        true,
         "established_dropped_before_expiry",
-        || crate::network::revoke(attempt),
-        map,
     )?;
-    if rev_elapsed >= Duration::from_millis(1_800) {
-        return Err(Fail::State("revoke_exceeded_natural_lease"));
-    }
-    run_one_persistent_case(
-        attempt,
-        300,
-        "expiry",
+    let t_exp = Instant::now();
+    crate::network::grant_https(attempt, crate::qualification::now_ms()? + 300)?;
+    test_persistent_drop(attempt, "expiry", || Ok(()), wait)?;
+    record_outcome(
+        map,
         "negative_expiry_including_established",
+        t_exp,
+        true,
         "established_dropped_on_expiry",
-        || Ok(()),
-        map,
-    )?;
-    Ok(())
+    )
 }
 
 fn prepare_started_lease(
@@ -441,10 +438,19 @@ fn run_phase_b_control_loss(
     })
 }
 
+/// Positive control: on an independent, unstopped attempt the same transition succeeds.
+fn run_phase_transition_control(req: &NativeVerifierRequest) -> Res<()> {
+    with_isolated_attempt(|attempt, run_id| {
+        let (ipc, _pair) = prepare_started_lease(req, attempt, run_id)?;
+        advance_to_tls(attempt, ipc.deadline_at_ms)
+    })
+}
+
 fn run_phase_c_stop_under_1000ms(
     req: &NativeVerifierRequest,
     map: &mut BTreeMap<String, NativeScenarioOutcome>,
 ) -> Res<bool> {
+    run_phase_transition_control(req)?;
     with_isolated_attempt(|attempt, run_id| {
         let (ipc, _pair) = prepare_started_lease(req, attempt, run_id)?;
         let (t_stop, mut disposed) = (Instant::now(), false);
@@ -459,17 +465,12 @@ fn run_phase_c_stop_under_1000ms(
             Duration::from_millis(1_000),
         )?;
         let stop_ms = dur.as_millis() as u64;
-        let blocked = crate::attempt::https::advance_phase(
-            attempt,
-            1,
-            HttpsPhase::Tls,
-            ipc.deadline_at_ms,
-            || Ok(()),
-        )
-        .is_err();
+        let after_stop = advance_to_tls(attempt, ipc.deadline_at_ms);
+        let checked_at = crate::qualification::now_ms()?;
+        let blocked = denied_while_live(after_stop, checked_at, ipc.deadline_at_ms);
         let absent = attempt_absent(attempt);
         verify_stop_case_constraints(disposed, stop_ms, 2_000, blocked, absent)?;
-        let msg = format!("stop_ms={stop_ms},disposed={disposed}");
+        let msg = format!("stop_ms={stop_ms},disposed={disposed},phase_control=advanced");
         record_outcome(map, "negative_stop_under_1000ms", t_stop, true, &msg)?;
         Ok(true)
     })

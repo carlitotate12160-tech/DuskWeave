@@ -433,3 +433,56 @@ pub(super) fn run_responder_server_from_stdin() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+fn exchange_ping_pong(stream: &mut std::net::TcpStream) -> bool {
+    let mut buf = [0u8; 4];
+    stream.write_all(b"ping").is_ok() && stream.read_exact(&mut buf).is_ok() && &buf == b"ping"
+}
+
+fn ping_echo_loop(stream: &mut std::net::TcpStream, corr: &str, hold_ms: u64) -> i32 {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    emit_event("tcp_probe", corr, "CONNECTED");
+    if !exchange_ping_pong(stream) {
+        emit_event("tcp_probe", corr, "INITIAL_PING_FAILED");
+        return 4;
+    }
+    emit_event("tcp_probe", corr, "PING_OK");
+    if hold_ms == 0 {
+        return 0;
+    }
+    let end = Instant::now() + Duration::from_millis(hold_ms);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(40));
+        if !exchange_ping_pong(stream) {
+            emit_event("tcp_probe", corr, "NET_LOST");
+            return 3;
+        }
+    }
+    emit_event("tcp_probe", corr, "HELD_TO_END");
+    0
+}
+
+pub(super) fn run_tcp_probe_from_stdin() -> i32 {
+    let mut raw = Vec::new();
+    if std::io::stdin().take(2048).read_to_end(&mut raw).is_err() {
+        return 2;
+    }
+    let Ok(cfg) = serde_json::from_slice::<TcpProbeConfig>(&raw) else {
+        return 2;
+    };
+    let Ok(addr) = format!("{}:{}", cfg.dst_ipv4, cfg.dst_port).parse() else {
+        return 2;
+    };
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(cfg.timeout_ms))
+    else {
+        if cfg.hold_ms == 0 {
+            emit_event("tcp_probe", &cfg.correlation, "ONCE_CONNECT_BLOCKED");
+            return 1;
+        }
+        emit_event("tcp_probe", &cfg.correlation, "PERSIST_CONNECT_FAILED");
+        return 4;
+    };
+    ping_echo_loop(&mut stream, &cfg.correlation, cfg.hold_ms)
+}
