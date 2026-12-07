@@ -16,6 +16,8 @@ use duskweave::m1_inference_profile::{
     HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE, PRO_V2_TIMING_PROFILE,
 };
 use duskweave::m1_run::RunRequest;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::Duration;
@@ -364,8 +366,6 @@ fn core_traversable_ancestors_rejects_non_traversable_0700_dir() {
     use super::super::super::host::CoreAccount;
     use super::super::custody::verify_core_traversable_ancestors;
     use rustix::process::{getegid, geteuid};
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
     let root = std::env::temp_dir().join(format!("dw_cb_anc_{}", Uuid::new_v4()));
@@ -408,6 +408,12 @@ fn core_traversable_ancestors_rejects_non_traversable_0700_dir() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn setpriv_core_cmd(uid: &str, gid: &str) -> Command {
+    let mut cmd = Command::new("/usr/bin/setpriv");
+    cmd.args(["--reuid", uid, "--regid", gid, "--clear-groups", "--"]);
+    cmd
+}
+
 #[test]
 fn root_request_custody_allows_core_read_and_forbids_core_write_chmod_or_replace() {
     use super::super::super::input::system_now_ms;
@@ -439,16 +445,8 @@ fn root_request_custody_allows_core_read_and_forbids_core_write_chmod_or_replace
 
             let (uid_s, gid_s) = (fx.core.uid.to_string(), fx.core.gid.to_string());
             let req = l.context_dir_path.join(REQ_POSITIVE_LEAF);
-            let rd = Command::new("/usr/bin/setpriv")
-                .args([
-                    "--reuid",
-                    &uid_s,
-                    "--regid",
-                    &gid_s,
-                    "--clear-groups",
-                    "--",
-                    "/bin/cat",
-                ])
+            let rd = setpriv_core_cmd(&uid_s, &gid_s)
+                .arg("/bin/cat")
                 .arg(&req)
                 .output()
                 .expect("core read request");
@@ -457,29 +455,24 @@ fn root_request_custody_allows_core_read_and_forbids_core_write_chmod_or_replace
             RunRequest::parse(&rd.stdout).expect("core-read request parses");
 
             let mut_cmd = format!(
-                "(echo x >> '{p}' 2>/dev/null && exit 10); \
-                 (chmod 666 '{p}' 2>/dev/null && exit 11); \
-                 (rm -f '{p}' 2>/dev/null && exit 12); exit 0",
+                "if echo x >> '{p}' 2>/dev/null; then exit 10; fi; \
+                 if chmod 666 '{p}' 2>/dev/null; then exit 11; fi; \
+                 if rm -f '{p}' 2>/dev/null; then exit 12; fi; \
+                 exit 0",
                 p = req.display()
             );
-            let wr = Command::new("/usr/bin/setpriv")
-                .args([
-                    "--reuid",
-                    &uid_s,
-                    "--regid",
-                    &gid_s,
-                    "--clear-groups",
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                ])
-                .arg(&mut_cmd)
-                .status()
-                .expect("core mutation check");
-            assert!(
-                wr.success(),
-                "core must not write, chmod, or unlink request"
-            );
+            let mut wr_cmd = setpriv_core_cmd(&uid_s, &gid_s);
+            wr_cmd.args(["/bin/sh", "-c", &mut_cmd]);
+            let denied = wr_cmd.status().expect("core mutation check");
+            assert_eq!(denied.code(), Some(0), "core must not write, chmod, or unlink request");
+            assert_eq!(fs::read(&req).unwrap(), pl.pos_req);
+            assert_eq!(fs::metadata(&req).unwrap().permissions().mode() & 0o7777, 0o440);
+
+            // Positive control: explicitly granting group write (0660) to this disposable fixture
+            // file and re-running the exact same command MUST surface exit 10 (not mask it).
+            fs::set_permissions(&req, fs::Permissions::from_mode(0o660)).unwrap();
+            let permitted = wr_cmd.status().expect("permitted core mutation control");
+            assert_eq!(permitted.code(), Some(10), "permitted group append must surface exit 10");
         },
     );
 }
