@@ -412,8 +412,8 @@ fn dev_deploy_pg_refuses_incompatible_active_and_protected_states() {
     run_psql_admin_strict(
         ctr,
         &ws.database,
-        "INSERT INTO execution.session_fences(engagement_id, campaign_id, phase, operation_id) \
-         VALUES ('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222','fixture_effects','66666666-6666-4666-8666-666666666666');",
+        "INSERT INTO execution.session_fences(engagement_id, campaign_id, phase, operation_id, writer_oid) \
+         VALUES ('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222','fixture_effects','66666666-6666-4666-8666-666666666666',10);",
     )
     .unwrap();
     assert_eq!(
@@ -425,7 +425,7 @@ fn dev_deploy_pg_refuses_incompatible_active_and_protected_states() {
     run_psql_admin_strict(
         ctr,
         &ws.database,
-        "UPDATE execution.session_fences SET phase = 'idle', operation_id = NULL;",
+        "UPDATE execution.session_fences SET phase = 'idle', operation_id = NULL, writer_oid = NULL;",
     )
     .unwrap();
 
