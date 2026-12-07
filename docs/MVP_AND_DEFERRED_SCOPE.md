@@ -234,6 +234,44 @@ consumers remain supported until a separately authorized, consumer-complete
 replacement and compatibility disposition exist. This is a support-direction
 decision, not completed Windows runtime retirement.
 
+### 1.7 MVP dev/live delivery direction (owner direction, 2026-12-07)
+
+For every added MVP capability, use a short dev-host delivery lane by default:
+one bounded increment through deployment, current boundary checks and an
+authorized functional run. Formal release promotion is a separate outcome,
+applied when required by the issued release or client-delivery scope, not a
+prerequisite for each development iteration. Do not insert artifact-only deliveries, separate PRs
+or repeated approvals between these steps when their scope is already issued.
+
+- Identify the actual source commit, reviewed delta and executable/image digests.
+  The dev lane must not depend on the formal release baseline or its fixed
+  candidate-path allowlist. Identity records do not confer execution authority.
+- Reuse an explicitly owned compatible dev service, database and restricted
+  roles when schema, grants, custody and campaign isolation remain valid.
+  A binary rebuild alone does not require another database or role generation;
+  it also does not inherit an old qualification or PASS.
+- Replace dev binaries through one bounded deployment operation with honest
+  failure/recovery evidence. Check current deployment admission and the actual
+  execution boundary within that operation before issuing effects. Full
+  package/verify/prepare/reconcile/candidate-bridge orchestration belongs to
+  formal promotion where applicable, rather than every functional iteration.
+- Preserve runtime authorization, current qualification, explicit scope and
+  consent windows, shared budgets, containment/egress, STOP/deadlines,
+  sensitive-data custody and UNKNOWN dispositions. Public targets still use
+  their accepted public LIVE profile; calling a host dev/lab does not admit
+  public work through a synthetic LAB profile.
+- Recheck changed boundaries and affected consumers; reuse unchanged scoped
+  evidence without replaying historical audits. Required source/CI quality
+  gates remain. Retire superseded mechanisms only with their consumers and
+  recovery disposition accounted for; do not delete historical evidence.
+
+The unimplemented fixed-slot R2 release/closure packets are superseded as the
+next action. Implement the dev lane over existing owners in one observable
+vertical increment; this decision does not claim that the lane already exists,
+activate a deployment, authorize target/provider contact or seal M1.
+[ADR-015 section 8](adr/ADR-015-execution-boundary.md#8-mvp-dev-host-delivery-and-formal-promotion-owner-direction-2026-12-07)
+owns the deployment distinction; ENGINEERING_STATE names current work.
+
 ## 2. Deferred development candidates
 
 Deferred means outside initial scope; evaluate means a possible direction, not a commitment to build it. Revisit using evidence and the stated trigger.

@@ -1,26 +1,29 @@
 //! Atomic binary backup, single-owner stage lifecycle, replacement outcome tracking, and journal updates.
 
-use super::super::custody::{CustodyCtx, create_exclusive_dir_in, fsync_dirs};
-use super::super::descriptor::{BINARY_MEMBERS, ErrorStatus, PublicReleaseDescriptor};
+mod backup;
+
+use super::super::descriptor::{BINARY_MEMBERS, ErrorStatus, MemberEntry, PublicReleaseDescriptor};
 use super::files::{
     PhaseJournal, ReplaceOutcome, publish_phase_journal, remove_owned_leaf_confirmed,
-    replace_staged_leaf_with_outcome, write_exclusive_owned_bytes_in, write_root_json_exclusive,
+    replace_staged_leaf_with_outcome,
 };
 use super::host_pg::check_quiescence;
 use super::input::{DRes, DeployEnv, DeployError, DeployStatus};
 use super::install_observe::{
-    ActiveManifestObs, BackupManifest, PreviousBinaryRecord, open_bin_dir,
+    ActiveManifestObs, ActiveManifestRecord, PreviousBinaryRecord, open_bin_dir,
     verify_active_manifest_unchanged,
 };
 pub(super) use super::install_verify::verify_installed_binaries;
 use super::install_verify::{CopySpec, ensure_no_stale_stage, stream_copy_verified};
 use super::process::OperationBudget;
+use backup::create_backup_dir;
 use rustix::fd::OwnedFd;
 use rustix::fs::fsync;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 const INSTALLED_MODE: u32 = 0o555;
+const INSTALLED_MODES: [u32; 1] = [INSTALLED_MODE];
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct InstallOutcome {
@@ -29,11 +32,12 @@ pub(super) struct InstallOutcome {
     pub backup_manifest_sha256: String,
 }
 
-pub(super) struct InstallInputs<'a> {
+pub(super) struct ArtifactInstallInputs<'a> {
     pub qref: &'a str,
-    pub desc: &'a PublicReleaseDescriptor,
+    pub artifacts: &'a [MemberEntry],
     pub old_bins: &'a [PreviousBinaryRecord],
-    pub old_manifest: &'a ActiveManifestObs,
+    pub backup_manifest: &'a ActiveManifestObs,
+    pub expected_manifest_during_install: &'a ActiveManifestRecord,
 }
 
 struct StagedBinary {
@@ -88,98 +92,33 @@ impl Drop for StageGuard<'_> {
     }
 }
 
-fn backup_one_binary(
-    bin_dir: &OwnedFd,
-    bak_dir: &OwnedFd,
-    rec: &PreviousBinaryRecord,
-    uids: &[u32],
-) -> DRes<()> {
-    if !rec.present {
-        return Ok(());
-    }
-    let (Some(sha), Some(len), Some(leaf)) =
-        (rec.sha256.as_deref(), rec.size, rec.backup_leaf.as_deref())
-    else {
-        return Err(DeployError::incomplete("backup_binary_metadata_incomplete"));
-    };
-    stream_copy_verified(
-        bin_dir,
-        bak_dir,
-        CopySpec {
-            src_leaf: &rec.name,
-            dst_leaf: leaf,
-            expected_sha: sha,
-            expected_len: len,
-            mode: 0o400,
-            verify_elf: false,
-            err_status: ErrorStatus::Incomplete,
-        },
-        uids,
-    )
+pub(super) struct InstallInputs<'a> {
+    pub qref: &'a str,
+    pub desc: &'a PublicReleaseDescriptor,
+    pub old_bins: &'a [PreviousBinaryRecord],
+    pub old_manifest: &'a ActiveManifestObs,
 }
 
-fn backup_active_manifest_blob(
-    bak_dir: &OwnedFd,
-    old_manifest: &ActiveManifestObs,
-    uids: &[u32],
-) -> DRes<()> {
-    if !old_manifest.record.present {
-        return Ok(());
-    }
-    let (Some(raw), Some(leaf)) = (
-        old_manifest.raw_bytes.as_deref(),
-        old_manifest.record.backup_leaf.as_deref(),
-    ) else {
-        return Err(DeployError::incomplete(
-            "backup_manifest_metadata_incomplete",
-        ));
-    };
-    let owner = (
-        rustix::process::geteuid().as_raw(),
-        rustix::process::getegid().as_raw(),
-    );
-    write_exclusive_owned_bytes_in(bak_dir, leaf, raw, 0o400, owner, uids)?;
-    Ok(())
-}
-
-fn create_backup_dir(
-    report_dir: &OwnedFd,
-    bin_dir: &OwnedFd,
-    qref: &str,
-    old_bins: &[PreviousBinaryRecord],
-    old_manifest: &ActiveManifestObs,
-    uids: &[u32],
-) -> DRes<(OwnedFd, String)> {
-    let ctx = CustodyCtx::new(uids, ErrorStatus::Refused);
-    let bak_dir = create_exclusive_dir_in(report_dir, "install-backup", 0o700, ctx)?;
-    for rec in old_bins {
-        backup_one_binary(bin_dir, &bak_dir, rec, uids)?;
-    }
-    backup_active_manifest_blob(&bak_dir, old_manifest, uids)?;
-    let manifest = BackupManifest {
-        qualification_ref: qref.to_owned(),
-        binaries: old_bins.to_vec(),
-        active_manifest: old_manifest.record.clone(),
-    };
-    let (sha, _) =
-        write_root_json_exclusive(&bak_dir, "backup-manifest.json", &manifest, 0o400, uids)?;
-    fsync_dirs(&[&bak_dir, report_dir])?;
-    Ok((bak_dir, sha))
+fn find_artifact<'a>(
+    artifacts: &'a [MemberEntry],
+    name: &str,
+    err_status: DeployStatus,
+) -> DRes<&'a MemberEntry> {
+    artifacts
+        .iter()
+        .find(|m| m.path == name)
+        .ok_or_else(|| DeployError::at(err_status, format!("descriptor_missing_binary:{name}")))
 }
 
 fn stage_one_binary(
     pkg_dir: &OwnedFd,
     guard: &mut StageGuard<'_>,
-    desc: &PublicReleaseDescriptor,
+    artifacts: &[MemberEntry],
     name: &str,
     pid: u32,
     uids: &[u32],
 ) -> DRes<StagedBinary> {
-    let m = desc
-        .members
-        .iter()
-        .find(|m| m.path == name)
-        .ok_or_else(|| DeployError::refused(format!("descriptor_missing_binary:{name}")))?;
+    let m = find_artifact(artifacts, name, DeployStatus::Refused)?;
     let stage_leaf = format!(".dw_stage_{name}.{pid}");
     guard.track(stage_leaf.clone());
     let spec = CopySpec {
@@ -203,14 +142,16 @@ fn stage_one_binary(
 fn stage_four_binaries(
     pkg_dir: &OwnedFd,
     guard: &mut StageGuard<'_>,
-    desc: &PublicReleaseDescriptor,
+    artifacts: &[MemberEntry],
     uids: &[u32],
 ) -> DRes<Vec<StagedBinary>> {
     ensure_no_stale_stage(guard.bin_dir, DeployStatus::Refused)?;
     let mut staged = Vec::with_capacity(BINARY_MEMBERS.len());
     let pid = std::process::id();
     for name in BINARY_MEMBERS {
-        staged.push(stage_one_binary(pkg_dir, guard, desc, name, pid, uids)?);
+        staged.push(stage_one_binary(
+            pkg_dir, guard, artifacts, name, pid, uids,
+        )?);
     }
     super::check_test_fail("after_stage_sync")?;
     fsync(guard.bin_dir).map_err(|_| DeployError::incomplete("stage_dir_fsync_failed"))?;
@@ -335,12 +276,16 @@ fn run_stage_and_commit(
     report_dir: &OwnedFd,
     pkg_dir: &OwnedFd,
     guard: &mut StageGuard<'_>,
-    inp: &InstallInputs<'_>,
+    inp: &ArtifactInstallInputs<'_>,
     budget: OperationBudget,
 ) -> DRes<Vec<String>> {
-    let staged = stage_four_binaries(pkg_dir, guard, inp.desc, &env.expected_uids)?;
+    let staged = stage_four_binaries(pkg_dir, guard, inp.artifacts, &env.expected_uids)?;
     check_quiescence(env, false, budget)?;
-    verify_active_manifest_unchanged(env, &inp.old_manifest.record, DeployStatus::Refused)?;
+    verify_active_manifest_unchanged(
+        env,
+        inp.expected_manifest_during_install,
+        DeployStatus::Refused,
+    )?;
     super::check_test_fail("before_first_replace")?;
     commit_staged_binaries(env, report_dir, guard, &staged, inp.qref)
 }
@@ -350,7 +295,7 @@ fn run_guarded_install(
     report_dir: &OwnedFd,
     pkg_dir: &OwnedFd,
     bin_dir: &OwnedFd,
-    inp: &InstallInputs<'_>,
+    inp: &ArtifactInstallInputs<'_>,
     budget: OperationBudget,
 ) -> DRes<Vec<String>> {
     let mut guard = StageGuard::new(bin_dir);
@@ -367,6 +312,55 @@ fn run_guarded_install(
     }
 }
 
+pub(super) fn verify_installed_artifacts(
+    env: &DeployEnv,
+    artifacts: &[MemberEntry],
+    err_status: DeployStatus,
+) -> DRes<BTreeMap<String, String>> {
+    let e_stat = match err_status {
+        DeployStatus::Incomplete => ErrorStatus::Incomplete,
+        _ => ErrorStatus::Refused,
+    };
+    let (bin_dir, ctx) = open_bin_dir(env, e_stat)?;
+    ensure_no_stale_stage(&bin_dir, err_status)?;
+    backup::verify_all_installed_binaries(&bin_dir, ctx, artifacts, &INSTALLED_MODES, err_status)
+}
+
+pub(super) fn backup_stage_and_install_artifacts<F>(
+    env: &DeployEnv,
+    report_dir: &OwnedFd,
+    src_dir: &OwnedFd,
+    inp: &ArtifactInstallInputs<'_>,
+    budget: OperationBudget,
+    before_stage: F,
+) -> DRes<InstallOutcome>
+where
+    F: FnOnce() -> DRes<()>,
+{
+    let (bin_dir, _) = open_bin_dir(env, ErrorStatus::Refused)?;
+    let (_bak_dir, backup_sha) = create_backup_dir(
+        report_dir,
+        &bin_dir,
+        inp.qref,
+        inp.old_bins,
+        inp.backup_manifest,
+        &env.expected_uids,
+    )?;
+    before_stage()?;
+    let replaced = run_guarded_install(env, report_dir, src_dir, &bin_dir, inp, budget)?;
+    let hashes = verify_installed_artifacts(env, inp.artifacts, DeployStatus::Incomplete)?;
+    verify_active_manifest_unchanged(
+        env,
+        inp.expected_manifest_during_install,
+        DeployStatus::Incomplete,
+    )?;
+    Ok(InstallOutcome {
+        installed_hashes: hashes,
+        replaced_leaves: replaced,
+        backup_manifest_sha256: backup_sha,
+    })
+}
+
 pub(super) fn backup_stage_and_install(
     env: &DeployEnv,
     report_dir: &OwnedFd,
@@ -374,21 +368,12 @@ pub(super) fn backup_stage_and_install(
     inp: &InstallInputs<'_>,
     budget: OperationBudget,
 ) -> DRes<InstallOutcome> {
-    let (bin_dir, _) = open_bin_dir(env, ErrorStatus::Refused)?;
-    let (_bak_dir, backup_sha) = create_backup_dir(
-        report_dir,
-        &bin_dir,
-        inp.qref,
-        inp.old_bins,
-        inp.old_manifest,
-        &env.expected_uids,
-    )?;
-    let replaced = run_guarded_install(env, report_dir, pkg_dir, &bin_dir, inp, budget)?;
-    let hashes = verify_installed_binaries(env, inp.desc, DeployStatus::Incomplete)?;
-    verify_active_manifest_unchanged(env, &inp.old_manifest.record, DeployStatus::Incomplete)?;
-    Ok(InstallOutcome {
-        installed_hashes: hashes,
-        replaced_leaves: replaced,
-        backup_manifest_sha256: backup_sha,
-    })
+    let artifact_inp = ArtifactInstallInputs {
+        qref: inp.qref,
+        artifacts: &inp.desc.members,
+        old_bins: inp.old_bins,
+        backup_manifest: inp.old_manifest,
+        expected_manifest_during_install: &inp.old_manifest.record,
+    };
+    backup_stage_and_install_artifacts(env, report_dir, pkg_dir, &artifact_inp, budget, || Ok(()))
 }

@@ -13,6 +13,10 @@ mod deployment_cli;
 #[path = "dw_qualify/candidate_bridge_cli.rs"]
 mod candidate_bridge_cli;
 
+#[cfg(target_os = "linux")]
+#[path = "dw_qualify/dev_deploy_cli.rs"]
+mod dev_deploy_cli;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -147,6 +151,23 @@ fn cli_temp_root_preserves_stale_collision() {
 #[test]
 fn cli_non_linux_public_release_refuses_unsupported_platform() {
     let out = run_dw_qualify(&["public-release", "verify"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"status\":\"REFUSED\""), "{stdout}");
+    assert!(
+        stdout.contains("\"reason\":\"unsupported_platform\""),
+        "{stdout}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn cli_non_linux_dev_deploy_refuses_unsupported_platform() {
+    let out = run_dw_qualify(&[
+        "dev-deploy",
+        "--input",
+        "/etc/duskweave/m1/dev-host-deploy/request.json",
+    ]);
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"status\":\"REFUSED\""), "{stdout}");

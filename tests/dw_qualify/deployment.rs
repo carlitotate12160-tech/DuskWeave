@@ -38,6 +38,15 @@ mod deployment_reconcile_fixture;
 mod deployment_resources;
 #[path = "deployment_source.rs"]
 mod deployment_source;
+mod dev_deploy;
+#[path = "dev_deploy_completion.rs"]
+mod dev_deploy_completion;
+#[path = "dev_deploy_database.rs"]
+mod dev_deploy_database;
+#[path = "dev_deploy_inspection.rs"]
+mod dev_deploy_inspection;
+#[path = "dev_deploy_publication.rs"]
+mod dev_deploy_publication;
 
 use super::super::descriptor::{BINARY_MEMBERS, PUBLIC_ROOT_MEMBER, sha256_hex};
 use super::files::PhaseJournal;
@@ -256,5 +265,81 @@ fn prepare_fault_before_and_after_first_replace_records_phase_journal() {
                 );
             }
         },
+    );
+}
+
+#[test]
+fn dev_deploy_unit_native_runners_and_sentinel_outputs() {
+    use super::dev_deploy::{
+        classify_sentinel_output_for_test, discover_verifier_selector,
+        run_native_verifier_subprocess,
+    };
+    use super::process_io::SubprocessOut;
+    use dev_deploy::helpers;
+
+    let ws = TestWorkspace::create("dd_nat_run", false, false);
+    let mock_ok = ws.root.join("mock_ok.sh");
+    fs::write(&mock_ok, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\\n'\n  exit 0\nfi\nprintf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\\n'\n").unwrap();
+    fs::set_permissions(&mock_ok, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(
+        discover_verifier_selector(mock_ok.to_str().unwrap(), OperationBudget::new()).unwrap(),
+        "dev_host_native::dev_host_native_boundary_verifier"
+    );
+    let mut nreq = helpers::sample_native_req(&ws.root);
+    nreq.native_test_exe = mock_ok.to_string_lossy().into_owned();
+    assert!(run_native_verifier_subprocess(&nreq, OperationBudget::new()).is_ok());
+
+    let fail_exec = ws.root.join("fail_exec.sh");
+    fs::write(&fail_exec, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\\n'\n  exit 0\nfi\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_exec, fs::Permissions::from_mode(0o500)).unwrap();
+    nreq.native_test_exe = fail_exec.to_string_lossy().into_owned();
+    let e_ex = run_native_verifier_subprocess(&nreq, OperationBudget::new()).unwrap_err();
+    assert_eq!(e_ex.reason, "native_verifier_execution_failed");
+
+    let fail_list = ws.root.join("fail_list.sh");
+    fs::write(&fail_list, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_list, fs::Permissions::from_mode(0o500)).unwrap();
+    let e_ls = discover_verifier_selector(fail_list.to_str().unwrap(), OperationBudget::new())
+        .unwrap_err();
+    assert_eq!(e_ls.reason, "native_test_list_failed");
+
+    for out in [
+        SubprocessOut {
+            code: None,
+            stdout: vec![],
+            stderr_bytes: 0,
+        },
+        SubprocessOut {
+            code: Some(1),
+            stdout: b"bad".to_vec(),
+            stderr_bytes: 0,
+        },
+    ] {
+        assert!(classify_sentinel_output_for_test(&out).is_err());
+    }
+}
+
+#[test]
+fn dev_deploy_unit_native_timeout_stays_unknown() {
+    use super::dev_deploy::run_native_verifier_subprocess;
+    use dev_deploy::helpers;
+    use std::time::Duration;
+
+    let ws = TestWorkspace::create("dd_nat_to", false, false);
+    let stall = ws.root.join("stall.sh");
+    fs::write(&stall, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\n'\n  exit 0\nfi\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&stall, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut nreq = helpers::sample_native_req(&ws.root);
+    nreq.native_test_exe = stall.to_string_lossy().into_owned();
+    let budget = OperationBudget::with_caps(
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+        Duration::from_millis(500),
+    );
+    // A verifier killed at its deadline never confirmed disposal: unresolved, not a refusal.
+    let err = run_native_verifier_subprocess(&nreq, budget).unwrap_err();
+    assert_eq!(
+        (err.status, err.reason.as_str()),
+        (DeployStatus::Unknown, "native_verifier_timeout")
     );
 }

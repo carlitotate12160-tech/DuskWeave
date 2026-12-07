@@ -654,3 +654,37 @@ LIVE authorization, redirect traversal, body ingestion, or paid-provider usage.
   `verify-source`, and `render-binding` commands. Privileged host commands (`build-storage`,
   `build`, `provision-db`, `install`, `bind`, `reconcile`) target the pinned ARM64 Linux
   host under clean-environment custody and are executed only after exact-candidate review.
+
+### Dev-host deployment lane (`dw-qualify dev-deploy`)
+
+Under [the dev/live delivery direction](MVP_AND_DEFERRED_SCOPE.md#17-mvp-devlive-delivery-direction-owner-direction-2026-12-07),
+an authorized operator updates the existing owned Linux ARM64 dev host
+(`dw_native_public_https_deploy_r1_20261202` and `/etc/duskweave/m1/public-https-deployment-r1`
+over `dw-live-dns-20261030-pg`) using locked release-profile binaries without
+per-iteration R2 rollover or formal release repinning:
+
+1. **Stage protected input (`0o400`/`0o600`, root-owned, `<= 32768` bytes):**
+   write a closed `m1_dev_host_deploy_v1` JSON document at
+   `/etc/duskweave/m1/dev-host-deploy/request.json` naming a fresh `operation_id`,
+   clean `source_root`/`source_commit`/`source_tree`, `operator_sha256`,
+   `artifact_dir` and the four binary `(size, sha256)` specs, `image_digest`,
+   `native_test_exe`/`native_test_sha256`, global `resolver_ipv4`, and an
+   active finite validity window `[valid_from_ms, valid_until_ms)`.
+2. **Execute one dev-deploy operation:**
+   `dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`.
+   It acquires the deployment lock, verifies custody/quiescence and compatible DB
+   state (blocking active runs, session fences, protected steps, unconfirmed
+   disposal, or unexpired grants while preserving terminal history), backs up
+   prior binaries/manifest and disables any expired active manifest, installs
+   the four binaries cleanly, runs the ignored native boundary verifier in
+   `native_test_exe` with exclusive `native-completion-witness.json`, publishes
+   `/etc/duskweave/m1/deployment.json`, verifies real `duskweave m1-run`
+   `HostQualify` (`config_owner=core` / `missing_database_url_file`), and
+   commits/reads back the matching `execution.live_qualifications` row (`READY_DEV_HOST`).
+3. **Failure and inspection:** on any post-manifest fault or SQL `UNKNOWN`,
+   the operator attempts confirmed removal/fsync of `/etc/duskweave/m1/deployment.json`.
+   Inspect read-only via `dw-qualify dev-deploy --inspect --operation-id UUID`.
+   Never restore an old manifest over uncertain binaries or retry an uncertain SQL
+   write without inspecting `/srv/duskweave/reports/dev-host-deploy/<operation_id>`.
+   Following `READY_DEV_HOST`, run `duskweave m1-run` directly with current DB
+   selectors, `DEEPSEEK_API_KEY_FILE`, and fresh authorized apex+www input.

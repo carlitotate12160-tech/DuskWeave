@@ -7,8 +7,8 @@ use super::super::custody::{
     stream_hash_file,
 };
 use super::super::descriptor::{
-    ErrorStatus, MAX_MEMBER_BYTES, PUBLIC_ROOT_MEMBER, PUBLIC_ROOT_SHA256, PUBLIC_ROOT_SIZE,
-    PublicReleaseDescriptor,
+    ErrorStatus, MAX_MEMBER_BYTES, MemberEntry, PUBLIC_ROOT_MEMBER, PUBLIC_ROOT_SHA256,
+    PUBLIC_ROOT_SIZE, PublicReleaseDescriptor,
 };
 use super::super::verify_elf64_aarch64;
 use super::input::{DRes, DeployEnv, DeployError, os_random_hex};
@@ -32,6 +32,12 @@ pub(super) const IMAGE_CA_PATH: &str = "/etc/duskweave/public-roots-2026-11-05.p
 const EXTRACTED_CA_LEAF: &str = "public-roots-2026-11-05.pem";
 const WORKER_NAMES: [&str; 2] = ["dw-dns-capture", "dw-dns-exporter"];
 pub(super) const IMAGE_CLEANUP_RESERVE: Duration = Duration::from_secs(10);
+
+pub(super) struct ImageArtifactSpec<'a> {
+    pub image_digest: &'a str,
+    pub worker_members: &'a [MemberEntry],
+    pub check_descriptor_public_root: bool,
+}
 
 #[derive(Deserialize)]
 struct ImageInspectDoc {
@@ -100,11 +106,22 @@ fn extract_and_verify_worker(
     verify_extracted_file(stage_fd, worker, exp_size, exp_sha, true, uids)
 }
 
+fn check_descriptor_public_root_entry(members: &BTreeMap<&str, (u64, &str)>) -> DRes<()> {
+    let &(ca_size, ca_sha) = members
+        .get(PUBLIC_ROOT_MEMBER)
+        .ok_or_else(|| DeployError::refused("descriptor_public_root_missing"))?;
+    if (ca_size, ca_sha) != (PUBLIC_ROOT_SIZE, PUBLIC_ROOT_SHA256) {
+        return Err(DeployError::refused("descriptor_public_root_refused"));
+    }
+    Ok(())
+}
+
 fn extract_and_verify_public_root(
     cid: &str,
     stage_fd: &OwnedFd,
     stage_path: &Path,
     members: &BTreeMap<&str, (u64, &str)>,
+    check_descriptor_public_root: bool,
     uids: &[u32],
     budget: OperationBudget,
 ) -> DRes<()> {
@@ -115,11 +132,8 @@ fn extract_and_verify_public_root(
     if out.code != Some(0) {
         return Err(DeployError::refused("image_public_root_extract_failed"));
     }
-    let &(ca_size, ca_sha) = members
-        .get(PUBLIC_ROOT_MEMBER)
-        .ok_or_else(|| DeployError::refused("descriptor_public_root_missing"))?;
-    if (ca_size, ca_sha) != (PUBLIC_ROOT_SIZE, PUBLIC_ROOT_SHA256) {
-        return Err(DeployError::refused("descriptor_public_root_refused"));
+    if check_descriptor_public_root {
+        check_descriptor_public_root_entry(members)?;
     }
     verify_extracted_file(
         stage_fd,
@@ -135,19 +149,27 @@ fn extract_and_verify_files(
     cid: &str,
     stage_fd: &OwnedFd,
     stage_path: &Path,
-    desc: &PublicReleaseDescriptor,
+    spec: &ImageArtifactSpec<'_>,
     uids: &[u32],
     budget: OperationBudget,
 ) -> DRes<()> {
-    let members: BTreeMap<&str, (u64, &str)> = desc
-        .members
+    let members: BTreeMap<&str, (u64, &str)> = spec
+        .worker_members
         .iter()
         .map(|m| (m.path.as_str(), (m.size, m.sha256.as_str())))
         .collect();
     for worker in WORKER_NAMES {
         extract_and_verify_worker(cid, stage_fd, stage_path, worker, &members, uids, budget)?;
     }
-    extract_and_verify_public_root(cid, stage_fd, stage_path, &members, uids, budget)
+    extract_and_verify_public_root(
+        cid,
+        stage_fd,
+        stage_path,
+        &members,
+        spec.check_descriptor_public_root,
+        uids,
+        budget,
+    )
 }
 
 fn verify_extracted_file(
@@ -248,17 +270,17 @@ fn verify_and_extract_acquired(
     cname: &str,
     stage: &OwnedInspectionStage,
     env: &DeployEnv,
-    desc: &PublicReleaseDescriptor,
+    spec: &ImageArtifactSpec<'_>,
     op_ref: &str,
     work_budget: OperationBudget,
 ) -> DRes<()> {
-    verify_never_started_container(cid, cname, &desc.image_digest, op_ref, work_budget)?;
+    verify_never_started_container(cid, cname, spec.image_digest, op_ref, work_budget)?;
     super::check_test_fail("image_verify_after_create")?;
     extract_and_verify_files(
         cid,
         &stage.stage_fd,
         &stage.stage_path,
-        desc,
+        spec,
         &env.expected_uids,
         work_budget,
     )
@@ -266,32 +288,32 @@ fn verify_and_extract_acquired(
 
 fn run_container_inspection(
     env: &DeployEnv,
-    desc: &PublicReleaseDescriptor,
+    spec: &ImageArtifactSpec<'_>,
     cname: &str,
     op_ref: &str,
     stage: &OwnedInspectionStage,
     work_budget: OperationBudget,
     cleanup_budget: OperationBudget,
 ) -> (DRes<()>, DRes<()>) {
-    match acquire_inspection_container(cname, &desc.image_digest, op_ref, work_budget) {
+    match acquire_inspection_container(cname, spec.image_digest, op_ref, work_budget) {
         Ok(cid) => {
             let res =
-                verify_and_extract_acquired(&cid, cname, stage, env, desc, op_ref, work_budget);
+                verify_and_extract_acquired(&cid, cname, stage, env, spec, op_ref, work_budget);
             let clean =
-                dispose_acquired_container(&cid, cname, &desc.image_digest, op_ref, cleanup_budget);
+                dispose_acquired_container(&cid, cname, spec.image_digest, op_ref, cleanup_budget);
             (res, clean)
         }
         Err(create_err) => {
             let clean =
-                recover_ambiguous_container(cname, &desc.image_digest, op_ref, cleanup_budget);
+                recover_ambiguous_container(cname, spec.image_digest, op_ref, cleanup_budget);
             (Err(create_err), clean)
         }
     }
 }
 
-pub(super) fn verify_image_via_inspection_container(
+pub(super) fn verify_image_artifacts_via_inspection_container(
     env: &DeployEnv,
-    desc: &PublicReleaseDescriptor,
+    spec: &ImageArtifactSpec<'_>,
     op_ref: &str,
     budget: OperationBudget,
 ) -> DRes<()> {
@@ -300,14 +322,14 @@ pub(super) fn verify_image_via_inspection_container(
     let reserve = IMAGE_CLEANUP_RESERVE.min((rem_work / 2).max(min_cleanup));
     let (work_budget, cleanup_budget) = budget.split_cleanup_reserve(reserve)?;
     let cname = derive_inspection_container_name(op_ref)?;
-    inspect_image_metadata(&desc.image_digest, work_budget)?;
+    inspect_image_metadata(spec.image_digest, work_budget)?;
     let stage = OwnedInspectionStage::create(env)?;
     if let Err(pre_err) = ensure_inspection_name_absent(&cname, work_budget) {
         return combine_verify_and_disposal(Err(pre_err), stage.dispose_confirmed());
     }
     let (verify_res, ctr_clean) = run_container_inspection(
         env,
-        desc,
+        spec,
         &cname,
         op_ref,
         &stage,
@@ -316,4 +338,18 @@ pub(super) fn verify_image_via_inspection_container(
     );
     let dir_clean = stage.dispose_confirmed();
     combine_verify_and_disposal(verify_res, ctr_clean.and(dir_clean))
+}
+
+pub(super) fn verify_image_via_inspection_container(
+    env: &DeployEnv,
+    desc: &PublicReleaseDescriptor,
+    op_ref: &str,
+    budget: OperationBudget,
+) -> DRes<()> {
+    let spec = ImageArtifactSpec {
+        image_digest: &desc.image_digest,
+        worker_members: &desc.members,
+        check_descriptor_public_root: true,
+    };
+    verify_image_artifacts_via_inspection_container(env, &spec, op_ref, budget)
 }

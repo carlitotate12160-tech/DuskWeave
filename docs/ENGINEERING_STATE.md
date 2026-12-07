@@ -105,10 +105,25 @@ document or owner direction is proposed, not accepted.
 
 ## 6. Current slices and next action
 
-**Active work:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`
-(`implement/m1-public-https-candidate-bridge-r1`, over merged
-[PR #182](https://github.com/carlitotate12160-tech/DuskWeave/pull/182) /
-`82139e4be3ba4ffac5624be81382fb4f62c723aa`) adds the operator-only
+**Active direction (owner, 2026-12-07):** implement the short dev-host delivery
+lane for all MVP capability increments under
+[roadmap section 1.7](MVP_AND_DEFERRED_SCOPE.md#17-mvp-devlive-delivery-direction-owner-direction-2026-12-07)
+and [ADR-015 section 8](adr/ADR-015-execution-boundary.md#8-mvp-dev-host-delivery-and-formal-promotion-owner-direction-2026-12-07).
+The unimplemented `DW-M1-PUBLIC-HTTPS-RUNTIME-RELEASE-R2` and
+`DW-M1-PUBLIC-HTTPS-R2-CLOSURE-R1` assignments are superseded as next work;
+do not restart their fixed-slot rollover, repinning or artifact-only handoffs.
+This repository candidate (`DW-M1-DEV-HOST-DEPLOY-R1`) implements
+`dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
+and read-only `--inspect --operation-id UUID` plus the embedded
+`dw-boundary-launcher` native boundary verifier (`dev_host_native`); host
+activation on `pica-arm-01` and live SQL/Docker qualification are not claimed
+until executed on coordinated host/CI infrastructure.
+
+**Latest merged delivery:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
+[PR #183](https://github.com/carlitotate12160-tech/DuskWeave/pull/183), candidate
+`a620ac596e22fb640dac8a75863543cd9b12f41c`, merged as
+`71b774f10c0f022777d7cc2d8a63fde0b0ec0a0d` over PR #182 /
+`82139e4be3ba4ffac5624be81382fb4f62c723aa`, added the operator-only
 `dw-qualify public-release candidate-bridge` walking skeleton over retained
 unapplied preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`
 (`PREPARED_UNAPPLIED`, fresh reconcile `CONSISTENT_UNAPPLIED`, intent SHA256
@@ -181,21 +196,26 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Complete delivery review and exact-head CI for
-`DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1` (operator-only candidate bridge over
-retained unapplied preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`; native
-bridge proof is currently `BLOCKED_NATIVE` because the installed debug-profile
-runtime binaries exceed `duskweave`'s 1000 ms `HostQualify` read timeout on
-pica-arm-01). After reviewed and authorized merge and release-profile
-repackaging/re-preparation, re-run the bridge proof and proceed to separate
-public native containment/egress, acquisition STOP/deadline/UNKNOWN/disposal
-qualification, and explicit qualification publication/activation before any
-separately assigned and authorized bounded apex+www HEAD-first pilot using fresh
-owner-admitted DNS, actual Pro-v2, consent, disclosure, concrete window, and
-shared domain budgets. Same-run public DNS acquisition/refresh remains deferred;
-AUD-005 remains after pilot review and before another capability; native
-host/root/network release qualification, historical evidence gaps, and M1 seal
-remain closed/unclaimed.
+**Next product action:** Review and merge `DW-M1-DEV-HOST-DEPLOY-R1`, run
+`dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
+with release-profile ARM64 artifacts on coordinated `pica-arm-01` to establish
+a current `READY_DEV_HOST` binding reusing `dw_native_public_https_deploy_r1_20261202`
+and `/etc/duskweave/m1/public-https-deployment-r1`, then invoke
+`duskweave m1-run` directly for the separately authorized bounded apex+www
+HEAD-first functional episode (using current DB file selectors and protected
+`DEEPSEEK_API_KEY_FILE`; no extra package/prepare/reconcile/bridge packet is
+required between deploy and run). Retain the R1 native `BLOCKED_NATIVE` observation: debug binaries exceeded the
+1000 ms `HostQualify` read window on pica-arm-01; this is not the HTTPS attempt
+deadline or current-candidate native evidence. Retained preparation
+`06696693-5b7b-4af4-8d22-5e38e8098bee` expires at
+`2026-12-07T13:05:36.487Z`; it grants no authority after expiry.
+The intended bounded apex+www HEAD-first episode still needs fresh
+owner-admitted DNS, actual Pro-v2, consent/disclosure, a concrete window and
+shared domain budgets. Client-pilot/release promotion remains a distinct
+outcome. Same-run public DNS acquisition/refresh remains deferred; AUD-005
+remains after pilot review and before another capability. Historical evidence
+gaps and M1 seal remain open/unclaimed; no activation or target contact is
+authorized by this tracking update.
 
 ## 7. Unresolved constraints
 
