@@ -452,13 +452,18 @@ retained. Do not change restart policy or
 host configuration outside a packet that authorizes it, and do not install a
 container-management subsystem.
 
-Separate test isolation from service lifetime. Each runtime packet names a
+Separate test isolation from service lifetime. Verification fixtures name a
 fresh disposable database and restricted login, with administrative access
 only for fixture setup; reuse fixtures only within their qualified unchanged
-configuration. Execute real SQL, migrations, role qualification and scenario
-assertions on every current-candidate run; never reuse a production or client
-database, blindly import old branch data, or reuse a previous PASS or
-coverage report as current evidence. Fixtures that mutate cluster-wide roles
+configuration. Operational dev-host episodes may instead reuse an explicitly
+named owned dev database and restricted roles under
+[the MVP dev/live direction](docs/MVP_AND_DEFERRED_SCOPE.md#17-mvp-devlive-delivery-direction-owner-direction-2026-12-07),
+with compatible schema/grants, current custody and campaign separation. A new
+binary alone does not require fresh operational DB/roles. Execute the real SQL,
+migration/role qualification and scenario checks relevant to the changed
+boundary on the current candidate; never use a production or client database
+as a destructive fixture, blindly import old branch data, or reuse a previous
+PASS or coverage report as current evidence. Fixtures that mutate cluster-wide roles
 serialize: allow only one test owner for the owned cluster while
 role/permission fixtures run, because a separate database alone does not
 isolate cluster-role mutations.
