@@ -1,14 +1,16 @@
 //! Deterministic RED/GREEN regressions for native child I/O, watchdog EOF, stop, and cleanup.
 
 use super::probe::{
-    MAX_CHILD_STDOUT_BYTES, ProbeProcess, emit_event, parse_event_line,
-    validate_persistent_drop_result,
+    MAX_CHILD_STDOUT_BYTES, ProbeProcess, emit_event, helper_disposal_unconfirmed,
+    parse_event_line, validate_persistent_drop_result,
 };
 use super::scenarios::{
     CleanupOps, classify_watchdog_outcome, dispose_attempt_with, verify_stop_case_constraints,
 };
+use super::topology::partial_setup_error;
 use duskweave::{Fail, Res};
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -58,7 +60,36 @@ fn emit_keep_pipe_open(corr: &str) {
     }
 }
 
+const DESCENDANT_PID_ENV: &str = "DW_DEV_NATIVE_TEST_PID_FILE";
+
+/// Leaves a descendant holding stdout; `escape` moves it outside the owned process group.
+fn leave_descendant_on_stdout(corr: &str, escape: bool) {
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("20").stdin(Stdio::null()).stderr(Stdio::null());
+    if escape {
+        cmd.process_group(0);
+    }
+    let descendant = cmd.spawn().expect("spawn pipe-holding descendant");
+    if let Some(path) = std::env::var_os(DESCENDANT_PID_ENV) {
+        std::fs::write(path, descendant.id().to_string()).expect("record descendant pid");
+    }
+    emit_event("tcp_probe", corr, "CONNECTED");
+    std::process::exit(0);
+}
+
 fn run_io_event_modes(mode: &str, corr: &str) {
+    if let "inherit_pipe" | "escape_pipe" = mode {
+        leave_descendant_on_stdout(corr, mode == "escape_pipe");
+    }
+    if let "many_events" | "many_events_stall" = mode {
+        for n in 0..64 {
+            emit_event("tcp_probe", corr, &format!("EVENT_{n}"));
+        }
+        if mode == "many_events_stall" {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        return;
+    }
     match mode {
         "fragmented_ok" => {
             println!("\nbanner noise before event");
@@ -86,10 +117,10 @@ pub(super) fn run_child_io_contract_from_env() {
     run_io_event_modes(mode.to_string_lossy().as_ref(), &corr);
 }
 
-fn spawn_io_child(mode: &str, corr: &str, role: &str) -> ProbeProcess {
+fn io_child_command(mode: &str, corr: &str) -> Command {
     let exe = std::env::current_exe().expect("current test exe");
-    let child = Command::new(exe)
-        .env("DW_DEV_NATIVE_TEST_IO_MODE", mode)
+    let mut cmd = Command::new(exe);
+    cmd.env("DW_DEV_NATIVE_TEST_IO_MODE", mode)
         .env("DW_DEV_NATIVE_TEST_CORR", corr)
         .args([
             "--exact",
@@ -98,11 +129,17 @@ fn spawn_io_child(mode: &str, corr: &str, role: &str) -> ProbeProcess {
             "--nocapture",
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child IO regression");
-    ProbeProcess::attach(child, role, corr).expect("attach probe reader")
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn own_io_child(cmd: Command, corr: &str, role: &str) -> ProbeProcess {
+    ProbeProcess::spawn(cmd, role, corr, Fail::State("probe_spawn_failed"))
+        .expect("spawn child IO regression")
+}
+
+fn spawn_io_child(mode: &str, corr: &str, role: &str) -> ProbeProcess {
+    own_io_child(io_child_command(mode, corr), corr, role)
 }
 
 #[test]
@@ -265,5 +302,66 @@ fn unit_watchdog_stop_and_guard_retention_invariants() {
             "attempt_dispose",
             "verify_absent"
         ]
+    );
+}
+
+#[test]
+fn unit_child_io_many_events_never_block_the_owner() {
+    let proc = spawn_io_child("many_events", "c7", "tcp_probe");
+    let (status, events) = proc
+        .wait_exit_with_events(
+            Instant::now() + Duration::from_secs(5),
+            &["EVENT_0", "EVENT_63"],
+        )
+        .unwrap();
+    assert_eq!((status.code(), events.len()), (Some(0), 64));
+
+    // A deadline kill with more than 32 unread events must not wait on any reader.
+    let stalled = spawn_io_child("many_events_stall", "c10", "tcp_probe");
+    let err = stalled
+        .wait_exit_with_events(Instant::now() + Duration::from_secs(1), &[])
+        .unwrap_err();
+    assert_eq!(err, Fail::State("probe_wait_timeout"));
+}
+
+#[test]
+fn unit_child_io_deadline_bounds_descendants_that_keep_stdout() {
+    let proc = spawn_io_child("inherit_pipe", "c8", "tcp_probe");
+    let started = Instant::now();
+    let err = proc
+        .wait_exit_with_events(started + Duration::from_secs(1), &["CONNECTED"])
+        .unwrap_err();
+    // The owned group kill reaches the descendant, so cleanup is confirmed but still not success.
+    assert_eq!(err, Fail::State("probe_wait_timeout"));
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    let pid_file = std::env::temp_dir().join(format!("dw-probe-{}.pid", Uuid::new_v4()));
+    let mut cmd = io_child_command("escape_pipe", "c9");
+    cmd.env(DESCENDANT_PID_ENV, &pid_file);
+    let proc = own_io_child(cmd, "c9", "tcp_probe");
+    let started = Instant::now();
+    let res = proc.wait_exit_with_events(started + Duration::from_secs(1), &[]);
+    let elapsed = started.elapsed();
+    // The fixture disposes the descendant it deliberately placed outside the owned group.
+    let raw = std::fs::read_to_string(&pid_file).expect("descendant pid recorded");
+    let pid = rustix::process::Pid::from_raw(raw.parse().unwrap()).expect("descendant pid");
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).expect("dispose descendant");
+    std::fs::remove_file(&pid_file).unwrap();
+    assert_eq!(
+        res.unwrap_err(),
+        Fail::Unresolved("probe_disposal_unconfirmed")
+    );
+    assert!(helper_disposal_unconfirmed());
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[test]
+fn unit_partial_topology_cleanup_failure_is_unresolved() {
+    let setup = Fail::Config("topology_cmd_nonzero");
+    assert_eq!(partial_setup_error(setup, Ok(())), setup);
+    let unconfirmed = Err(Fail::Unresolved("live_disposal_unconfirmed"));
+    assert_eq!(
+        partial_setup_error(setup, unconfirmed),
+        Fail::Unresolved("partial_topology_cleanup_unconfirmed")
     );
 }

@@ -3,7 +3,7 @@
 use super::super::binding::CandidateSqlRow;
 use super::super::catalog::{
     DEV_ACTIVE_STATE_CHECKS, DEV_CURRENT_GRANTS_SQL, execute_compatible_pg_probe,
-    verify_compatible_catalog_preamble, verify_dev_reusable_state,
+    verify_compatible_catalog_preamble,
 };
 use super::super::catalog_probes::connect_login;
 use super::super::input::{DRes, DeployEnv, DeployError, DeployStatus};
@@ -16,17 +16,19 @@ use super::super::provision_custody::{
 use super::input::{
     DevPgOp, DevPgRequest, DevPgResponse, DevPgResult, SqlStateCounts, write_json_memfd,
 };
+use commit::commit_qualification_insert;
 use postgres::Client;
 use std::collections::BTreeMap;
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
 use uuid::Uuid;
 
+mod commit;
+
 pub(super) const DEV_PG_FRAME_PREFIX: &str = "DW_DEV_PG_FRAME:";
 pub(super) const MAX_DEV_PG_REQ_BYTES: usize = 131_072;
 #[cfg(not(test))]
 const FIXED_PG_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const INSERT_QUAL_SQL: &str = "INSERT INTO execution.live_qualifications (qualification_ref, run_profile, purpose, release_sha256, launcher_sha256, capture_sha256, exporter_sha256, image_digest, manifest_sha256, boot_id, resolver_ipv4, valid_from_ms, valid_until_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::inet, $12, $13)";
 const SELECT_QUAL_SQL: &str = "SELECT qualification_ref::text, run_profile, purpose, release_sha256, launcher_sha256, capture_sha256, exporter_sha256, image_digest, manifest_sha256, boot_id::text, host(resolver_ipv4)::text, valid_from_ms, valid_until_ms FROM execution.live_qualifications WHERE qualification_ref = $1";
 
 fn parse_uuid(raw: &str, status: DeployStatus, tag: &str) -> DRes<Uuid> {
@@ -72,41 +74,6 @@ fn query_sql_row(
         .query(SELECT_QUAL_SQL, &[&qref])
         .map_err(|_| DeployError::at(st, "sql_qualification_readback_failed"))?;
     rows.first().map(|r| decode_sql_row(r, st)).transpose()
-}
-
-fn commit_qualification_insert(
-    doc: &OwnerCustodyDoc,
-    exp: &CandidateSqlRow,
-    qref: Uuid,
-    boot: Uuid,
-    now_ms: i64,
-) -> DRes<()> {
-    let mut admin = connect_login(&doc.admin_dsn, "admin_insert", DeployStatus::Incomplete)?;
-    let mut tx = admin
-        .build_transaction()
-        .isolation_level(postgres::IsolationLevel::Serializable)
-        .start()
-        .map_err(|_| DeployError::incomplete("sql_tx_begin_failed"))?;
-    verify_dev_reusable_state(&mut tx, DeployStatus::Incomplete, now_ms)?;
-    let params: [&(dyn postgres::types::ToSql + Sync); 13] = [
-        &qref,
-        &exp.run_profile,
-        &exp.purpose,
-        &exp.release_sha256,
-        &exp.launcher_sha256,
-        &exp.capture_sha256,
-        &exp.exporter_sha256,
-        &exp.image_digest,
-        &exp.manifest_sha256,
-        &boot,
-        &exp.resolver_ipv4,
-        &exp.valid_from_ms,
-        &exp.valid_until_ms,
-    ];
-    tx.execute(INSERT_QUAL_SQL, &params)
-        .map_err(|_| DeployError::incomplete("sql_qualification_insert_failed"))?;
-    tx.commit()
-        .map_err(|_| DeployError::unknown("sql_qualification_commit_uncertain"))
 }
 
 fn verify_committed_row(doc: &OwnerCustodyDoc, exp: &CandidateSqlRow) -> DRes<CandidateSqlRow> {

@@ -39,6 +39,12 @@ mod deployment_resources;
 #[path = "deployment_source.rs"]
 mod deployment_source;
 mod dev_deploy;
+#[path = "dev_deploy_completion.rs"]
+mod dev_deploy_completion;
+#[path = "dev_deploy_database.rs"]
+mod dev_deploy_database;
+#[path = "dev_deploy_inspection.rs"]
+mod dev_deploy_inspection;
 #[path = "dev_deploy_publication.rs"]
 mod dev_deploy_publication;
 

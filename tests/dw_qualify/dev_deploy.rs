@@ -309,6 +309,18 @@ fn dev_deploy_unit_input_custody_and_manifest_window_refusals() {
     );
 }
 
+/// Exact content of the seeded terminal rows, one JSON document per row.
+fn terminal_history(container: &str, database: &str) -> String {
+    run_psql_admin_strict(
+        container,
+        database,
+        "SELECT 'run|' || to_jsonb(t)::text FROM execution.autonomous_runs t ORDER BY 1;
+\n         SELECT 'session|' || to_jsonb(t)::text FROM execution.live_effect_sessions t ORDER BY 1;
+\n         SELECT 'control|' || to_jsonb(t)::text FROM execution.live_effect_control t ORDER BY 1;",
+    )
+    .unwrap()
+}
+
 #[test]
 fn dev_deploy_pg_first_deploy_and_second_reuse_preserves_history() {
     let ws = TestWorkspace::create("dd_e2e", true, true);
@@ -379,11 +391,16 @@ fn dev_deploy_pg_first_deploy_and_second_reuse_preserves_history() {
         now - 5_000,
         now + 300_000,
     );
+    let before = terminal_history(ctr, &ws.database);
+    for tag in ["run|", "session|", "control|"] {
+        assert!(before.contains(tag), "seeded history missing: {tag}");
+    }
     helpers::install_pass_hooks();
     let rec2 = run_dev_deploy(&["--input", req2.to_str().unwrap()], &env, now).unwrap();
     clear_test_hooks();
     assert_ne!(rec2.qualification_ref, rec1.qualification_ref);
     assert_eq!(rec2.database, custody.database);
+    assert_eq!(terminal_history(ctr, &ws.database), before);
     let insp = run_dev_inspect_with_now(&op2, &env, now).unwrap();
     assert_eq!(insp.effective_disposition, "READY_CANDIDATE");
 }

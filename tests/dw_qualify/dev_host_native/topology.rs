@@ -1,6 +1,6 @@
 //! Owned local responder netns (`dwdevrsp`), narrow `/32` routes, outer guard, and exact cleanup.
 
-use super::probe::{ProbeProcess, emit_event};
+use super::probe::{ProbeProcess, emit_event, helper_disposal_unconfirmed};
 use duskweave::{Fail, Res};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -145,6 +145,14 @@ fn nft_table_absent(guard_table: &str) -> bool {
     stderr.contains("No such file or directory") || stderr.contains("does not exist")
 }
 
+/// The setup error stands only when rollback is confirmed.
+pub(super) fn partial_setup_error(setup: Fail, rollback: Res<()>) -> Fail {
+    match rollback {
+        Ok(()) => setup,
+        Err(_) => Fail::Unresolved("partial_topology_cleanup_unconfirmed"),
+    }
+}
+
 impl ResponderTopology {
     pub(super) fn guard_table(&self) -> &str {
         &self.guard_table
@@ -171,14 +179,13 @@ impl ResponderTopology {
             inner_ip,
             child: None,
         };
-        if let Err(e) = topo
+        match topo
             .setup_netns_and_routes(&host_ip, &attempt_veth)
             .and_then(|()| topo.spawn_responder())
         {
-            let _ = topo.destroy();
-            return Err(e);
+            Ok(()) => Ok(topo),
+            Err(e) => Err(partial_setup_error(e, topo.destroy())),
         }
-        Ok(topo)
     }
 
     fn setup_netns_and_routes(&self, host_ip: &str, attempt_veth: &str) -> Res<()> {
@@ -303,8 +310,8 @@ impl ResponderTopology {
         };
         let cfg_bytes =
             serde_json::to_vec(&cfg).map_err(|_| Fail::Config("responder_cfg_ser_failed"))?;
-        let mut child = Command::new(IP_BIN)
-            .env_clear()
+        let mut cmd = Command::new(IP_BIN);
+        cmd.env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .env("DW_DEV_NATIVE_ROLE", "responder")
             .args(["netns", "exec", &self.netns])
@@ -316,15 +323,17 @@ impl ResponderTopology {
                 "--nocapture",
             ])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| Fail::Config("responder_spawn_failed"))?;
-        write_opt_stdin(&mut child, Some(&cfg_bytes))?;
-        let mut proc = ProbeProcess::attach(child, "responder", &self.netns)?;
-        proc.wait_for_event("RESPONDER_READY", Instant::now() + Duration::from_secs(3))?;
-        self.child = Some(proc);
-        Ok(())
+            .stderr(Stdio::null());
+        let proc = ProbeProcess::spawn(
+            cmd,
+            "responder",
+            &self.netns,
+            Fail::Config("responder_spawn_failed"),
+        )?;
+        // Custody first: rollback must see this helper if anything below fails.
+        let proc = self.child.insert(proc);
+        proc.send_stdin(&cfg_bytes)?;
+        proc.wait_for_event("RESPONDER_READY", Instant::now() + Duration::from_secs(3))
     }
 
     fn responder_network_absent(&self) -> bool {
@@ -350,7 +359,8 @@ impl ResponderTopology {
         let _ = run_cmd(IP_BIN, &["route", "del", &format!("{WRONG_IPV4}/32")], None);
         let _ = run_cmd(IP_BIN, &["link", "del", &self.host_if], None);
         let _ = run_cmd(IP_BIN, &["netns", "del", &self.netns], None);
-        if !child_ok || !self.responder_network_absent() {
+        // An unconfirmed helper retains the outer guard.
+        if !child_ok || helper_disposal_unconfirmed() || !self.responder_network_absent() {
             eprintln!(
                 "DW_DEV_TOPOLOGY_UNRESOLVED:netns={}:table={}",
                 self.netns, self.guard_table

@@ -20,8 +20,8 @@ use super::super::provision_custody::OwnerCustodyDoc;
 use super::candidate::build_and_serialize_manifest;
 use super::database::insert_and_readback_qualification;
 use super::evidence::{
-    DevDeployReceipt, DevFailureRecord, PUBLISHED_MANIFEST_MODE, open_manifest_dir, record_journal,
-    verify_active_manifest_digest, write_failure_record, write_op_json,
+    DevFailureRecord, PUBLISHED_MANIFEST_MODE, open_manifest_dir, verify_active_manifest_digest,
+    write_failure_record, write_op_json,
 };
 use super::input::DevDeployRequest;
 use super::native::run_core_host_qualify_sentinel;
@@ -29,6 +29,9 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, fsync, statat};
 use rustix::io::Errno;
 use std::collections::BTreeMap;
+
+mod completion;
+pub(super) use completion::finish_dev_publication;
 
 const LEGACY_DNS_RUN_PROFILE: &str = "autonomous-dns-genai-live-v1";
 
@@ -274,37 +277,6 @@ fn write_and_insert_sql_row(
     Ok(sql_row)
 }
 
-pub(super) fn finalize_published_operation(
-    env: &DeployEnv,
-    op_fd: &OwnedFd,
-    receipt: &DevDeployReceipt,
-    journal: &mut super::super::files::PhaseJournal,
-) -> DRes<()> {
-    write_op_json(op_fd, "deploy-receipt.json", receipt, &env.expected_uids).map_err(|e| {
-        quarantine_failure(
-            env,
-            op_fd,
-            &receipt.operation_id,
-            e,
-            true,
-            "post_publish_receipt",
-        )
-    })?;
-    journal.phase = "completed".to_owned();
-    journal.status = "SUCCEEDED".to_owned();
-    journal.database_custody_written = true;
-    record_journal(op_fd, journal, &env.expected_uids).map_err(|e| {
-        quarantine_failure(
-            env,
-            op_fd,
-            &receipt.operation_id,
-            e,
-            true,
-            "post_publish_journal",
-        )
-    })
-}
-
 pub(super) fn publish_and_verify_binding(
     env: &DeployEnv,
     args: &PublishBindingArgs<'_>,
@@ -336,13 +308,14 @@ pub(super) fn publish_and_verify_binding(
 fn check_host_and_window_fresh(
     env: &DeployEnv,
     host: &HostSinks,
-    valid_until_ms: i64,
+    req: &DevDeployRequest,
     budget: OperationBudget,
 ) -> DRes<()> {
     if observe_boot_id(env)? != host.boot_id {
         return Err(DeployError::incomplete("host_boot_id_changed"));
     }
-    if system_now_ms()? >= valid_until_ms {
+    let now_ms = env.now_ms()?;
+    if now_ms < req.valid_from_ms || now_ms >= req.valid_until_ms {
         return Err(DeployError::incomplete(
             "validity_window_exhausted_before_completion",
         ));
@@ -360,7 +333,7 @@ fn verify_final_state(
     super::super::check_test_fail("final_sync_or_deadline")?;
     verify_active_manifest_digest(env, manifest_sha, manifest_len, DeployStatus::Incomplete)?;
     verify_installed_artifacts(env, args.members, DeployStatus::Incomplete)?;
-    check_host_and_window_fresh(env, args.host, args.req.valid_until_ms, budget)?;
+    check_host_and_window_fresh(env, args.host, args.req, budget)?;
     fsync_dirs(&[args.op_dir, args.report_fd])?;
     Ok(())
 }

@@ -1,32 +1,25 @@
-//! Native witness validation, operation-local journal/receipt, and read-only `--inspect` view.
+//! Native witness validation, operation-local journal/receipt, and manifest observation.
 
 use super::super::super::custody::{
     CustodyCtx, create_exclusive_dir_in, fsync_dirs, open_dir_nofollow, open_protected_file_in,
     read_protected_file_bytes, stream_hash_file,
 };
 use super::super::super::descriptor::{ErrorStatus, sha256_hex};
-use super::super::binding::{CandidateSqlRow, QualificationManifest, build_candidate_sql_row};
-use super::super::files::{
-    PhaseJournal, publish_phase_journal, read_strict_json_in, write_root_json_exclusive,
-};
-use super::super::host::{CoreAccount, observe_host_sinks, resolve_core_account};
-use super::super::input::{
-    DRes, DeployEnv, DeployError, DeployStatus, MAX_INTENT_BYTES, MAX_MANIFEST_BYTES,
-};
-use super::super::install::verify_installed_artifacts;
-use super::super::process::OperationBudget;
-use super::super::provision_custody::verify_config_custody_readonly;
+use super::super::binding::QualificationManifest;
+use super::super::files::{PhaseJournal, publish_phase_journal, write_root_json_exclusive};
+use super::super::input::{DRes, DeployEnv, DeployError, DeployStatus, MAX_MANIFEST_BYTES};
 pub(in super::super) use super::candidate::{
     DevDeployReceipt, DevFailureRecord, DevInspectReport, ManifestObservation,
 };
-use super::database::inspect_sql_state;
-use super::input::{DevDeployRequest, NativeVerifierRequest, SqlStateCounts};
+use super::input::NativeVerifierRequest;
 pub(in super::super) use super::input::{NativeCompletionWitness, NativeScenarioOutcome};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, statat};
 use rustix::io::Errno;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod inspection;
+pub(super) use inspection::inspect_operation;
 
 const NATIVE_WITNESS_VERSION: &str = "m1_dev_native_witness_v1";
 pub(super) const MANDATORY_NATIVE_SCENARIOS: [&str; 10] = [
@@ -166,7 +159,7 @@ fn read_active_manifest_bytes(env: &DeployEnv) -> DRes<Option<Vec<u8>>> {
         .map_err(|e| DeployError::unknown(e.reason))
 }
 
-pub(super) fn inspect_active_manifest_readonly(env: &DeployEnv) -> DRes<ManifestObservation> {
+fn inspect_active_manifest_readonly(env: &DeployEnv) -> DRes<ManifestObservation> {
     let Some(raw) = read_active_manifest_bytes(env)? else {
         return Ok(ManifestObservation {
             present: false,
@@ -230,168 +223,4 @@ pub(super) fn write_failure_record(
     let _ = write_root_json_exclusive(op_fd, "failure-record.json", rec, 0o400, uids)?;
     fsync_dirs(&[op_fd])?;
     Ok(())
-}
-
-fn read_opt<T: for<'de> Deserialize<'de>>(
-    op_fd: &OwnedFd,
-    leaf: &str,
-    max: usize,
-    uids: &[u32],
-) -> DRes<Option<T>> {
-    match statat(op_fd, leaf.as_bytes(), AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => return Ok(None),
-        Err(_) => return Err(DeployError::unknown(format!("inspect_stat_failed:{leaf}"))),
-        Ok(_) => {}
-    }
-    let (val, _, _) = read_strict_json_in(op_fd, leaf, uids, &[0o400], max, DeployStatus::Unknown)?;
-    Ok(Some(val))
-}
-
-fn inspect_pg_if_custody(
-    env: &DeployEnv,
-    op_id: &str,
-    core: &CoreAccount,
-    cand_qref: Option<&str>,
-    now_ms: i64,
-    budget: OperationBudget,
-) -> (Option<CandidateSqlRow>, Option<SqlStateCounts>, bool) {
-    let Ok((custody, _)) = verify_config_custody_readonly(env, core, None, DeployStatus::Unknown)
-    else {
-        return (None, None, false);
-    };
-    match inspect_sql_state(env, op_id, &custody, cand_qref, now_ms, budget) {
-        Ok((row, cnt)) => (row, Some(cnt), true),
-        Err(_) => (None, None, false),
-    }
-}
-
-fn classify_present_manifest(
-    cand: &QualificationManifest,
-    active: &ManifestObservation,
-    sql_row: Option<&CandidateSqlRow>,
-    bins_ok: Option<bool>,
-    failure: Option<&DevFailureRecord>,
-    receipt: Option<&DevDeployReceipt>,
-) -> String {
-    let sql_match = active
-        .sha256
-        .as_deref()
-        .is_some_and(|sha| sql_row.is_some_and(|r| r == &build_candidate_sql_row(cand, sha)));
-    let match_ok = active.parsed.as_ref() == Some(cand) && sql_match;
-    if receipt.is_some() && match_ok && bins_ok == Some(true) {
-        "READY_CANDIDATE".to_owned()
-    } else if failure.is_some() {
-        "UNKNOWN_UNRESOLVED_ACTIVE_MANIFEST_PRESENT".to_owned()
-    } else {
-        "PARTIAL_OR_MISMATCHED_STATE".to_owned()
-    }
-}
-
-fn classify_absent_manifest(
-    has_sql: bool,
-    failure: Option<&DevFailureRecord>,
-    sql_checked: bool,
-) -> String {
-    if has_sql {
-        "MANIFEST_DISABLED_SQL_COMMITTED_REFUSED".to_owned()
-    } else if let Some(f) = failure {
-        if f.possible_committed_sql && !sql_checked {
-            "FAILED_MANIFEST_DISABLED_SQL_UNKNOWN".to_owned()
-        } else {
-            "FAILED_MANIFEST_DISABLED".to_owned()
-        }
-    } else {
-        "NO_ACTIVE_MANIFEST".to_owned()
-    }
-}
-
-fn classify_inspect_disposition(
-    cand: Option<&QualificationManifest>,
-    active: &ManifestObservation,
-    sql_row: Option<&CandidateSqlRow>,
-    sql_checked: bool,
-    bins_ok: Option<bool>,
-    failure: Option<&DevFailureRecord>,
-    receipt: Option<&DevDeployReceipt>,
-) -> String {
-    if !active.present {
-        return classify_absent_manifest(sql_row.is_some(), failure, sql_checked);
-    }
-    match cand {
-        Some(c) => classify_present_manifest(c, active, sql_row, bins_ok, failure, receipt),
-        None if active.parsed.is_some() => "OTHER_ACTIVE_MANIFEST_PRESENT".to_owned(),
-        None => "ACTIVE_MANIFEST_UNPARSEABLE".to_owned(),
-    }
-}
-
-struct LoadedOpArtifacts {
-    request: Option<DevDeployRequest>,
-    phase_journal: Option<PhaseJournal>,
-    candidate_manifest: Option<QualificationManifest>,
-    failure_record: Option<DevFailureRecord>,
-    receipt: Option<DevDeployReceipt>,
-}
-
-fn load_op_artifacts(op_fd: &OwnedFd, uids: &[u32]) -> DRes<LoadedOpArtifacts> {
-    Ok(LoadedOpArtifacts {
-        request: read_opt(op_fd, "operation-request.json", MAX_INTENT_BYTES, uids)?,
-        phase_journal: read_opt(op_fd, "phase-journal.json", MAX_MANIFEST_BYTES, uids)?,
-        candidate_manifest: read_opt(op_fd, "candidate-manifest.json", MAX_MANIFEST_BYTES, uids)?,
-        failure_record: read_opt(op_fd, "failure-record.json", MAX_MANIFEST_BYTES, uids)?,
-        receipt: read_opt(op_fd, "deploy-receipt.json", MAX_MANIFEST_BYTES, uids)?,
-    })
-}
-
-pub(super) fn inspect_operation(
-    env: &DeployEnv,
-    op_id: &str,
-    now_ms: i64,
-    budget: OperationBudget,
-) -> DRes<DevInspectReport> {
-    let op_fd = open_dir_nofollow(
-        &env.report_root.join(op_id),
-        &env.expected_uids,
-        &env.stop_at,
-    )
-    .map_err(|_| DeployError::refused("inspect_operation_dir_missing"))?;
-    let art = load_op_artifacts(&op_fd, &env.expected_uids)?;
-    let active_manifest = inspect_active_manifest_readonly(env)?;
-    let installed_hashes_match = art.request.as_ref().map(|r| {
-        verify_installed_artifacts(env, &r.binaries.to_member_entries(), DeployStatus::Unknown)
-            .is_ok()
-    });
-    let cand_qref = art
-        .candidate_manifest
-        .as_ref()
-        .map(|m| m.qualification_ref.as_str());
-    let (sql_row, sql_state, sql_checked) = match observe_host_sinks(env, budget)
-        .map(|h| h.core)
-        .or_else(|_| resolve_core_account(env))
-    {
-        Ok(core) => inspect_pg_if_custody(env, op_id, &core, cand_qref, now_ms, budget),
-        Err(_) => (None, None, false),
-    };
-    let effective_disposition = classify_inspect_disposition(
-        art.candidate_manifest.as_ref(),
-        &active_manifest,
-        sql_row.as_ref(),
-        sql_checked,
-        installed_hashes_match,
-        art.failure_record.as_ref(),
-        art.receipt.as_ref(),
-    );
-    Ok(DevInspectReport {
-        status: "INSPECTED".to_owned(),
-        operation_id: op_id.to_owned(),
-        effective_disposition,
-        request: art.request,
-        phase_journal: art.phase_journal,
-        candidate_manifest: art.candidate_manifest,
-        active_manifest,
-        sql_row,
-        sql_state,
-        installed_hashes_match,
-        failure_record: art.failure_record,
-        receipt: art.receipt,
-    })
 }

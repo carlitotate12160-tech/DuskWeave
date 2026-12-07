@@ -25,8 +25,8 @@ use evidence::{create_operation_dir, inspect_operation, record_journal, write_op
 use input::{DEV_REPORT_ROOT, DevCliCommand, parse_dev_cli_args, read_protected_dev_request};
 use native::verify_native_boundary;
 use publication::{
-    PublishBindingArgs, StageInstallArgs, finalize_published_operation, install_stage_disable_old,
-    observe_existing_active_manifest, publish_and_verify_binding,
+    StageInstallArgs, finish_dev_publication, install_stage_disable_old,
+    observe_existing_active_manifest,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -47,17 +47,30 @@ pub(super) fn run_dev_deploy_with_now(
     let DevCliCommand::Deploy { input_path } = parse_dev_cli_args(args)? else {
         return Err(DeployError::refused("dev_deploy_wrong_mode"));
     };
-    run_dev_deploy_file(&input_path, base_env, now_ms)
+    run_dev_deploy_file(&input_path, base_env, now_ms, OperationBudget::new())
+}
+
+#[cfg(test)]
+pub(super) fn run_dev_deploy_with_budget(
+    args: &[&str],
+    env: &DeployEnv,
+    now_ms: i64,
+    budget: OperationBudget,
+) -> DRes<DevDeployReceipt> {
+    let DevCliCommand::Deploy { input_path } = parse_dev_cli_args(args)? else {
+        return Err(DeployError::refused("dev_deploy_wrong_mode"));
+    };
+    run_dev_deploy_file(&input_path, env, now_ms, budget)
 }
 
 fn run_dev_deploy_file(
     input_path: &Path,
     base_env: &DeployEnv,
     now_ms: i64,
+    budget: OperationBudget,
 ) -> DRes<DevDeployReceipt> {
     check_root_euid(base_env)?;
     let _lock = acquire_prepare_lock(base_env)?;
-    let budget = OperationBudget::new();
     let (req, _) = read_protected_dev_request(base_env, input_path, now_ms)?;
     let mut env = base_env.clone();
     env.operator_source_root = Path::new(&req.source_root).to_path_buf();
@@ -177,52 +190,6 @@ fn execute_dev_deploy(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_dev_publication(
-    env: &DeployEnv,
-    report_fd: &rustix::fd::OwnedFd,
-    op_fd: &rustix::fd::OwnedFd,
-    req: &input::DevDeployRequest,
-    prep: &PreparedDevDeploy,
-    journal: &mut PhaseJournal,
-    installed_hashes: std::collections::BTreeMap<String, String>,
-    witness_sha: String,
-    budget: OperationBudget,
-) -> DRes<DevDeployReceipt> {
-    journal.phase = "native_verified".to_owned();
-    record_journal(op_fd, journal, &env.expected_uids)?;
-    let (manifest, m_sha, _sql_row, sentinel) = publish_and_verify_binding(
-        env,
-        &PublishBindingArgs {
-            report_fd,
-            op_dir: op_fd,
-            req,
-            members: &prep.members,
-            installed: &installed_hashes,
-            host: &prep.host,
-            custody: &prep.custody,
-        },
-        budget,
-    )?;
-    let receipt = DevDeployReceipt {
-        status: "READY_DEV_HOST".to_owned(),
-        operation_id: req.operation_id.clone(),
-        qualification_ref: manifest.qualification_ref,
-        ready_for_authorized_run: true,
-        public_effect_verified: false,
-        pilot_ready: false,
-        manifest_sha256: m_sha,
-        image_digest: req.image_digest.clone(),
-        database: prep.custody.database.clone(),
-        admin_role: prep.custody.admin_role.clone(),
-        installed_hashes,
-        native_witness_sha256: witness_sha,
-        core_sentinel_disposition: sentinel,
-    };
-    finalize_published_operation(env, op_fd, &receipt, journal)?;
-    Ok(receipt)
-}
-
 pub(super) fn run_dev_inspect_with_now(
     op_id: &str,
     env: &DeployEnv,
@@ -264,9 +231,12 @@ fn validate_cli_process_env() -> DRes<()> {
 
 fn dispatch_cli_cmd(cmd: DevCliCommand, env: &DeployEnv, now_ms: i64) -> ExitCode {
     match cmd {
-        DevCliCommand::Deploy { input_path } => {
-            emit_res(run_dev_deploy_file(&input_path, env, now_ms))
-        }
+        DevCliCommand::Deploy { input_path } => emit_res(run_dev_deploy_file(
+            &input_path,
+            env,
+            now_ms,
+            OperationBudget::new(),
+        )),
         DevCliCommand::Inspect { operation_id } => {
             emit_res(run_dev_inspect_with_now(&operation_id, env, now_ms))
         }
@@ -304,6 +274,7 @@ thread_local! {
     static TEST_NATIVE_HOOK: std::cell::RefCell<Option<Box<NativeHook>>> = const { std::cell::RefCell::new(None) };
     static TEST_SENTINEL_HOOK: std::cell::RefCell<Option<Box<SentinelHook>>> = const { std::cell::RefCell::new(None) };
     static TEST_PG_HOOK: std::cell::RefCell<Option<Box<PgHook>>> = const { std::cell::RefCell::new(None) };
+    static TEST_COMMIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -333,6 +304,24 @@ pub(super) fn test_run_core_sentinel(
 #[cfg(test)]
 pub(super) fn test_invoke_dev_pg(req: &input::DevPgRequest) -> Option<DRes<input::DevPgResponse>> {
     TEST_PG_HOOK.with(|h| h.borrow().as_ref().map(|f| f(req)))
+}
+
+/// Runs once while the qualification transaction holds its locks, before commit.
+#[cfg(test)]
+pub(super) fn set_test_commit_hook(cb: Option<Box<dyn FnOnce()>>) {
+    TEST_COMMIT_HOOK.with(|h| *h.borrow_mut() = cb);
+}
+
+#[cfg(test)]
+fn run_test_commit_hook() {
+    if let Some(cb) = TEST_COMMIT_HOOK.with(|h| h.borrow_mut().take()) {
+        cb();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn execute_dev_pg_for_test(req: input::DevPgRequest) -> input::DevPgResponse {
+    database::execute_dev_pg_request(req)
 }
 
 #[cfg(test)]
@@ -384,7 +373,9 @@ pub(super) use candidate::{
 #[cfg(test)]
 pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome};
 #[cfg(test)]
-pub(super) use input::{DevDeployRequest, NativeVerifierRequest};
+pub(super) use input::{
+    DevDeployRequest, DevPgOp, DevPgRequest, DevPgResponse, NativeVerifierRequest,
+};
 #[cfg(test)]
 pub(super) use native::{
     discover_verifier_selector, exercise_probe_dir_for_test, run_native_verifier_subprocess,
