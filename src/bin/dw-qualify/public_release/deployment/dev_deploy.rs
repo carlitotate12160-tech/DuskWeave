@@ -25,7 +25,7 @@ use evidence::{create_operation_dir, inspect_operation, record_journal, write_op
 use input::{DEV_REPORT_ROOT, DevCliCommand, parse_dev_cli_args, read_protected_dev_request};
 use native::verify_native_boundary;
 use publication::{
-    PublishBindingArgs, StageInstallArgs, install_stage_disable_old,
+    PublishBindingArgs, StageInstallArgs, finalize_published_operation, install_stage_disable_old,
     observe_existing_active_manifest, publish_and_verify_binding,
 };
 use std::path::Path;
@@ -204,10 +204,6 @@ fn finish_dev_publication(
         },
         budget,
     )?;
-    journal.phase = "completed".to_owned();
-    journal.status = "SUCCEEDED".to_owned();
-    journal.database_custody_written = true;
-    record_journal(op_fd, journal, &env.expected_uids)?;
     let receipt = DevDeployReceipt {
         status: "READY_DEV_HOST".to_owned(),
         operation_id: req.operation_id.clone(),
@@ -223,7 +219,7 @@ fn finish_dev_publication(
         native_witness_sha256: witness_sha,
         core_sentinel_disposition: sentinel,
     };
-    write_op_json(op_fd, "deploy-receipt.json", &receipt, &env.expected_uids)?;
+    finalize_published_operation(env, op_fd, &receipt, journal)?;
     Ok(receipt)
 }
 
@@ -257,8 +253,11 @@ fn emit_res<T: serde::Serialize>(res: DRes<T>) -> ExitCode {
 
 fn validate_cli_process_env() -> DRes<()> {
     sanitize_process_env().map_err(|e| DeployError::refused(e.reason))?;
-    if std::env::var_os("LD_PRELOAD").is_some() || std::env::var_os("LD_LIBRARY_PATH").is_some() {
-        return Err(DeployError::refused("forbidden_env_variable:LD_PRELOAD"));
+    if let Some(k) = ["LD_PRELOAD", "LD_LIBRARY_PATH"]
+        .into_iter()
+        .find(|k| std::env::var_os(k).is_some())
+    {
+        return Err(DeployError::refused(format!("forbidden_env_variable:{k}")));
     }
     Ok(())
 }
@@ -377,8 +376,14 @@ pub(super) fn quarantine_failure_for_test(
 }
 
 #[cfg(test)]
+pub(super) use candidate::{
+    find_exact_selector, verify_libtest_summary, verify_native_test_exe_custody,
+};
+#[cfg(test)]
 pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome};
 #[cfg(test)]
 pub(super) use input::{DevDeployRequest, NativeVerifierRequest};
+#[cfg(test)]
+pub(super) use native::exercise_probe_dir_for_test;
 #[cfg(test)]
 pub(super) use publication::create_manifest_for_test;

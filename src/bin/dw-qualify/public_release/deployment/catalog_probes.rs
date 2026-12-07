@@ -4,7 +4,7 @@ use super::catalog_procs::extract_required_bool;
 use super::input::{DRes, DeployError, DeployStatus};
 use super::provision_custody::{CANONICAL_ROLE_SPECS, OwnerCustodyDoc};
 use postgres::error::SqlState;
-use postgres::{Client, Config, NoTls};
+use postgres::{Client, Config, GenericClient, NoTls};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
@@ -307,8 +307,8 @@ pub(super) const DEV_ACTIVE_STATE_CHECKS: [(&str, &str); 4] = [
 
 pub(super) const DEV_CURRENT_GRANTS_SQL: &str = "SELECT count(*) FROM execution.live_qualifications WHERE valid_until_ms > LEAST($1, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint)";
 
-pub(super) fn verify_zero_count(
-    client: &mut Client,
+pub(super) fn verify_zero_count<C: GenericClient>(
+    client: &mut C,
     sql: &str,
     params: &[&(dyn postgres::types::ToSql + Sync)],
     err_status: DeployStatus,
@@ -333,8 +333,8 @@ pub(super) fn verify_zero_count(
     Ok(())
 }
 
-pub(super) fn verify_dev_reusable_state(
-    client: &mut Client,
+pub(super) fn verify_dev_reusable_state<C: GenericClient>(
+    client: &mut C,
     err_status: DeployStatus,
     now_ms: i64,
 ) -> DRes<()> {

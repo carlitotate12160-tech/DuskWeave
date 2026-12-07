@@ -125,6 +125,23 @@ fn check_no_collisions(
     Ok(())
 }
 
+fn nft_table_absent(guard_table: &str) -> bool {
+    let Ok(out) = Command::new(NFT_BIN)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .args(["list", "table", "inet", guard_table])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if out.status.success() {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr.contains("No such file or directory") || stderr.contains("does not exist")
+}
+
 impl ResponderTopology {
     pub(super) fn create(attempt: Uuid) -> Res<Self> {
         let tag = attempt.simple().to_string()[..12].to_owned();
@@ -147,8 +164,13 @@ impl ResponderTopology {
             inner_ip,
             child: None,
         };
-        topo.setup_netns_and_routes(&host_ip, &attempt_veth)?;
-        topo.spawn_responder()?;
+        if let Err(e) = topo
+            .setup_netns_and_routes(&host_ip, &attempt_veth)
+            .and_then(|()| topo.spawn_responder())
+        {
+            let _ = topo.destroy();
+            return Err(e);
+        }
         Ok(topo)
     }
 
@@ -267,16 +289,15 @@ impl ResponderTopology {
         let Some(stdout) = child.stdout.take() else {
             return false;
         };
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("RESPONDER_READY") {
-                return true;
-            }
-        }
-        false
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let ready =
+                reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("RESPONDER_READY");
+            let _ = tx.send(ready);
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
     }
 
     fn spawn_responder(&mut self) -> Res<()> {
@@ -334,9 +355,10 @@ impl ResponderTopology {
         );
         let _ = run_cmd(IP_BIN, &["link", "del", &self.host_if], None);
         let _ = run_cmd(IP_BIN, &["netns", "del", &self.netns], None);
+        let table_gone = nft_table_absent(&self.guard_table);
         let gone = !Path::new(&format!("/run/netns/{}", self.netns)).exists()
             && !Path::new(&format!("/sys/class/net/{}", self.host_if)).exists()
-            && run_cmd(NFT_BIN, &["list", "table", "inet", &self.guard_table], None).is_err()
+            && table_gone
             && run_cmd(
                 IP_BIN,
                 &["route", "show", &format!("{TARGET_IPV4}/32")],

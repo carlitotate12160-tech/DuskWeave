@@ -218,12 +218,17 @@ pub(super) fn verify_worker_host_config(json_str: &str) -> Res<()> {
             .any(|u| u["Name"] == "core" && u["Soft"] == 0 && u["Hard"] == 0)
     });
     let nnp_ok = v["SecurityOpt"].as_array().is_some_and(|a| {
-        a.iter()
-            .any(|s| s.as_str().is_some_and(|x| x.contains("no-new-privileges")))
+        a.iter().any(|s| {
+            s.as_str()
+                .is_some_and(|x| x == "no-new-privileges" || x == "no-new-privileges:true")
+        })
     });
-    let cap_ok = v["CapDrop"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1 && a[0] == "ALL");
+    let cap_add_empty =
+        v["CapAdd"].is_null() || v["CapAdd"].as_array().is_some_and(|a| a.is_empty());
+    let cap_ok = cap_add_empty
+        && v["CapDrop"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0] == "ALL");
     let ok = [
         v["NetworkMode"] == "none",
         v["ReadonlyRootfs"] == true,

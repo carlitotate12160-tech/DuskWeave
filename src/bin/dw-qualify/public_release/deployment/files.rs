@@ -172,6 +172,7 @@ fn check_written_owner_size(
 fn static_mode_slice(mode: u32) -> DRes<&'static [u32]> {
     match mode {
         0o400 => Ok(&[0o400]),
+        0o440 => Ok(&[0o440]),
         0o444 => Ok(&[0o444]),
         0o555 => Ok(&[0o555]),
         _ => Err(DeployError::incomplete("unsupported_file_mode")),

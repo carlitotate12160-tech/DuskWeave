@@ -1,10 +1,11 @@
 //! Native witness validation, operation-local journal/receipt, and read-only `--inspect` view.
 
 use super::super::super::custody::{
-    CustodyCtx, create_exclusive_dir_in, fsync_dirs, open_dir_nofollow, read_protected_file_bytes,
+    CustodyCtx, create_exclusive_dir_in, fsync_dirs, open_dir_nofollow, open_protected_file_in,
+    read_protected_file_bytes, stream_hash_file,
 };
 use super::super::super::descriptor::{ErrorStatus, sha256_hex};
-use super::super::binding::{CandidateSqlRow, QualificationManifest};
+use super::super::binding::{CandidateSqlRow, QualificationManifest, build_candidate_sql_row};
 use super::super::files::{
     PhaseJournal, publish_phase_journal, read_strict_json_in, write_root_json_exclusive,
 };
@@ -15,13 +16,16 @@ use super::super::input::{
 use super::super::install::verify_installed_artifacts;
 use super::super::process::OperationBudget;
 use super::super::provision_custody::verify_config_custody_readonly;
+pub(in super::super) use super::candidate::{
+    DevDeployReceipt, DevFailureRecord, DevInspectReport, ManifestObservation,
+};
 use super::database::inspect_sql_state;
 use super::input::{DevDeployRequest, NativeVerifierRequest, SqlStateCounts};
 pub(in super::super) use super::input::{NativeCompletionWitness, NativeScenarioOutcome};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, statat};
 use rustix::io::Errno;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 const NATIVE_WITNESS_VERSION: &str = "m1_dev_native_witness_v1";
@@ -38,60 +42,48 @@ pub(super) const MANDATORY_NATIVE_SCENARIOS: [&str; 10] = [
     "cleanup_disposal_confirmed",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(in super::super) struct ManifestObservation {
-    pub present: bool,
-    pub sha256: Option<String>,
-    pub parsed: Option<QualificationManifest>,
+pub(super) const PUBLISHED_MANIFEST_MODE: u32 = 0o444;
+
+pub(super) fn open_manifest_dir(
+    env: &DeployEnv,
+    err_status: DeployStatus,
+) -> DRes<(OwnedFd, &str)> {
+    let raw_str = env
+        .active_manifest_path
+        .to_str()
+        .ok_or_else(|| DeployError::at(err_status, "active_manifest_invalid_leaf"))?;
+    let (parent, leaf) = super::input::split_parent_and_leaf(raw_str, "active_manifest")
+        .map_err(|e| DeployError::at(err_status, e.reason))?;
+    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)
+        .map_err(|e| DeployError::at(err_status, e.reason))?;
+    Ok((dir, leaf))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(in super::super) struct DevDeployReceipt {
-    pub status: String,
-    pub operation_id: String,
-    pub qualification_ref: String,
-    pub ready_for_authorized_run: bool,
-    pub public_effect_verified: bool,
-    pub pilot_ready: bool,
-    pub manifest_sha256: String,
-    pub image_digest: String,
-    pub database: String,
-    pub admin_role: String,
-    pub installed_hashes: BTreeMap<String, String>,
-    pub native_witness_sha256: String,
-    pub core_sentinel_disposition: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(in super::super) struct DevFailureRecord {
-    pub status: String,
-    pub operation_id: String,
-    pub reason: String,
-    pub manifest_quarantined: bool,
-    pub invalidation_confirmed: bool,
-    pub possible_committed_sql: bool,
-    pub runtime_refusal_guaranteed: bool,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(in super::super) struct DevInspectReport {
-    pub status: String,
-    pub operation_id: String,
-    pub effective_disposition: String,
-    pub request: Option<DevDeployRequest>,
-    pub phase_journal: Option<PhaseJournal>,
-    pub candidate_manifest: Option<QualificationManifest>,
-    pub active_manifest: ManifestObservation,
-    pub sql_row: Option<CandidateSqlRow>,
-    pub sql_state: Option<SqlStateCounts>,
-    pub installed_hashes_match: Option<bool>,
-    pub failure_record: Option<DevFailureRecord>,
-    pub receipt: Option<DevDeployReceipt>,
+pub(super) fn verify_active_manifest_digest(
+    env: &DeployEnv,
+    expected_sha: &str,
+    expected_len: u64,
+    err_status: DeployStatus,
+) -> DRes<()> {
+    let (dir, leaf) = open_manifest_dir(env, err_status)?;
+    let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Incomplete);
+    let mut pf = open_protected_file_in(
+        &dir,
+        leaf,
+        ctx,
+        Some(&[PUBLISHED_MANIFEST_MODE]),
+        expected_len,
+    )
+    .map_err(|e| DeployError::at(err_status, e.reason))?;
+    let sha = stream_hash_file(&mut pf, leaf, ctx, false)
+        .map_err(|e| DeployError::at(err_status, e.reason))?;
+    if pf.len != expected_len || sha != expected_sha {
+        return Err(DeployError::at(
+            err_status,
+            "active_manifest_postcheck_mismatch",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_witness_fields(
@@ -162,13 +154,7 @@ pub(super) fn validate_witness_bytes(raw: &[u8], expected: &NativeVerifierReques
 }
 
 fn read_active_manifest_bytes(env: &DeployEnv) -> DRes<Option<Vec<u8>>> {
-    let raw_str = env
-        .active_manifest_path
-        .to_str()
-        .ok_or_else(|| DeployError::unknown("active_manifest_invalid_leaf"))?;
-    let (parent, leaf) = super::input::split_parent_and_leaf(raw_str, "active_manifest")
-        .map_err(|e| DeployError::unknown(e.reason))?;
-    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)?;
+    let (dir, leaf) = open_manifest_dir(env, DeployStatus::Unknown)?;
     match statat(&dir, leaf.as_bytes(), AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => return Ok(None),
         Err(_) => return Err(DeployError::unknown("active_manifest_stat_failed")),
@@ -202,15 +188,11 @@ fn ensure_dev_report_root(env: &DeployEnv, ctx: CustodyCtx<'_>) -> DRes<OwnedFd>
     if let Ok(fd) = open_dir_nofollow(&env.report_root, &env.expected_uids, &env.stop_at) {
         return Ok(fd);
     }
-    let parent = env
+    let raw = env
         .report_root
-        .parent()
-        .ok_or_else(|| DeployError::refused("report_root_missing_parent"))?;
-    let leaf = env
-        .report_root
-        .file_name()
-        .and_then(|n| n.to_str())
+        .to_str()
         .ok_or_else(|| DeployError::refused("report_root_invalid_leaf"))?;
+    let (parent, leaf) = super::input::split_parent_and_leaf(raw, "report_root")?;
     let parent_fd = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)?;
     let root_fd = create_exclusive_dir_in(&parent_fd, leaf, 0o700, ctx)?;
     fsync_dirs(&[&root_fd, &parent_fd])?;
@@ -225,13 +207,14 @@ pub(super) fn create_operation_dir(env: &DeployEnv, op_id: &str) -> DRes<(OwnedF
     Ok((report_fd, op_fd))
 }
 
-pub(super) fn write_op_json<T: Serialize>(
+pub(super) fn write_op_json<T: serde::Serialize>(
     op_fd: &OwnedFd,
     leaf: &str,
     val: &T,
     uids: &[u32],
 ) -> DRes<String> {
     let (sha, _) = write_root_json_exclusive(op_fd, leaf, val, 0o400, uids)?;
+    fsync_dirs(&[op_fd])?;
     Ok(sha)
 }
 
@@ -245,6 +228,7 @@ pub(super) fn write_failure_record(
     uids: &[u32],
 ) -> DRes<()> {
     let _ = write_root_json_exclusive(op_fd, "failure-record.json", rec, 0o400, uids)?;
+    fsync_dirs(&[op_fd])?;
     Ok(())
 }
 
@@ -270,14 +254,15 @@ fn inspect_pg_if_custody(
     cand_qref: Option<&str>,
     now_ms: i64,
     budget: OperationBudget,
-) -> (Option<CandidateSqlRow>, Option<SqlStateCounts>) {
+) -> (Option<CandidateSqlRow>, Option<SqlStateCounts>, bool) {
     let Ok((custody, _)) = verify_config_custody_readonly(env, core, None, DeployStatus::Unknown)
     else {
-        return (None, None);
+        return (None, None, false);
     };
-    inspect_sql_state(env, op_id, &custody, cand_qref, now_ms, budget)
-        .map(|(row, cnt)| (row, Some(cnt)))
-        .unwrap_or((None, None))
+    match inspect_sql_state(env, op_id, &custody, cand_qref, now_ms, budget) {
+        Ok((row, cnt)) => (row, Some(cnt), true),
+        Err(_) => (None, None, false),
+    }
 }
 
 fn classify_present_manifest(
@@ -288,8 +273,11 @@ fn classify_present_manifest(
     failure: Option<&DevFailureRecord>,
     receipt: Option<&DevDeployReceipt>,
 ) -> String {
-    let match_ok = active.parsed.as_ref() == Some(cand)
-        && sql_row.is_some_and(|r| r.qualification_ref == cand.qualification_ref);
+    let sql_match = active
+        .sha256
+        .as_deref()
+        .is_some_and(|sha| sql_row.is_some_and(|r| r == &build_candidate_sql_row(cand, sha)));
+    let match_ok = active.parsed.as_ref() == Some(cand) && sql_match;
     if receipt.is_some() && match_ok && bins_ok == Some(true) {
         "READY_CANDIDATE".to_owned()
     } else if failure.is_some() {
@@ -299,11 +287,19 @@ fn classify_present_manifest(
     }
 }
 
-fn classify_absent_manifest(has_sql: bool, has_failure: bool) -> String {
+fn classify_absent_manifest(
+    has_sql: bool,
+    failure: Option<&DevFailureRecord>,
+    sql_checked: bool,
+) -> String {
     if has_sql {
         "MANIFEST_DISABLED_SQL_COMMITTED_REFUSED".to_owned()
-    } else if has_failure {
-        "FAILED_MANIFEST_DISABLED".to_owned()
+    } else if let Some(f) = failure {
+        if f.possible_committed_sql && !sql_checked {
+            "FAILED_MANIFEST_DISABLED_SQL_UNKNOWN".to_owned()
+        } else {
+            "FAILED_MANIFEST_DISABLED".to_owned()
+        }
     } else {
         "NO_ACTIVE_MANIFEST".to_owned()
     }
@@ -313,12 +309,13 @@ fn classify_inspect_disposition(
     cand: Option<&QualificationManifest>,
     active: &ManifestObservation,
     sql_row: Option<&CandidateSqlRow>,
+    sql_checked: bool,
     bins_ok: Option<bool>,
     failure: Option<&DevFailureRecord>,
     receipt: Option<&DevDeployReceipt>,
 ) -> String {
     if !active.present {
-        return classify_absent_manifest(sql_row.is_some(), failure.is_some());
+        return classify_absent_manifest(sql_row.is_some(), failure, sql_checked);
     }
     match cand {
         Some(c) => classify_present_manifest(c, active, sql_row, bins_ok, failure, receipt),
@@ -367,17 +364,18 @@ pub(super) fn inspect_operation(
         .candidate_manifest
         .as_ref()
         .map(|m| m.qualification_ref.as_str());
-    let (sql_row, sql_state) = match observe_host_sinks(env, budget)
+    let (sql_row, sql_state, sql_checked) = match observe_host_sinks(env, budget)
         .map(|h| h.core)
         .or_else(|_| resolve_core_account(env))
     {
         Ok(core) => inspect_pg_if_custody(env, op_id, &core, cand_qref, now_ms, budget),
-        Err(_) => (None, None),
+        Err(_) => (None, None, false),
     };
     let effective_disposition = classify_inspect_disposition(
         art.candidate_manifest.as_ref(),
         &active_manifest,
         sql_row.as_ref(),
+        sql_checked,
         installed_hashes_match,
         art.failure_record.as_ref(),
         art.receipt.as_ref(),

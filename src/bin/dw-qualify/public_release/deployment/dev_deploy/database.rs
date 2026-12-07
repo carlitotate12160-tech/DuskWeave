@@ -82,10 +82,12 @@ fn commit_qualification_insert(
     now_ms: i64,
 ) -> DRes<()> {
     let mut admin = connect_login(&doc.admin_dsn, "admin_insert", DeployStatus::Incomplete)?;
-    verify_dev_reusable_state(&mut admin, DeployStatus::Incomplete, now_ms)?;
     let mut tx = admin
-        .transaction()
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::Serializable)
+        .start()
         .map_err(|_| DeployError::incomplete("sql_tx_begin_failed"))?;
+    verify_dev_reusable_state(&mut tx, DeployStatus::Incomplete, now_ms)?;
     let params: [&(dyn postgres::types::ToSql + Sync); 13] = [
         &qref,
         &exp.run_profile,
@@ -269,7 +271,7 @@ pub(super) fn run_internal_dev_pg_cli() -> std::process::ExitCode {
         println!("{{\"status\":\"REFUSED\",\"reason\":\"root_euid_required\"}}");
         return ExitCode::from(2);
     }
-    let resp = super::input::read_dev_pg_stdin_req(MAX_DEV_PG_REQ_BYTES).map_or_else(
+    let resp = super::candidate::read_dev_pg_stdin_req(MAX_DEV_PG_REQ_BYTES).map_or_else(
         |e| DevPgResponse::err(String::new(), String::new(), e),
         execute_dev_pg_request,
     );
@@ -298,7 +300,7 @@ fn run_dev_pg_op(
         custody: doc.clone(),
         op,
     };
-    invoke_pg_child(env, &req, budget)?.into_result(fallback)
+    invoke_pg_child(env, &req, budget)?.into_result(fallback, op_id, &env.database)
 }
 
 pub(super) fn probe_compatible_db(

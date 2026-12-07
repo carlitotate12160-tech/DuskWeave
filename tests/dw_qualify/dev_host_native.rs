@@ -49,8 +49,17 @@ fn dev_host_native_request_and_confinement_unit_checks() {
         "Ulimits":[{"Name":"nofile","Soft":64,"Hard":64},{"Name":"core","Soft":0,"Hard":0}]
     }"#;
     evidence::verify_worker_host_config(good_cfg).expect("confinement accepts valid HostConfig");
-    let bad_net = good_cfg.replace("\"none\"", "\"bridge\"");
-    assert!(evidence::verify_worker_host_config(&bad_net).is_err());
+    let mut net_v: serde_json::Value = serde_json::from_str(good_cfg).unwrap();
+    net_v["NetworkMode"] = serde_json::json!("bridge");
+    assert!(evidence::verify_worker_host_config(&net_v.to_string()).is_err());
+
+    let mut cap_v: serde_json::Value = serde_json::from_str(good_cfg).unwrap();
+    cap_v["CapAdd"] = serde_json::json!(["NET_RAW"]);
+    assert!(evidence::verify_worker_host_config(&cap_v.to_string()).is_err());
+
+    let mut nnp_v: serde_json::Value = serde_json::from_str(good_cfg).unwrap();
+    nnp_v["SecurityOpt"] = serde_json::json!(["no-new-privileges:false"]);
+    assert!(evidence::verify_worker_host_config(&nnp_v.to_string()).is_err());
 
     let rules = topology::outer_guard_rules("dwdevgrd12345678", "dvh1234", "dvrh1234");
     assert!(rules.contains("oifname != \"dvrh1234\" drop"));

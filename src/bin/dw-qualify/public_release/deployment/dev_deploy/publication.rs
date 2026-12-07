@@ -1,9 +1,6 @@
 //! Dev-deploy disablement, staged artifact replacement, manifest/SQL publication, and quarantine recovery.
 
-use super::super::super::custody::{
-    CustodyCtx, fsync_dirs, open_dir_nofollow, open_protected_file_in, read_protected_file_bytes,
-    stream_hash_file,
-};
+use super::super::super::custody::{CustodyCtx, fsync_dirs, read_protected_file_bytes};
 use super::super::super::descriptor::{ErrorStatus, MemberEntry, PURPOSE, RUN_PROFILE, sha256_hex};
 use super::super::binding::{CandidateSqlRow, QualificationManifest, build_candidate_sql_row};
 use super::super::files::{remove_owned_leaf_confirmed, write_exclusive_owned_bytes_in};
@@ -22,7 +19,10 @@ use super::super::process::OperationBudget;
 use super::super::provision_custody::OwnerCustodyDoc;
 use super::candidate::build_and_serialize_manifest;
 use super::database::insert_and_readback_qualification;
-use super::evidence::{DevFailureRecord, write_failure_record, write_op_json};
+use super::evidence::{
+    DevDeployReceipt, DevFailureRecord, PUBLISHED_MANIFEST_MODE, open_manifest_dir, record_journal,
+    verify_active_manifest_digest, write_failure_record, write_op_json,
+};
 use super::input::DevDeployRequest;
 use super::native::run_core_host_qualify_sentinel;
 use rustix::fd::OwnedFd;
@@ -31,22 +31,6 @@ use rustix::io::Errno;
 use std::collections::BTreeMap;
 
 const LEGACY_DNS_RUN_PROFILE: &str = "autonomous-dns-genai-live-v1";
-const PUBLISHED_MANIFEST_MODE: u32 = 0o444;
-
-fn open_manifest_dir(env: &DeployEnv, err_status: DeployStatus) -> DRes<(OwnedFd, &str)> {
-    let parent = env
-        .active_manifest_path
-        .parent()
-        .ok_or_else(|| DeployError::at(err_status, "active_manifest_missing_parent"))?;
-    let leaf = env
-        .active_manifest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| DeployError::at(err_status, "active_manifest_invalid_leaf"))?;
-    let dir = open_dir_nofollow(parent, &env.expected_uids, &env.stop_at)
-        .map_err(|e| DeployError::at(err_status, e.reason))?;
-    Ok((dir, leaf))
-}
 
 pub(super) fn absent_manifest_record() -> ActiveManifestRecord {
     ActiveManifestRecord {
@@ -139,7 +123,7 @@ fn publish_active_manifest_file(env: &DeployEnv, raw: &[u8], expected_sha: &str)
     if written != expected_sha {
         return Err(DeployError::unknown("active_manifest_digest_mismatch"));
     }
-    Ok(())
+    fsync(&dir).map_err(|_| DeployError::incomplete("active_manifest_publish_fsync_failed"))
 }
 
 pub(super) fn quarantine_failure(
@@ -219,39 +203,29 @@ pub(super) fn install_stage_disable_old(
         backup_manifest: args.old_manifest,
         expected_manifest_during_install: &absent,
     };
-    backup_stage_and_install_artifacts(env, args.op_dir, args.art_dir, &inp, budget, || {
-        if args.old_manifest.record.present {
-            disable_active_manifest_confirmed(env, DeployStatus::Refused)?;
+    let disabled_old = std::cell::Cell::new(false);
+    let res =
+        backup_stage_and_install_artifacts(env, args.op_dir, args.art_dir, &inp, budget, || {
+            if args.old_manifest.record.present {
+                disable_active_manifest_confirmed(env, DeployStatus::Refused)?;
+                disabled_old.set(true);
+            }
+            Ok(())
+        });
+    res.map_err(|err| {
+        if disabled_old.get() {
+            quarantine_failure(
+                env,
+                args.op_dir,
+                args.qref_placeholder,
+                err,
+                false,
+                "post_disable_install",
+            )
+        } else {
+            err
         }
-        Ok(())
     })
-}
-
-fn verify_active_manifest_digest(
-    env: &DeployEnv,
-    expected_sha: &str,
-    expected_len: u64,
-    err_status: DeployStatus,
-) -> DRes<()> {
-    let (dir, leaf) = open_manifest_dir(env, err_status)?;
-    let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Incomplete);
-    let mut pf = open_protected_file_in(
-        &dir,
-        leaf,
-        ctx,
-        Some(&[PUBLISHED_MANIFEST_MODE]),
-        expected_len,
-    )
-    .map_err(|e| DeployError::at(err_status, e.reason))?;
-    let sha = stream_hash_file(&mut pf, leaf, ctx, false)
-        .map_err(|e| DeployError::at(err_status, e.reason))?;
-    if pf.len != expected_len || sha != expected_sha {
-        return Err(DeployError::at(
-            err_status,
-            "active_manifest_postcheck_mismatch",
-        ));
-    }
-    Ok(())
 }
 
 fn publish_manifest_and_sentinel(
@@ -292,9 +266,42 @@ fn write_and_insert_sql_row(
         &sql_row,
         &env.expected_uids,
     )?;
-    insert_and_readback_qualification(env, op_id, args.custody, &sql_row, system_now_ms()?, budget)
+    let now_ms = system_now_ms()
+        .map_err(|e| quarantine_failure(env, args.op_dir, op_id, e, false, "sql_clock"))?;
+    insert_and_readback_qualification(env, op_id, args.custody, &sql_row, now_ms, budget)
         .map_err(|e| quarantine_failure(env, args.op_dir, op_id, e, true, "sql_qualification"))?;
     Ok(sql_row)
+}
+
+pub(super) fn finalize_published_operation(
+    env: &DeployEnv,
+    op_fd: &OwnedFd,
+    receipt: &DevDeployReceipt,
+    journal: &mut super::super::files::PhaseJournal,
+) -> DRes<()> {
+    write_op_json(op_fd, "deploy-receipt.json", receipt, &env.expected_uids).map_err(|e| {
+        quarantine_failure(
+            env,
+            op_fd,
+            &receipt.operation_id,
+            e,
+            true,
+            "post_publish_receipt",
+        )
+    })?;
+    journal.phase = "completed".to_owned();
+    journal.status = "SUCCEEDED".to_owned();
+    journal.database_custody_written = true;
+    record_journal(op_fd, journal, &env.expected_uids).map_err(|e| {
+        quarantine_failure(
+            env,
+            op_fd,
+            &receipt.operation_id,
+            e,
+            true,
+            "post_publish_journal",
+        )
+    })
 }
 
 pub(super) fn publish_and_verify_binding(

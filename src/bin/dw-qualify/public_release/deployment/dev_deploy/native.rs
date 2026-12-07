@@ -6,15 +6,19 @@ use super::super::binding::QualificationManifest;
 use super::super::files::write_exclusive_owned_bytes_in;
 use super::super::host::CoreAccount;
 use super::super::input::{
-    DRes, DeployEnv, DeployError, DeployStatus, MAX_MANIFEST_BYTES, new_random_uuid_v4,
-    os_random_hex,
+    DRes, DeployEnv, DeployError, MAX_MANIFEST_BYTES, new_random_uuid_v4, os_random_hex,
 };
-use super::super::process::{OperationBudget, run_command_window};
+use super::super::process::OperationBudget;
+#[cfg(not(test))]
+use super::super::process::run_command_window;
 use super::super::process_io::SubprocessOut;
+use super::candidate::build_native_req;
+#[cfg(not(test))]
+use super::candidate::{find_exact_selector, verify_libtest_summary};
 use super::evidence::validate_witness_bytes;
-use super::input::{
-    DEV_NATIVE_SELECTOR, DevDeployRequest, NativeVerifierRequest, write_json_memfd,
-};
+#[cfg(not(test))]
+use super::input::write_json_memfd;
+use super::input::{DevDeployRequest, NativeVerifierRequest};
 use duskweave::m1_context_input::{Candidate, ContextRequest, Priority};
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
 use duskweave::m1_inference_budget::ReservationRequest;
@@ -29,82 +33,20 @@ use rustix::fs::{Mode, fchmod, fchown, mkdirat, unlinkat};
 use rustix::process::{Gid, Uid, geteuid};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(not(test))]
 use std::process::{Command, Stdio};
 use uuid::Uuid;
 
 pub(super) const DEV_WITNESS_LEAF: &str = "native-completion-witness.json";
-const NATIVE_REQ_VERSION: &str = "m1_dev_native_verifier_v1";
+#[cfg(not(test))]
 const FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(not(test))]
 const SETPRIV_BIN: &str = "/usr/bin/setpriv";
 const SENTINEL_HOST: &str = "dev-deploy-sentinel.invalid";
 const SENTINEL_STOP_DSN: &str = "host=127.0.0.1 port=5432 dbname=dw_dev_sentinel_invalid user=dw_dev_sentinel_invalid password=dw_dev_sentinel_unused\n";
 const EXPECTED_SENTINEL_OUT: &[u8] = b"config_owner=core\nerror=missing_database_url_file\n";
 
-fn find_exact_selector(list_stdout: &[u8]) -> DRes<String> {
-    let text = std::str::from_utf8(list_stdout)
-        .map_err(|_| DeployError::refused("native_test_list_non_utf8"))?;
-    let mut matches = text
-        .lines()
-        .filter_map(|line| line.strip_suffix(": test"))
-        .filter(|name| {
-            *name == DEV_NATIVE_SELECTOR || name.ends_with(&format!("::{DEV_NATIVE_SELECTOR}"))
-        });
-    let exact = matches
-        .next()
-        .ok_or_else(|| DeployError::refused("native_test_selector_missing"))?;
-    if matches.next().is_some() {
-        return Err(DeployError::refused("native_test_selector_ambiguous"));
-    }
-    Ok(exact.to_owned())
-}
-
-fn verify_libtest_summary(stdout: &[u8]) -> DRes<()> {
-    let text = std::str::from_utf8(stdout)
-        .map_err(|_| DeployError::incomplete("native_verifier_output_non_utf8"))?;
-    let passed_one = text
-        .lines()
-        .any(|l| l.contains("test result: ok.") && l.contains("1 passed; 0 failed; 0 ignored"));
-    if !passed_one || text.contains("0 passed;") {
-        return Err(DeployError::refused("native_verifier_zero_or_failed_tests"));
-    }
-    Ok(())
-}
-
-fn build_native_req(
-    env: &DeployEnv,
-    req: &DevDeployRequest,
-    installed: &BTreeMap<String, String>,
-    boot_id: Uuid,
-) -> DRes<NativeVerifierRequest> {
-    let hash = |k: &str| {
-        installed
-            .get(k)
-            .cloned()
-            .ok_or_else(|| DeployError::incomplete(format!("missing_installed_hash:{k}")))
-    };
-    Ok(NativeVerifierRequest {
-        version: NATIVE_REQ_VERSION.to_owned(),
-        operation_id: req.operation_id.clone(),
-        nonce: os_random_hex(16)?,
-        source_commit: req.source_commit.clone(),
-        source_tree: req.source_tree.clone(),
-        native_test_exe: req.native_test_exe.clone(),
-        native_test_sha256: req.native_test_sha256.clone(),
-        image_digest: req.image_digest.clone(),
-        boot_id: boot_id.to_string(),
-        launcher_sha256: hash("dw-boundary-launcher")?,
-        capture_sha256: hash("dw-dns-capture")?,
-        exporter_sha256: hash("dw-dns-exporter")?,
-        witness_path: env
-            .report_root
-            .join(&req.operation_id)
-            .join(DEV_WITNESS_LEAF)
-            .to_string_lossy()
-            .into_owned(),
-        resolver_ipv4: req.resolver_ipv4.clone(),
-    })
-}
-
+#[cfg(not(test))]
 fn discover_verifier_selector(exe: &str, budget: OperationBudget) -> DRes<String> {
     let mut list_cmd = Command::new(exe);
     list_cmd
@@ -124,6 +66,7 @@ fn discover_verifier_selector(exe: &str, budget: OperationBudget) -> DRes<String
     find_exact_selector(&list_out.stdout)
 }
 
+#[cfg(not(test))]
 fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationBudget) -> DRes<()> {
     let exact = discover_verifier_selector(&verifier_req.native_test_exe, budget)?;
     let mut run_cmd = Command::new(&verifier_req.native_test_exe);
@@ -143,7 +86,7 @@ fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationB
         "dw_dev_native_req",
         MAX_MANIFEST_BYTES,
         verifier_req,
-        DeployStatus::Incomplete,
+        super::super::input::DeployStatus::Incomplete,
     )?;
     let out = run_command_window(
         run_cmd,
@@ -157,6 +100,17 @@ fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationB
     verify_libtest_summary(&out.stdout)
 }
 
+#[cfg(test)]
+fn exec_native_verifier(
+    verifier_req: &NativeVerifierRequest,
+    _budget: OperationBudget,
+) -> DRes<()> {
+    match super::test_run_native_verifier(verifier_req) {
+        Some(res) => res,
+        None => Err(DeployError::refused("native_verifier_test_hook_missing")),
+    }
+}
+
 pub(super) fn verify_native_boundary(
     env: &DeployEnv,
     op_dir: &OwnedFd,
@@ -165,21 +119,8 @@ pub(super) fn verify_native_boundary(
     boot_id: Uuid,
     budget: OperationBudget,
 ) -> DRes<String> {
-    let verifier_req = build_native_req(env, req, installed, boot_id)?;
+    let verifier_req = build_native_req(env, req, installed, boot_id, DEV_WITNESS_LEAF)?;
     let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused);
-    #[cfg(test)]
-    if let Some(res) = super::test_run_native_verifier(&verifier_req) {
-        res?;
-        let raw = read_protected_file_bytes(
-            op_dir,
-            DEV_WITNESS_LEAF,
-            ctx,
-            Some(&[0o400]),
-            MAX_MANIFEST_BYTES,
-        )
-        .map_err(|_| DeployError::refused("native_witness_missing"))?;
-        return validate_witness_bytes(&raw, &verifier_req);
-    }
     exec_native_verifier(&verifier_req, budget)?;
     let raw = read_protected_file_bytes(
         op_dir,
@@ -349,19 +290,13 @@ fn write_sentinel_probe_files(
     Ok(())
 }
 
-pub(super) fn run_core_host_qualify_sentinel(
+#[cfg(not(test))]
+fn exec_core_sentinel(
     env: &DeployEnv,
     core: &CoreAccount,
-    manifest: &QualificationManifest,
+    dir: &EphemeralProbeDir,
     budget: OperationBudget,
 ) -> DRes<String> {
-    let req_bytes = build_sentinel_run_request(manifest)?;
-    #[cfg(test)]
-    if let Some(res) = super::test_run_core_sentinel(manifest, &req_bytes) {
-        return res;
-    }
-    let dir = EphemeralProbeDir::create(env, core)?;
-    write_sentinel_probe_files(&dir, core, &req_bytes)?;
     let (uid_s, gid_s) = (core.uid.to_string(), core.gid.to_string());
     let mut cmd = Command::new(SETPRIV_BIN);
     cmd.env_clear()
@@ -385,4 +320,40 @@ pub(super) fn run_core_host_qualify_sentinel(
         budget.command_window()?,
         "core_sentinel",
     )?)
+}
+
+pub(super) fn run_core_host_qualify_sentinel(
+    env: &DeployEnv,
+    core: &CoreAccount,
+    manifest: &QualificationManifest,
+    budget: OperationBudget,
+) -> DRes<String> {
+    let req_bytes = build_sentinel_run_request(manifest)?;
+    #[cfg(test)]
+    if let Some(res) = super::test_run_core_sentinel(manifest, &req_bytes) {
+        return res;
+    }
+    let dir = EphemeralProbeDir::create(env, core)?;
+    write_sentinel_probe_files(&dir, core, &req_bytes)?;
+    #[cfg(not(test))]
+    {
+        exec_core_sentinel(env, core, &dir, budget)
+    }
+    #[cfg(test)]
+    {
+        let _ = budget;
+        Err(DeployError::incomplete("core_sentinel_test_hook_missing"))
+    }
+}
+
+#[cfg(test)]
+pub(in super::super) fn exercise_probe_dir_for_test(
+    env: &DeployEnv,
+    core: &CoreAccount,
+    manifest: &QualificationManifest,
+) -> DRes<PathBuf> {
+    let req_bytes = build_sentinel_run_request(manifest)?;
+    let dir = EphemeralProbeDir::create(env, core)?;
+    write_sentinel_probe_files(&dir, core, &req_bytes)?;
+    Ok(dir.dir_path.clone())
 }

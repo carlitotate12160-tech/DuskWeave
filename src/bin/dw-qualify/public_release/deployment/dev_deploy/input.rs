@@ -184,6 +184,16 @@ pub(in super::super) struct DevPgResponse {
     pub error_reason: Option<String>,
 }
 
+fn parse_dev_pg_error_status(raw: Option<&str>, fallback: DeployStatus) -> DeployStatus {
+    match raw {
+        Some("REFUSED") => DeployStatus::Refused,
+        Some("INCOMPLETE") => DeployStatus::Incomplete,
+        Some("BLOCKED") => DeployStatus::Blocked,
+        Some("UNKNOWN") => DeployStatus::Unknown,
+        _ => fallback,
+    }
+}
+
 impl DevPgResponse {
     pub(super) fn err(operation_id: String, database: String, err: DeployError) -> Self {
         Self {
@@ -196,19 +206,21 @@ impl DevPgResponse {
         }
     }
 
-    pub(super) fn into_result(self, fallback: DeployStatus) -> DRes<DevPgResult> {
+    pub(super) fn into_result(
+        self,
+        fallback: DeployStatus,
+        expected_op: &str,
+        expected_db: &str,
+    ) -> DRes<DevPgResult> {
+        if self.operation_id != expected_op || self.database != expected_db {
+            return Err(DeployError::unknown("dev_pg_response_identity_mismatch"));
+        }
         if self.ok {
             return self
                 .result
                 .ok_or_else(|| DeployError::unknown("dev_pg_missing_result"));
         }
-        let st = match self.error_status.as_deref() {
-            Some("REFUSED") => DeployStatus::Refused,
-            Some("INCOMPLETE") => DeployStatus::Incomplete,
-            Some("BLOCKED") => DeployStatus::Blocked,
-            Some("UNKNOWN") => DeployStatus::Unknown,
-            _ => fallback,
-        };
+        let st = parse_dev_pg_error_status(self.error_status.as_deref(), fallback);
         Err(DeployError::at(
             st,
             self.error_reason
@@ -336,19 +348,6 @@ pub(super) fn validate_dev_request(req: &DevDeployRequest, now_ms: i64) -> DRes<
         validate_binary_spec(name, spec)?;
     }
     validate_artifact_and_window(req, now_ms)
-}
-
-pub(super) fn read_dev_pg_stdin_req(max_bytes: usize) -> DRes<DevPgRequest> {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|_| DeployError::unknown("dev_pg_stdin_read_failed"))?;
-    if buf.is_empty() || buf.len() > max_bytes {
-        return Err(DeployError::unknown("dev_pg_stdin_size_invalid"));
-    }
-    serde_json::from_slice(&buf).map_err(|_| DeployError::unknown("dev_pg_req_malformed"))
 }
 
 fn parse_dev_request_bytes(raw: &[u8], now_ms: i64) -> DRes<(DevDeployRequest, String)> {

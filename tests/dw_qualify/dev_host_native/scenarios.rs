@@ -111,7 +111,11 @@ fn run_tcp_probe_once(attempt: Uuid, ip: &str, port: u16, timeout_ms: u64) -> Re
     let out = child
         .wait_with_output()
         .map_err(|_| Fail::State("probe_wait_failed"))?;
-    Ok(out.status.success())
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Fail::State("probe_exec_error")),
+    }
 }
 
 fn record_outcome(
@@ -165,12 +169,8 @@ fn test_persistent_drop(attempt: Uuid, drop_action: impl FnOnce() -> Res<()>) ->
     Ok(())
 }
 
-fn check_control_loss(attempt: Uuid) -> Res<()> {
-    let (mut parent, child) = UnixStream::pair().map_err(|_| Fail::State("control_pair_failed"))?;
-    let _ = parent.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = parent.set_write_timeout(Some(Duration::from_millis(200)));
-    let handle = std::thread::spawn(move || crate::control::watchdog(child));
-    let mut ch = HostChannel::new(&mut parent);
+fn handshake_control_channel(parent: &mut UnixStream, attempt: Uuid) -> Res<()> {
+    let mut ch = HostChannel::new(parent);
     ch.send_command(&HostCommand::Ack {
         attempt,
         generation: 1,
@@ -179,11 +179,21 @@ fn check_control_loss(attempt: Uuid) -> Res<()> {
     if !matches!(reply, HostReply::Ready { attempt: a, generation: 1 } if a == attempt) {
         return Err(Fail::State("control_handshake_unexpected"));
     }
+    Ok(())
+}
+
+fn check_control_loss(attempt: Uuid) -> Res<()> {
+    let (mut parent, child) = UnixStream::pair().map_err(|_| Fail::State("control_pair_failed"))?;
+    let _ = parent.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = parent.set_write_timeout(Some(Duration::from_millis(200)));
+    let handle = std::thread::spawn(move || crate::control::watchdog(child));
+    handshake_control_channel(&mut parent, attempt)?;
     drop(parent);
-    handle
-        .join()
-        .map(|_| ())
-        .map_err(|_| Fail::State("control_thread_panicked"))
+    match handle.join() {
+        Ok(Err(_)) => Ok(()),
+        Ok(Ok(())) => Err(Fail::State("watchdog_ignored_control_loss")),
+        Err(_) => Err(Fail::State("control_thread_panicked")),
+    }
 }
 
 pub(super) fn execute_all_native_scenarios(
@@ -306,11 +316,16 @@ fn run_port_and_positive_probes(
         pos_ok,
         "connect_echo_under_lease",
     )?;
-    let (evt_tx, _evt_rx) = mpsc::sync_channel::<PairEvt>(4);
-    let (_cmd_tx, cmd_rx) = mpsc::sync_channel::<PairCmd>(2);
+    let (evt_tx, evt_rx) = mpsc::sync_channel::<PairEvt>(4);
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<PairCmd>(2);
+    drop(cmd_tx);
     let _worker_res = pair.drive(deadline, &evt_tx, &cmd_rx, &|id| {
         let _ = crate::network::revoke(id);
     });
+    let saw_ready = matches!(evt_rx.try_recv(), Ok(PairEvt::Ready(HttpsPhase::Tls)));
+    if !saw_ready {
+        return Err(Fail::State("worker_did_not_report_tls_ready"));
+    }
     Ok(())
 }
 
@@ -370,7 +385,6 @@ fn run_control_and_stop_scenarios(
     let t_stop = Instant::now();
     let stop_disposed =
         crate::attempt::stop(ipc.engagement_id, ipc.campaign_id, ipc.session_generation);
-    crate::network::revoke(attempt)?;
     let blocked = crate::attempt::https::advance_phase(
         attempt,
         1,
@@ -380,7 +394,7 @@ fn run_control_and_stop_scenarios(
     )
     .is_err();
     let stop_ms = t_stop.elapsed().as_millis() as u64;
-    let stop_fast = blocked && stop_ms <= 1_000;
+    let stop_fast = stop_disposed && blocked && stop_ms <= 1_000;
     record_outcome(
         map,
         "negative_stop_under_1000ms",
