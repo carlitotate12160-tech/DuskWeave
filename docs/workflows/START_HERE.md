@@ -43,9 +43,12 @@ Keep four lifetimes separate: the source worktree, compiled artifacts, the
 local PostgreSQL service, and disposable test data. AGENTS.md owns the
 conventions: process-scoped artifact paths with one owner per shared target
 and per-packet coverage isolation, qualified reuse of a compatible owned
-PostgreSQL service, and a fresh disposable database plus restricted login per
-runtime packet. Reused services and build artifacts never substitute for
-current-candidate test results.
+PostgreSQL service, and fresh disposable databases/restricted logins for
+verification fixtures. Operational dev-host episodes may reuse explicitly
+owned compatible DB/roles with current custody and campaign separation under
+the [MVP dev/live direction](../MVP_AND_DEFERRED_SCOPE.md#17-mvp-devlive-delivery-direction-owner-direction-2026-12-07).
+Reused resources and build artifacts never substitute for current-candidate
+boundary checks or test results.
 
 ## Source ownership
 
