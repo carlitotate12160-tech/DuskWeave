@@ -1,284 +1,47 @@
-//! Bridge reconcile, custody layout, orchestration, and publication failure-integrity tests.
+//! Bridge reconcile, custody layout, production adapters, and publication failure-integrity tests.
 
 #[path = "candidate_bridge/context.rs"]
 mod context;
+#[path = "candidate_bridge/fixture.rs"]
+pub(super) mod fixture;
 #[path = "candidate_bridge/probe.rs"]
 mod probe;
 
 use super::super::super::custody::open_dir_nofollow;
-use super::super::super::descriptor::{
-    BINARY_MEMBERS, DESCRIPTOR_FILENAME, PURPOSE, RUN_PROFILE, SCHEMA_REVISION, sha256_hex,
-};
-use super::super::binding::{PreparationReceipt, QualificationManifest};
-use super::super::host::CoreAccount;
-use super::super::input::{DeployEnv, DeployError, DeployStatus, PreparationIntent, system_now_ms};
+use super::super::super::descriptor::sha256_hex;
+use super::super::input::{DeployError, DeployStatus, system_now_ms};
 use super::super::process::OperationBudget;
-use super::super::reconcile::ReconcileSummary;
+use super::super::process_io::SubprocessOut;
+use super::super::test_hooks;
 use super::custody::{
-    BRIDGE_FAILURE_LEAF, BRIDGE_RECEIPT_LEAF, BRIDGE_UNSEALED_LEAF, HostFileIdentity, HostSnapshot,
-    NEG_MANIFEST_LEAF, REQ_NEGATIVE_LEAF, REQ_POSITIVE_LEAF, STOP_DSN_LEAF,
-    create_operation_layout, load_preparation_docs, remove_transient_context_files,
-    write_context_files,
+    BRIDGE_FAILURE_LEAF, BRIDGE_RECEIPT_LEAF, BRIDGE_UNSEALED_LEAF, NEG_MANIFEST_LEAF,
+    REQ_NEGATIVE_LEAF, REQ_POSITIVE_LEAF, STOP_DSN_LEAF, create_operation_layout,
+    load_preparation_docs, remove_transient_context_files, write_context_files,
 };
 use super::evidence::{
-    BridgeFailureRecord, BridgePins, BridgeReceipt, MAX_BRIDGE_RECEIPT_BYTES, ProbeCaseEvidence,
-    prod_quarantine, publish_bridge_receipt, serialize_bridge_receipt, sync_layout_dirs,
+    BridgeFailureRecord, MAX_BRIDGE_RECEIPT_BYTES, prod_quarantine, publish_bridge_receipt,
+    serialize_bridge_receipt, sync_layout_dirs,
 };
+use super::probe::finish_host_probe;
 use super::protocol::BridgeCase;
 use super::verify::{expected_reconcile, validate_reconcile_json};
-use super::{BridgeCx, BridgeEnv, BridgeInput, BridgeOps, HostArgs, PrivArgs, orchestrate_bridge};
+use super::{
+    BridgeEnv, BridgeOps, ProdBridgeOps, orchestrate_bridge, run_cli, wait_quiescence_with,
+};
+use fixture::{BridgeFixture, FakeOps, setup_pub_fixture};
 use rustix::fd::OwnedFd;
 use rustix::process::{getegid, geteuid};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use uuid::Uuid;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-struct BridgeFixture {
-    root: PathBuf,
-    env: DeployEnv,
-    be: BridgeEnv,
-    inp: BridgeInput,
-    intent: PreparationIntent,
-    prep_rec: PreparationReceipt,
-    cand: QualificationManifest,
-    cand_sha: String,
-    core: CoreAccount,
-}
+struct ClockGuard;
 
-impl Drop for BridgeFixture {
+impl Drop for ClockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn wr(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> String {
-    let p = root.join(rel);
-    fs::write(&p, bytes).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
-    sha256_hex(bytes)
-}
-
-fn wrj<T: serde::Serialize>(root: &Path, rel: &str, v: &T) -> String {
-    wr(root, rel, &serde_json::to_vec(v).unwrap(), 0o400)
-}
-
-fn mkd(path: &Path, mode: u32) {
-    fs::create_dir_all(path).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-impl BridgeFixture {
-    fn create(tag: &str, valid_from_ms: i64, valid_until_ms: i64) -> Self {
-        let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
-        let root = std::env::temp_dir().join(format!("dw_cb_{tag}_{}", Uuid::new_v4()));
-        mkd(&root, 0o755);
-        for sub in "report bridge pkg bin etc run proc/self/ns proc/sys/kernel/random".split(' ') {
-            mkd(&root.join(sub), 0o755);
-        }
-        let boot_id = Uuid::new_v4().to_string();
-        wr(
-            &root,
-            "proc/sys/kernel/random/boot_id",
-            format!("{boot_id}\n").as_bytes(),
-            0o644,
-        );
-        symlink("mnt:[4026531841]", root.join("proc/self/ns/mnt")).unwrap();
-        let (cuid, cgid) = (
-            if uid == 0 { 996 } else { uid },
-            if gid == 0 { 996 } else { gid },
-        );
-        let pw = format!("duskweave-core:x:{cuid}:{cgid}::/x:/bin/false\n");
-        wr(&root, "etc/core.uid", format!("{cuid}\n").as_bytes(), 0o400);
-        wr(&root, "etc/passwd", pw.as_bytes(), 0o644);
-        wr(
-            &root,
-            "etc/group",
-            format!("duskweave-core:x:{cgid}:\n").as_bytes(),
-            0o644,
-        );
-        wr(&root, "etc/deployment.json", b"{\"legacy\":true}\n", 0o444);
-        let dsha = wr(
-            &root,
-            &format!("pkg/{DESCRIPTOR_FILENAME}"),
-            b"{\"desc\":1}\n",
-            0o444,
-        );
-        let mut inst = BTreeMap::new();
-        for n in BINARY_MEMBERS {
-            let h = wr(&root, &format!("bin/{n}"), n.as_bytes(), 0o555);
-            inst.insert(n.to_owned(), h);
-        }
-        let (qref, img) = (
-            Uuid::new_v4().to_string(),
-            format!("sha256:{}", "e".repeat(64)),
-        );
-        let cand: QualificationManifest = serde_json::from_value(json!({
-            "qualification_ref": qref, "run_profile": RUN_PROFILE, "purpose": PURPOSE,
-            "release_sha256": inst["duskweave"], "launcher_sha256": inst["dw-boundary-launcher"],
-            "capture_sha256": inst["dw-dns-capture"], "exporter_sha256": inst["dw-dns-exporter"],
-            "image_digest": img, "boot_id": boot_id, "core_uid": cuid, "resolver_ipv4": "1.1.1.1",
-            "valid_from_ms": valid_from_ms, "valid_until_ms": valid_until_ms,
-        }))
-        .unwrap();
-        let csha = wrj(&root, "report/candidate-manifest.json", &cand);
-        let ssha = wr(&root, "report/candidate-sql-row.json", b"{}\n", 0o400);
-        wr(&root, "report/phase-journal.json", b"{}\n", 0o400);
-        let s = |p: &str| root.join(p).to_string_lossy().into_owned();
-        let (h40a, h40b, h64a, h64b, h64c) = (
-            "1".repeat(40),
-            "2".repeat(40),
-            "3".repeat(64),
-            "4".repeat(64),
-            "5".repeat(64),
-        );
-        let intent: PreparationIntent = serde_json::from_value(json!({
-            "schema_version": 1, "qualification_ref": qref, "purpose": PURPOSE,
-            "run_profile": RUN_PROFILE, "schema_revision": SCHEMA_REVISION,
-            "package_dir": s("pkg"), "descriptor_sha256": dsha,
-            "build_source_commit": h40a, "build_source_tree": h40b,
-            "driver_commit": h40a, "driver_tree": h40b,
-            "image_ref": "duskweave:test", "image_digest": img,
-            "operator_commit": h40a, "operator_tree": h40b, "operator_sha256": h64a,
-            "resolver_ipv4": "1.1.1.1", "valid_from_ms": valid_from_ms, "valid_until_ms": valid_until_ms,
-            "database": "dw_test_db", "role_prefix": "dw_pdc_r1", "pg_container": "pg",
-            "credential_plan_path": "/u", "backup_dir": "/u", "config_root": "/u",
-            "install_bin_dir": s("bin"), "active_manifest_path": s("etc/deployment.json"),
-        }))
-        .unwrap();
-        let isha = wrj(&root, "report/preparation-intent.json", &intent);
-        let prep_rec: PreparationReceipt = serde_json::from_value(json!({
-            "status": "PREPARED_UNAPPLIED", "qualification_ref": qref,
-            "current_qualified": false, "native_qualification": "UNVERIFIED",
-            "pilot_ready": false, "applied_manifest": false, "applied_sql_row": false,
-            "intent_sha256": isha, "candidate_manifest_sha256": csha,
-            "candidate_sql_row_sha256": ssha, "backup_manifest_sha256": h64b,
-            "environment_sha256": h64c, "image_digest": img,
-            "database": "dw_test_db", "role_prefix": "dw_pdc_r1", "admin_role": "dw_pdc_r1_admin",
-            "probed_roles": {}, "installed_hashes": inst, "replaced_leaves": [],
-            "previous_active_manifest": {"present": true, "sha256": null, "size": null, "backup_leaf": null},
-        }))
-        .unwrap();
-        wrj(&root, "report/preparation-receipt.json", &prep_rec);
-        let mut env = DeployEnv::production();
-        env.stop_at = root.clone();
-        env.expected_uids = vec![uid];
-        env.operator_exe_uids = vec![uid];
-        env.report_root = root.join("report");
-        env.install_bin_dir = root.join("bin");
-        env.active_manifest_path = root.join("etc/deployment.json");
-        env.core_uid_path = root.join("etc/core.uid");
-        env.passwd_path = root.join("etc/passwd");
-        env.group_path = root.join("etc/group");
-        env.proc_root = root.join("proc");
-        env.require_root_euid = false;
-        let be = BridgeEnv {
-            source_root: root.clone(),
-            report_root: root.join("bridge"),
-            lock_path: root.join("run/bridge.lock"),
-            orig_op_bin: root.join("bin/dw-qualify"),
-        };
-        let pins = BridgePins {
-            commit: "a".repeat(40),
-            tree: "b".repeat(40),
-            sha256: "c".repeat(64),
-        };
-        let inp = BridgeInput {
-            prep_sha: isha,
-            pins,
-            operation_id: Uuid::new_v4().to_string(),
-        };
-        let core = CoreAccount {
-            uid: cuid,
-            gid: cgid,
-        };
-        Self {
-            root,
-            env,
-            be,
-            inp,
-            intent,
-            prep_rec,
-            cand,
-            cand_sha: csha,
-            core,
-        }
-    }
-
-    fn evidence_dir(&self) -> PathBuf {
-        let p = self.be.report_root.join("operations");
-        p.join(&self.inp.operation_id).join("evidence")
-    }
-
-    fn cx(&self, b: OperationBudget) -> BridgeCx<'_> {
-        BridgeCx {
-            inp: &self.inp,
-            env: &self.env,
-            be: &self.be,
-            b,
-        }
-    }
-}
-
-fn mk_ev(d: &str, ns: Option<&str>, sha: String, rb: usize) -> ProbeCaseEvidence {
-    ProbeCaseEvidence {
-        disposition: d.into(),
-        exit_code: 1,
-        child_mnt_ns: ns.map(str::to_owned),
-        viewed_manifest_sha256: sha,
-        request_bytes: rb,
-        isolated_private_ro_verified: ns.is_some(),
-    }
-}
-
-struct FakeOps {
-    reconcile_calls: usize,
-    drift_manifest: Option<PathBuf>,
-}
-
-impl BridgeOps for FakeOps {
-    fn verify(&mut self, _: BridgeCx<'_>, _: &PreparationIntent) -> Result<(), DeployError> {
-        Ok(())
-    }
-    fn reconcile(
-        &mut self,
-        cx: BridgeCx<'_>,
-        i: &PreparationIntent,
-        r: &PreparationReceipt,
-    ) -> Result<ReconcileSummary, DeployError> {
-        self.reconcile_calls += 1;
-        Ok(expected_reconcile(i, r, &cx.inp.prep_sha))
-    }
-    fn host_probe(
-        &mut self,
-        _: BridgeCx<'_>,
-        (_, _, s, rb): HostArgs<'_>,
-    ) -> Result<ProbeCaseEvidence, DeployError> {
-        Ok(mk_ev(
-            "negative_refused:live_host_unqualified",
-            None,
-            s.active_manifest.sha256.clone(),
-            rb,
-        ))
-    }
-    fn priv_probe(
-        &mut self,
-        _: BridgeCx<'_>,
-        (_, run, sha, rb): PrivArgs<'_>,
-    ) -> Result<ProbeCaseEvidence, DeployError> {
-        if let Some(ref path) = self.drift_manifest {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-            fs::write(path, b"{\"drifted\":true}\n").unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
-        }
-        let disp = match run.case {
-            BridgeCase::Positive => "positive_missing_database_url_file",
-            BridgeCase::Negative => "negative_refused:live_host_unavailable",
-        };
-        Ok(mk_ev(disp, Some("mnt:[4026532632]"), sha.into(), rb))
+        test_hooks::set_clocks(None, None);
     }
 }
 
@@ -311,17 +74,31 @@ fn reconcile_json_and_custody_layout_traversability_work_correctly() {
     let layout = create_operation_layout(br, op, &fx.core, &fx.env).unwrap();
     assert!(create_operation_layout(br, op, &fx.core, &fx.env).is_err());
     write_context_files(&layout, &fx.core, &fx.env, (b"{}", b"{}", b"{}")).unwrap();
-    const LEAVES: [&str; 4] = [
+    let (euid, egid) = (geteuid().as_raw(), getegid().as_raw());
+    for req_leaf in [REQ_POSITIVE_LEAF, REQ_NEGATIVE_LEAF] {
+        let md = fs::metadata(layout.context_dir_path.join(req_leaf)).unwrap();
+        assert_eq!(
+            (md.uid(), md.gid(), md.mode() & 0o7777, md.nlink()),
+            (euid, fx.core.gid, 0o440, 1)
+        );
+    }
+    let stop_md = fs::metadata(layout.context_dir_path.join(STOP_DSN_LEAF)).unwrap();
+    assert_eq!(
+        (stop_md.uid(), stop_md.gid(), stop_md.mode() & 0o7777),
+        (fx.core.uid, fx.core.gid, 0o400)
+    );
+    let neg_md = fs::metadata(layout.context_dir_path.join(NEG_MANIFEST_LEAF)).unwrap();
+    assert_eq!(
+        (neg_md.uid(), neg_md.gid(), neg_md.mode() & 0o7777),
+        (euid, egid, 0o400)
+    );
+    remove_transient_context_files(&layout).unwrap();
+    for leaf in [
         REQ_POSITIVE_LEAF,
         REQ_NEGATIVE_LEAF,
         STOP_DSN_LEAF,
         NEG_MANIFEST_LEAF,
-    ];
-    for leaf in LEAVES {
-        assert!(layout.context_dir_path.join(leaf).is_file());
-    }
-    remove_transient_context_files(&layout).unwrap();
-    for leaf in LEAVES {
+    ] {
         assert!(!layout.context_dir_path.join(leaf).exists());
     }
 }
@@ -387,69 +164,128 @@ fn orchestrate_bridge_happy_path_and_host_drift_or_expiry_refusal() {
     };
     let e3 = orchestrate_bridge(fx3.cx(OperationBudget::new()), &mut ops3).unwrap_err();
     assert_eq!(e3.status, DeployStatus::Blocked);
-}
 
-fn sync_then_sleep(l: &super::custody::OperationLayout) -> Result<(), DeployError> {
-    sync_layout_dirs(l)?;
-    std::thread::sleep(Duration::from_millis(100));
-    Ok(())
-}
-
-fn run_pub_fault(
-    tag: &str,
-    until_off_ms: i64,
-    budget: OperationBudget,
-    sync_fn: impl FnOnce(&super::custody::OperationLayout) -> Result<(), DeployError>,
-    qfn: impl FnOnce(&OwnedFd, &str, &str) -> Result<(), DeployError>,
-) -> (BridgeFixture, DeployError) {
-    let now = system_now_ms().unwrap();
-    let fx = BridgeFixture::create(tag, now - 10_000, now + until_off_ms);
-    let l = create_operation_layout(&fx.be.report_root, &fx.inp.operation_id, &fx.core, &fx.env)
-        .unwrap();
-    let rec = expected_reconcile(&fx.intent, &fx.prep_rec, &fx.inp.prep_sha);
-    let c = &fx.cand_sha;
-    let probes = (
-        mk_ev(
-            "negative_refused:live_host_unqualified",
-            None,
-            c.clone(),
-            1036,
-        ),
-        mk_ev(
-            "positive_missing_database_url_file",
-            Some("mnt:[4026532632]"),
-            c.clone(),
-            1036,
-        ),
-        mk_ev(
-            "negative_refused:live_host_unavailable",
-            Some("mnt:[4026532633]"),
-            c.clone(),
-            1036,
-        ),
-    );
-    let snap = HostSnapshot {
-        boot_id: Uuid::new_v4(),
-        parent_mnt_ns: "mnt:[4026531841]".into(),
-        active_manifest: HostFileIdentity {
-            sha256: "9".repeat(64),
-            meta: (1, 2, 3, 0o444, 0, 0, 1),
-        },
-        preparation_hashes: BTreeMap::new(),
-        installed_hashes: BTreeMap::new(),
-        descriptor_sha256: fx.intent.descriptor_sha256.clone(),
+    let fx4 = BridgeFixture::create("orch_bind", now - 10_000, now + 60_000);
+    let desc_p = fx4.root.join("pkg/release-descriptor.json");
+    fs::set_permissions(&desc_p, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&desc_p, b"{\"desc\":2}\n").unwrap();
+    fs::set_permissions(&desc_p, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut ops4 = FakeOps {
+        reconcile_calls: 0,
+        drift_manifest: None,
     };
-    let r = BridgeReceipt::verified(
-        (&fx.inp.operation_id, &fx.inp.prep_sha, fx.inp.pins.clone()),
-        (&fx.intent, &fx.cand, fx.cand_sha.clone()),
-        &fx.core,
-        snap,
-        (&rec, &rec),
-        probes,
+    let e4 = orchestrate_bridge(fx4.cx(OperationBudget::new()), &mut ops4).unwrap_err();
+    assert_eq!(e4.reason, "bridge_initial_host_binding_mismatch");
+}
+
+#[test]
+fn prod_bridge_ops_quiescence_and_cli_adapters_exercise_production_paths() {
+    let prod_be = BridgeEnv::production();
+    assert!(
+        prod_be
+            .source_root
+            .ends_with("public-https-candidate-bridge-r1")
     );
-    let err =
-        publish_bridge_receipt(&l, &r, &fx.env, budget, &fx.intent, sync_fn, qfn).unwrap_err();
-    (fx, err)
+    assert!(
+        prod_be
+            .lock_path
+            .ends_with("public-https-candidate-bridge.lock")
+    );
+
+    let mut attempts = 0usize;
+    wait_quiescence_with(OperationBudget::new(), || {
+        attempts += 1;
+        if attempts == 1 {
+            Err(DeployError::refused("active_runtime_processes_present"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+
+    let err_other = wait_quiescence_with(OperationBudget::new(), || {
+        Err(DeployError::unknown("proc_dir_read_failed"))
+    })
+    .unwrap_err();
+    assert_eq!(err_other.reason, "proc_dir_read_failed");
+
+    let tight = OperationBudget::with_caps(
+        Duration::from_millis(60),
+        Duration::from_millis(40),
+        Duration::from_millis(10),
+    );
+    let err_to = wait_quiescence_with(tight, || {
+        Err(DeployError::refused("active_runtime_processes_present"))
+    })
+    .unwrap_err();
+    assert_eq!(err_to.reason, "host_probe_disposal_unresolved");
+
+    let now = system_now_ms().unwrap();
+    let mut fx = BridgeFixture::create("prod_ops", now - 10_000, now + 60_000);
+    let snap = fx.dummy_snap();
+    let neg_out = SubprocessOut {
+        code: Some(1),
+        stdout: b"error=live_host_unqualified\n".to_vec(),
+        stderr_bytes: 0,
+    };
+    let ev = finish_host_probe(neg_out, &snap, 1036).unwrap();
+    assert_eq!(ev.disposition, "negative_refused:live_host_unqualified");
+    assert!(!ev.isolated_private_ro_verified);
+
+    let exp = expected_reconcile(&fx.intent, &fx.prep_rec, &fx.inp.prep_sha);
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+        serde_json::to_string(&exp).unwrap()
+    );
+    fs::write(&fx.be.orig_op_bin, script.as_bytes()).unwrap();
+    fs::set_permissions(&fx.be.orig_op_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fx.intent.operator_sha256 = sha256_hex(script.as_bytes());
+    let mut prod = ProdBridgeOps;
+    let got_rec = prod
+        .reconcile(fx.cx(OperationBudget::new()), &fx.intent, &fx.prep_rec)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&got_rec).unwrap(),
+        serde_json::to_value(&exp).unwrap()
+    );
+    assert!(
+        prod.verify(fx.cx(OperationBudget::new()), &fx.intent)
+            .is_err()
+    );
+
+    let layout =
+        create_operation_layout(&fx.be.report_root, &fx.inp.operation_id, &fx.core, &fx.env)
+            .unwrap();
+    write_context_files(&layout, &fx.core, &fx.env, (b"{}", b"{}", b"{}")).unwrap();
+    fx.env.proc_root = fx.root.join("missing_proc");
+    let hp_err = prod
+        .host_probe(fx.cx(OperationBudget::new()), (&fx.core, &layout, &snap, 2))
+        .unwrap_err();
+    assert_eq!(hp_err.reason, "proc_dir_read_failed");
+
+    let run_f = super::protocol::ControlFrame::new(
+        &fx.inp.operation_id,
+        BridgeCase::Positive,
+        super::protocol::ControlPayload::Run {
+            prep_sha: fx.inp.prep_sha.clone(),
+            bridge_pins: fx.inp.pins.clone(),
+            parent_ns: fx.parent_ns.clone(),
+        },
+    );
+    let exp_b = OperationBudget::with_caps(
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::from_millis(5),
+    );
+    assert_eq!(
+        prod.priv_probe(fx.cx(exp_b), (&snap, &run_f, &fx.cand_sha, 2))
+            .unwrap_err()
+            .reason,
+        "operation_deadline_exceeded"
+    );
+    assert_eq!(run_cli(&[]), ExitCode::from(2));
+    assert_eq!(run_cli(&["__context", "--extra"]), ExitCode::from(2));
 }
 
 fn assert_quarantined(fx: &BridgeFixture, err: &DeployError, expected_reason: &str) {
@@ -469,32 +305,101 @@ fn assert_quarantined(fx: &BridgeFixture, err: &DeployError, expected_reason: &s
 }
 
 #[test]
-fn publication_failure_integrity_quarantines_and_reports_unresolved_honestly() {
-    let ok_b = OperationBudget::new();
-    let sync_err =
-        |_: &super::custody::OperationLayout| Err(DeployError::unknown("dir_sync_io_error"));
-    let (fx1, e1) = run_pub_fault("pub_sync", 60_000, ok_b, sync_err, prod_quarantine);
+fn publication_failure_integrity_quarantines_after_canonical_stage_and_reports_unresolved() {
+    let base_now = 1_796_562_400_000_i64;
+    let _cg = ClockGuard;
+    test_hooks::set_clocks(Some(base_now), None);
+
+    let (fx1, l1, r1) = setup_pub_fixture("pub_sync", base_now);
+    let mut hit1 = false;
+    let e1 = publish_bridge_receipt(
+        &l1,
+        &r1,
+        &fx1.env,
+        OperationBudget::new(),
+        &fx1.intent,
+        |_| {
+            assert!(fx1.evidence_dir().join(BRIDGE_RECEIPT_LEAF).is_file());
+            hit1 = true;
+            Err(DeployError::unknown("dir_sync_io_error"))
+        },
+        prod_quarantine,
+    )
+    .unwrap_err();
+    assert!(hit1);
     assert_quarantined(&fx1, &e1, "dir_sync_io_error:quarantined");
 
-    let (fx2, e2) = run_pub_fault("pub_exp", 70, ok_b, sync_then_sleep, prod_quarantine);
+    let (fx2, l2, r2) = setup_pub_fixture("pub_exp", base_now);
+    let mut hit2 = false;
+    let e2 = publish_bridge_receipt(
+        &l2,
+        &r2,
+        &fx2.env,
+        OperationBudget::new(),
+        &fx2.intent,
+        |l| {
+            assert!(fx2.evidence_dir().join(BRIDGE_RECEIPT_LEAF).is_file());
+            hit2 = true;
+            sync_layout_dirs(l)?;
+            test_hooks::set_clocks(Some(fx2.intent.valid_until_ms + 1), None);
+            Ok(())
+        },
+        prod_quarantine,
+    )
+    .unwrap_err();
+    assert!(hit2);
     assert_quarantined(&fx2, &e2, "validity_window_expired_or_future:quarantined");
+    test_hooks::set_clocks(Some(base_now), None);
 
-    let (d70, d40, d10) = (
-        Duration::from_millis(70),
+    let (fx3, l3, r3) = setup_pub_fixture("pub_late", base_now);
+    let tight = OperationBudget::with_caps(
+        Duration::from_millis(60),
         Duration::from_millis(40),
         Duration::from_millis(10),
     );
-    let tight = OperationBudget::with_caps(d70, d40, d10);
-    let (fx3, e3) = run_pub_fault("pub_late", 60_000, tight, sync_then_sleep, prod_quarantine);
+    let mut hit3 = false;
+    let e3 = publish_bridge_receipt(
+        &l3,
+        &r3,
+        &fx3.env,
+        tight,
+        &fx3.intent,
+        |l| {
+            assert!(fx3.evidence_dir().join(BRIDGE_RECEIPT_LEAF).is_file());
+            hit3 = true;
+            sync_layout_dirs(l)?;
+            let guard = Instant::now() + Duration::from_millis(500);
+            while tight.check_remaining().is_ok() && Instant::now() < guard {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(tight.check_remaining().is_err());
+            Ok(())
+        },
+        prod_quarantine,
+    )
+    .unwrap_err();
+    assert!(hit3);
     assert_quarantined(&fx3, &e3, "operation_deadline_exceeded:quarantined");
 
+    let (fx4, l4, r4) = setup_pub_fixture("pub_unres", base_now);
     let q_err = |_: &OwnedFd, _: &str, _: &str| Err(DeployError::unknown("q_fail"));
-    let (fx4, e4) = run_pub_fault("pub_unres", 60_000, ok_b, sync_err, q_err);
-    let exp4 = (
-        DeployStatus::Unknown,
-        "dir_sync_io_error:disposition_unresolved",
+    let e4 = publish_bridge_receipt(
+        &l4,
+        &r4,
+        &fx4.env,
+        OperationBudget::new(),
+        &fx4.intent,
+        |_| Err(DeployError::unknown("dir_sync_io_error")),
+        q_err,
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e4.status, e4.reason.as_str()),
+        (
+            DeployStatus::Unknown,
+            "dir_sync_io_error:disposition_unresolved"
+        )
     );
-    assert_eq!((e4.status, e4.reason.as_str()), exp4);
     assert!(fx4.evidence_dir().join(BRIDGE_RECEIPT_LEAF).is_file());
     assert!(!fx4.evidence_dir().join(BRIDGE_FAILURE_LEAF).exists());
 }

@@ -5,10 +5,12 @@ use super::super::super::custody::{
 };
 use super::super::super::descriptor::{
     BINARY_MEMBERS, DESCRIPTOR_FILENAME, ErrorStatus, MAX_DESCRIPTOR_BYTES, MAX_MEMBER_BYTES,
+    sha256_hex,
 };
 use super::super::binding::{PreparationReceipt, QualificationManifest};
 use super::super::files::{
-    read_strict_json_in, remove_owned_leaf_confirmed, write_exclusive_owned_bytes_in,
+    create_exclusive_owned_stage, read_strict_json_in, remove_owned_leaf_confirmed,
+    write_exclusive_owned_bytes_in,
 };
 use super::super::host::{CoreAccount, observe_boot_id};
 use super::super::input::{
@@ -16,13 +18,14 @@ use super::super::input::{
     PreparationIntent,
 };
 use super::probe::SYNTHETIC_STOP_DSN;
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
     CWD, Gid, Mode, OFlags, ResolveFlags, Uid, fchmod, fchown, fstat, fsync, mkdirat, openat2,
 };
 use rustix::io::Errno;
 use rustix::process::{getegid, geteuid};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
@@ -194,13 +197,13 @@ pub(super) fn capture_host_snapshot(
 
 fn is_traversable(st: &rustix::fs::Stat, c: &CoreAccount) -> bool {
     let m = st.st_mode;
-    [
-        (m & 0o001) != 0,
-        st.st_gid == c.gid && (m & 0o010) != 0,
-        st.st_uid == c.uid && (m & 0o100) != 0,
-    ]
-    .into_iter()
-    .any(|v| v)
+    if st.st_uid == c.uid {
+        (m & 0o100) != 0
+    } else if st.st_gid == c.gid {
+        (m & 0o010) != 0
+    } else {
+        (m & 0o001) != 0
+    }
 }
 
 fn step_traversable_ancestor(
@@ -302,7 +305,49 @@ pub(super) fn create_operation_layout(
     })
 }
 
-struct ContextFile<'a>(&'a str, &'a [u8], (u32, u32), &'a [u32]);
+fn stage_request_0440(dir: &OwnedFd, leaf: &str, bytes: &[u8], own: (u32, u32)) -> DRes<()> {
+    let mut file = create_exclusive_owned_stage(dir, leaf)?;
+    file.write_all(bytes)
+        .map_err(|_| E::incomplete(format!("custody_write_failed:{leaf}")))?;
+    fchown(
+        file.as_fd(),
+        Some(Uid::from_raw(own.0)),
+        Some(Gid::from_raw(own.1)),
+    )
+    .and_then(|()| fchmod(file.as_fd(), Mode::from_bits_truncate(0o440)))
+    .and_then(|()| fsync(file.as_fd()))
+    .map_err(|_| E::incomplete(format!("custody_perm_or_fsync_failed:{leaf}")))
+}
+
+fn verify_request_0440(
+    dir: &OwnedFd,
+    leaf: &str,
+    bytes: &[u8],
+    own: (u32, u32),
+    uids: &[u32],
+) -> DRes<()> {
+    let ctx = CustodyCtx::new(uids, ErrorStatus::Incomplete);
+    let mut pf = open_protected_file_in(dir, leaf, ctx, Some(&[0o440]), bytes.len() as u64)?;
+    let st = fstat(pf.file.as_fd())
+        .map_err(|_| E::incomplete(format!("protected_stat_failed:{leaf}")))?;
+    let meta_ok =
+        (st.st_uid, st.st_gid, st.st_nlink, pf.len) == (own.0, own.1, 1, bytes.len() as u64);
+    if !meta_ok || stream_hash_file(&mut pf, leaf, ctx, false)? != sha256_hex(bytes) {
+        return Err(E::incomplete(format!("written_custody_mismatch:{leaf}")));
+    }
+    fsync(dir).map_err(|_| E::incomplete("custody_dir_fsync_failed"))
+}
+
+fn write_request_file_0440(
+    dir: &OwnedFd,
+    leaf: &str,
+    bytes: &[u8],
+    own: (u32, u32),
+    uids: &[u32],
+) -> DRes<()> {
+    stage_request_0440(dir, leaf, bytes, own)?;
+    verify_request_0440(dir, leaf, bytes, own, uids)
+}
 
 pub(super) fn write_context_files(
     l: &OperationLayout,
@@ -310,20 +355,28 @@ pub(super) fn write_context_files(
     env: &DeployEnv,
     p: (&[u8], &[u8], &[u8]),
 ) -> DRes<()> {
-    let (co, cu, ro) = (
-        (c.uid, c.gid),
-        [c.uid],
-        (geteuid().as_raw(), getegid().as_raw()),
-    );
-    let items = [
-        ContextFile(REQ_POSITIVE_LEAF, p.0, co, &cu),
-        ContextFile(REQ_NEGATIVE_LEAF, p.1, co, &cu),
-        ContextFile(STOP_DSN_LEAF, SYNTHETIC_STOP_DSN.as_bytes(), co, &cu),
-        ContextFile(NEG_MANIFEST_LEAF, p.2, ro, &env.expected_uids),
-    ];
-    for ContextFile(leaf, bytes, own, uids) in items {
-        write_exclusive_owned_bytes_in(&l.context_dir, leaf, bytes, 0o400, own, uids)?;
+    let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
+    let (req_own, stop_uids) = ((uid, c.gid), [c.uid]);
+    for (leaf, bytes) in [(REQ_POSITIVE_LEAF, p.0), (REQ_NEGATIVE_LEAF, p.1)] {
+        write_request_file_0440(&l.context_dir, leaf, bytes, req_own, &env.expected_uids)?;
     }
+    let stop = SYNTHETIC_STOP_DSN.as_bytes();
+    write_exclusive_owned_bytes_in(
+        &l.context_dir,
+        STOP_DSN_LEAF,
+        stop,
+        0o400,
+        (c.uid, c.gid),
+        &stop_uids,
+    )?;
+    write_exclusive_owned_bytes_in(
+        &l.context_dir,
+        NEG_MANIFEST_LEAF,
+        p.2,
+        0o400,
+        (uid, gid),
+        &env.expected_uids,
+    )?;
     Ok(())
 }
 

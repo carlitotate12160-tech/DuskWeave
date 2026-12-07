@@ -334,7 +334,7 @@ pub(super) fn is_active_witness_child(expected_scenario: &str) -> bool {
         && std::env::var_os(WITNESS_TOKEN_ENV).is_some()
 }
 
-pub(super) fn run_as_root_with_witness<F>(module_path_str: &str, fn_name: &str, body: F)
+pub(in super::super) fn run_as_root_with_witness<F>(module_path_str: &str, fn_name: &str, body: F)
 where
     F: FnOnce(),
 {

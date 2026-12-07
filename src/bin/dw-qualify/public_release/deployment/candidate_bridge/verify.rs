@@ -16,11 +16,12 @@ use std::process::{Command, Stdio};
 const GIT_BIN: &str = "/usr/bin/git";
 const CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-pub(super) const ALLOWED_BRIDGE_DIFF: [&str; 19] = [
+pub(super) const ALLOWED_BRIDGE_DIFF: [&str; 27] = [
     "src/bin/dw-qualify/main.rs",
     "src/bin/dw-qualify/public_release.rs",
     "src/bin/dw-qualify/public_release/deployment.rs",
     "src/bin/dw-qualify/public_release/deployment/candidate_bridge.rs",
+    "src/bin/dw-qualify/public_release/deployment/candidate_bridge/child.rs",
     "src/bin/dw-qualify/public_release/deployment/candidate_bridge/context.rs",
     "src/bin/dw-qualify/public_release/deployment/candidate_bridge/probe.rs",
     "src/bin/dw-qualify/public_release/deployment/candidate_bridge/evidence.rs",
@@ -31,9 +32,16 @@ pub(super) const ALLOWED_BRIDGE_DIFF: [&str; 19] = [
     "src/bin/dw-qualify/public_release/deployment/process_io.rs",
     "tests/dw_qualify/candidate_bridge.rs",
     "tests/dw_qualify/candidate_bridge/context.rs",
+    "tests/dw_qualify/candidate_bridge/context_child.rs",
+    "tests/dw_qualify/candidate_bridge/fixture.rs",
+    "tests/dw_qualify/candidate_bridge/namespace.rs",
     "tests/dw_qualify/candidate_bridge/probe.rs",
+    "tests/dw_qualify/candidate_bridge/protocol.rs",
+    "tests/dw_qualify/candidate_bridge/verify.rs",
     "tests/dw_qualify/candidate_bridge_cli.rs",
+    "tests/dw_qualify/deployment.rs",
     "tests/dw_qualify/deployment_deadline.rs",
+    "tests/dw_qualify/deployment_harness.rs",
     "tests/dw_qualify_cli.rs",
     "docs/ENGINEERING_STATE.md",
 ];
@@ -212,3 +220,7 @@ pub(super) fn run_orig_reconcile(
     }
     validate_reconcile_json(&out.stdout, i, rec, sha)
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/dw_qualify/candidate_bridge/verify.rs"]
+mod tests;

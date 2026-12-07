@@ -1,451 +1,294 @@
-//! Protocol framing/bounds, UnixStream handshake, mountinfo, PID/ns failure integrity, and spawn cleanup.
+//! Parent context spawn, verified namespace custody, pre-VIEW_READY cleanup, and early-EOF tests.
 
-use super::super::super::input::{DeployEnv, DeployError, DeployStatus};
-use super::super::super::process::CommandWindow;
-use super::super::context::{drive_spawned_context, verify_peer_credentials};
-use super::super::custody::{HostFileIdentity, HostSnapshot};
+use super::super::super::input::{DeployEnv, DeployError, DeployStatus, system_now_ms};
+use super::super::super::process::{CommandWindow, OperationBudget};
+use super::super::context::{
+    drive_spawned_context, run_private_context, spawn_command_with_socket,
+};
+use super::super::custody::observe_active_manifest_identity;
 use super::super::evidence::BridgePins;
-use super::super::namespace::{
-    dispose_namespace_processes, find_pids_in_mnt_ns, parse_proc_stat_start_ticks, pid_ns_match,
-    validate_mnt_ns_id, verify_all_private_propagation, verify_no_mount_at_target,
-    verify_readonly_private_bind,
-};
+use super::super::namespace::read_pid_start_ticks;
 use super::super::protocol::{
-    BRIDGE_CONTROL_VERSION, BridgeCase, ControlFrame, ControlPayload, MAX_CONTROL_FRAME_BYTES,
-    drive_parent_handshake, encode_frame, expect_channel_eof, read_frame, validate_child_run,
-    write_frame,
+    BridgeCase, ControlFrame, ControlPayload, DeadlineSocket, encode_frame, read_frame, write_frame,
 };
-use rustix::net::UCred;
-use rustix::process::{Gid, Pid, Uid, test_kill_process};
-use std::collections::BTreeMap;
+use super::fixture::{BridgeFixture, create_ns_link, link_pid_to_ns};
+use rustix::process::{Pid, geteuid, test_kill_process};
 use std::fs;
-use std::io::Cursor;
 use std::net::Shutdown;
-use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 const OP_ID: &str = "22222222-3333-4444-8555-666666666666";
-const PARENT_NS: &str = "mnt:[4026531841]";
-const CHILD_NS: &str = "mnt:[4026532632]";
 
-fn sample_pins() -> BridgePins {
-    BridgePins {
-        commit: "1".repeat(40),
-        tree: "2".repeat(40),
-        sha256: "3".repeat(64),
-    }
-}
-
-fn sample_run(case: BridgeCase) -> ControlFrame {
+fn sample_run(parent_ns: &str) -> ControlFrame {
     ControlFrame::new(
         OP_ID,
-        case,
+        BridgeCase::Positive,
         ControlPayload::Run {
             prep_sha: "a".repeat(64),
-            bridge_pins: sample_pins(),
-            parent_ns: PARENT_NS.into(),
+            bridge_pins: BridgePins {
+                commit: "1".repeat(40),
+                tree: "2".repeat(40),
+                sha256: "3".repeat(64),
+            },
+            parent_ns: parent_ns.into(),
         },
     )
 }
 
-fn mk_tmp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "dw_cb_ctx_{tag}_{}_{}",
-        std::process::id(),
-        Uuid::new_v4()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn spawn_sleep_child() -> Child {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().expect("spawn sleep child")
+}
+
+fn write_proc_pid(proc_root: &Path, pid: u32, ns_id: &str, backing: &Path, ticks: u64) {
+    let pdir = proc_root.join(pid.to_string());
+    link_pid_to_ns(&pdir.join("ns"), ns_id, backing);
+    fs::write(
+        pdir.join("stat"),
+        format!("{pid} (ctx) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 {ticks} 19\n"),
+    )
+    .unwrap();
+}
+
+fn prepare_context_fx(tag: &str) -> (BridgeFixture, String, PathBuf) {
+    let now = system_now_ms().unwrap();
+    let fx = BridgeFixture::create(tag, now - 10_000, now + 60_000);
+    let (child_ns, backing) = create_ns_link(&fx.root.join("ns_store"));
+    (fx, child_ns, backing)
 }
 
 #[test]
-fn protocol_frames_measure_exact_bytes_and_reject_overflow_or_malformed() {
-    let frames = [
-        sample_run(BridgeCase::Positive),
-        ControlFrame::new(
-            OP_ID,
-            BridgeCase::Positive,
-            ControlPayload::ViewReady {
-                child_ns: CHILD_NS.into(),
-                manifest_sha: "b".repeat(64),
-                ro: true,
-                private: true,
-            },
-        ),
-        ControlFrame::new(
-            OP_ID,
-            BridgeCase::Positive,
-            ControlPayload::Proceed {
-                host_unchanged: true,
-            },
-        ),
-        ControlFrame::new(
-            OP_ID,
-            BridgeCase::Positive,
-            ControlPayload::Result {
-                disposition: "positive_missing_database_url_file".into(),
-                exit_code: 1,
-                pid: 4242,
-                ticks: 99_999,
-            },
-        ),
-    ];
-    for f in &frames {
-        let encoded = encode_frame(f).unwrap();
-        let body_len = encoded.len() - 4;
-        assert!(body_len <= MAX_CONTROL_FRAME_BYTES);
-        assert!(body_len < 1_024, "unexpected frame size {body_len}");
-        let mut cur = Cursor::new(encoded);
-        assert_eq!(read_frame(&mut cur).unwrap(), *f);
-        expect_channel_eof(&mut cur).unwrap();
-    }
+fn drive_spawned_context_happy_path_pins_namespace_verifies_host_and_cleans_up() {
+    let (fx, child_ns, backing) = prepare_context_fx("ctx_ok");
+    let mut snap = fx.dummy_snap();
+    snap.active_manifest = observe_active_manifest_identity(&fx.env).unwrap();
+    let mut child = spawn_sleep_child();
+    let pid = child.id();
+    let ticks = read_pid_start_ticks(Path::new("/proc"), pid).unwrap();
+    write_proc_pid(&fx.env.proc_root, pid, &child_ns, &backing, ticks);
 
-    let huge = ControlFrame::new(
-        OP_ID,
-        BridgeCase::Positive,
-        ControlPayload::Result {
-            disposition: "x".repeat(MAX_CONTROL_FRAME_BYTES + 16),
-            exit_code: 1,
-            pid: 1,
-            ticks: 1,
-        },
+    let (ps, mut cs) = UnixStream::pair().unwrap();
+    let exp_sha = "f".repeat(64);
+    let (cns_t, sha_t, pdir_t) = (
+        child_ns.clone(),
+        exp_sha.clone(),
+        fx.env.proc_root.join(pid.to_string()),
     );
-    assert_eq!(
-        encode_frame(&huge).unwrap_err().reason,
-        "control_frame_exceeds_limit"
-    );
-
-    let zero_hdr = 0u32.to_be_bytes();
-    assert_eq!(
-        read_frame(&mut Cursor::new(&zero_hdr)).unwrap_err().reason,
-        "control_frame_length_invalid"
-    );
-    let over_hdr = ((MAX_CONTROL_FRAME_BYTES + 1) as u32).to_be_bytes();
-    assert_eq!(
-        read_frame(&mut Cursor::new(&over_hdr)).unwrap_err().reason,
-        "control_frame_length_invalid"
-    );
-    let mut bad_utf8 = (2u32.to_be_bytes()).to_vec();
-    bad_utf8.extend_from_slice(&[0xff, 0xfe]);
-    assert_eq!(
-        read_frame(&mut Cursor::new(&bad_utf8)).unwrap_err().reason,
-        "control_frame_non_utf8"
-    );
-    assert_eq!(
-        expect_channel_eof(&mut Cursor::new(b"x"))
-            .unwrap_err()
-            .reason,
-        "control_channel_extra_frame"
-    );
-
-    assert!(validate_child_run(sample_run(BridgeCase::Positive)).is_ok());
-    let mut swap = sample_run(BridgeCase::Positive);
-    if let ControlPayload::Run {
-        ref mut bridge_pins,
-        ..
-    } = swap.payload
-    {
-        bridge_pins.tree = bridge_pins.commit.clone();
-    }
-    assert_eq!(
-        validate_child_run(swap).unwrap_err().reason,
-        "child_run_frame_invalid"
-    );
-}
-
-#[test]
-fn parent_handshake_happy_and_rejection_paths_over_real_unix_socketpair() {
-    let exp_sha = "c".repeat(64);
-    let run = sample_run(BridgeCase::Positive);
-
-    // 1. Happy path with concurrent verify_host callback.
-    let (mut p, mut c) = UnixStream::pair().unwrap();
-    let exp_clone = exp_sha.clone();
-    let child_t = thread::spawn(move || {
-        let got = read_frame(&mut c).unwrap();
-        assert_eq!(got.version, BRIDGE_CONTROL_VERSION);
-        write_frame(
-            &mut c,
-            &ControlFrame::new(
-                OP_ID,
-                BridgeCase::Positive,
-                ControlPayload::ViewReady {
-                    child_ns: CHILD_NS.into(),
-                    manifest_sha: exp_clone,
-                    ro: true,
-                    private: true,
-                },
-            ),
-        )
-        .unwrap();
-        let go = read_frame(&mut c).unwrap();
+    let peer = thread::spawn(move || {
+        let mut io = DeadlineSocket::new(&mut cs, Instant::now() + Duration::from_secs(3));
+        let _ = read_frame(&mut io).unwrap();
+        let nr = ControlPayload::NamespaceReady {
+            child_ns: cns_t.clone(),
+        };
+        write_frame(&mut io, &ControlFrame::new(OP_ID, BridgeCase::Positive, nr)).unwrap();
+        let ack = read_frame(&mut io).unwrap();
+        assert!(matches!(ack.payload, ControlPayload::NamespaceAck { .. }));
+        let vr = ControlPayload::ViewReady {
+            child_ns: cns_t,
+            manifest_sha: sha_t,
+            ro: true,
+            private: true,
+        };
+        write_frame(&mut io, &ControlFrame::new(OP_ID, BridgeCase::Positive, vr)).unwrap();
+        let go = read_frame(&mut io).unwrap();
         assert!(matches!(
             go.payload,
             ControlPayload::Proceed {
                 host_unchanged: true
             }
         ));
+        let res = ControlPayload::Result {
+            disposition: "positive_missing_database_url_file".into(),
+            exit_code: 1,
+            pid,
+            ticks,
+        };
         write_frame(
-            &mut c,
-            &ControlFrame::new(
-                OP_ID,
-                BridgeCase::Positive,
-                ControlPayload::Result {
-                    disposition: "positive_missing_database_url_file".into(),
-                    exit_code: 1,
-                    pid: 100,
-                    ticks: 555,
-                },
-            ),
+            &mut io,
+            &ControlFrame::new(OP_ID, BridgeCase::Positive, res),
         )
         .unwrap();
-        let _ = c.shutdown(Shutdown::Write);
+        let _ = cs.shutdown(Shutdown::Write);
+        // Simulate kernel clearing child's /proc/<pid> after exit.
+        let _ = fs::remove_dir_all(&pdir_t);
     });
-    let mut checked = false;
-    let ev = drive_parent_handshake(&mut p, &run, &exp_sha, 1036, |ns| {
-        assert_eq!(ns, CHILD_NS);
-        checked = true;
-        Ok(())
-    })
-    .unwrap();
-    child_t.join().unwrap();
-    assert!(checked);
-    assert_eq!(ev.child_mnt_ns.as_deref(), Some(CHILD_NS));
-    assert!(ev.isolated_private_ro_verified);
 
-    // 2. Concurrent host-check failure aborts BEFORE sending PROCEED.
-    let (mut p2, mut c2) = UnixStream::pair().unwrap();
-    let exp2 = exp_sha.clone();
-    let t2 = thread::spawn(move || {
-        let _ = read_frame(&mut c2).unwrap();
-        write_frame(
-            &mut c2,
-            &ControlFrame::new(
-                OP_ID,
-                BridgeCase::Positive,
-                ControlPayload::ViewReady {
-                    child_ns: CHILD_NS.into(),
-                    manifest_sha: exp2,
-                    ro: true,
-                    private: true,
-                },
-            ),
-        )
-        .unwrap();
-        assert!(read_frame(&mut c2).is_err(), "parent must not send PROCEED");
+    let win =
+        CommandWindow::from_durations(Duration::from_secs(3), Duration::from_millis(500)).unwrap();
+    let ev = drive_spawned_context(
+        &mut child,
+        ps,
+        &fx.env,
+        &snap,
+        &sample_run(&fx.parent_ns),
+        &exp_sha,
+        1036,
+        win,
+        read_pid_start_ticks,
+    )
+    .expect("happy spawned context");
+    peer.join().unwrap();
+    assert_eq!(ev.child_mnt_ns.as_deref(), Some(child_ns.as_str()));
+    assert!(ev.isolated_private_ro_verified);
+    assert!(matches!(
+        test_kill_process(Pid::from_raw(pid as i32).unwrap()),
+        Err(rustix::io::Errno::SRCH)
+    ));
+}
+
+#[test]
+fn failure_after_namespace_ack_before_view_ready_disposes_only_verified_namespace() {
+    let (fx, child_ns, backing) = prepare_context_fx("ctx_pre_vr");
+    let snap = fx.dummy_snap();
+    let mut child = spawn_sleep_child();
+    let mut unrelated = spawn_sleep_child();
+    let (pid, un_pid) = (child.id(), unrelated.id());
+    let ticks = read_pid_start_ticks(Path::new("/proc"), pid).unwrap();
+    let un_ticks = read_pid_start_ticks(Path::new("/proc"), un_pid).unwrap();
+    write_proc_pid(&fx.env.proc_root, pid, &child_ns, &backing, ticks);
+    // Unrelated child is in parent namespace — MUST stay untouched.
+    let p_backing = fx.env.proc_root.join("self/ns").join(&fx.parent_ns);
+    write_proc_pid(
+        &fx.env.proc_root,
+        un_pid,
+        &fx.parent_ns,
+        &p_backing,
+        un_ticks,
+    );
+    // Persistent unresolved entry in verified child namespace proves disposal runs after ACK!
+    write_proc_pid(&fx.env.proc_root, 999_999_999, &child_ns, &backing, 888);
+
+    let (ps, mut cs) = UnixStream::pair().unwrap();
+    let cns_t = child_ns.clone();
+    let peer = thread::spawn(move || {
+        let mut io = DeadlineSocket::new(&mut cs, Instant::now() + Duration::from_secs(2));
+        let _ = read_frame(&mut io).unwrap();
+        let nr = ControlPayload::NamespaceReady { child_ns: cns_t };
+        write_frame(&mut io, &ControlFrame::new(OP_ID, BridgeCase::Positive, nr)).unwrap();
+        let ack = read_frame(&mut io).unwrap();
+        assert!(matches!(ack.payload, ControlPayload::NamespaceAck { .. }));
+        // Fail before VIEW_READY by closing socket without reply.
+        drop(cs);
     });
-    let err = drive_parent_handshake(&mut p2, &run, &exp_sha, 1036, |_| {
-        Err(DeployError::unknown("host_drift"))
-    })
+
+    let win =
+        CommandWindow::from_durations(Duration::from_secs(2), Duration::from_millis(80)).unwrap();
+    let err = drive_spawned_context(
+        &mut child,
+        ps,
+        &fx.env,
+        &snap,
+        &sample_run(&fx.parent_ns),
+        &"f".repeat(64),
+        1036,
+        win,
+        read_pid_start_ticks,
+    )
     .unwrap_err();
-    drop(p2);
-    t2.join().unwrap();
+    peer.join().unwrap();
     assert_eq!(
         (err.status, err.reason.as_str()),
-        (DeployStatus::Unknown, "host_drift")
-    );
-
-    // 3. Same namespace or ro=false or trailing frame rejected.
-    let (mut p3, mut c3) = UnixStream::pair().unwrap();
-    let exp3 = exp_sha.clone();
-    let t3 = thread::spawn(move || {
-        let _ = read_frame(&mut c3).unwrap();
-        write_frame(
-            &mut c3,
-            &ControlFrame::new(
-                OP_ID,
-                BridgeCase::Positive,
-                ControlPayload::ViewReady {
-                    child_ns: PARENT_NS.into(),
-                    manifest_sha: exp3,
-                    ro: true,
-                    private: true,
-                },
-            ),
-        )
-        .unwrap();
-    });
-    assert_eq!(
-        drive_parent_handshake(&mut p3, &run, &exp_sha, 1036, |_| Ok(()))
-            .unwrap_err()
-            .reason,
-        "control_view_ready_invalid"
-    );
-    t3.join().unwrap();
-
-    // 4. Peer credential verification.
-    let ppid = Pid::from_raw(777);
-    let ok_cred = UCred {
-        pid: ppid.unwrap(),
-        uid: Uid::from_raw(0),
-        gid: Gid::from_raw(0),
-    };
-    assert!(verify_peer_credentials(ok_cred, ppid).is_ok());
-    let non_root = UCred {
-        pid: ppid.unwrap(),
-        uid: Uid::from_raw(1000),
-        gid: Gid::from_raw(1000),
-    };
-    assert!(verify_peer_credentials(non_root, ppid).is_err());
-    assert!(verify_peer_credentials(ok_cred, Pid::from_raw(778)).is_err());
-}
-
-#[test]
-fn mountinfo_and_proc_stat_parsers_fail_closed() {
-    let priv_mi = "29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
-                   99 29 8:1 /srv/cand /etc/duskweave/m1/deployment.json ro,nosuid - ext4 /dev/sda1 rw\n";
-    assert!(verify_all_private_propagation(priv_mi).is_ok());
-    assert!(verify_readonly_private_bind(priv_mi, "/etc/duskweave/m1/deployment.json").is_ok());
-    assert!(verify_no_mount_at_target(priv_mi, "/etc/duskweave/m1/deployment.json").is_err());
-    assert!(
-        verify_no_mount_at_target(
-            "29 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
-            "/etc/duskweave/m1/deployment.json"
-        )
-        .is_ok()
-    );
-
-    let shared_mi = "29 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
-    assert_eq!(
-        verify_all_private_propagation(shared_mi)
-            .unwrap_err()
-            .reason,
-        "mount_propagation_not_private"
-    );
-    let rw_bind = "29 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
-                   99 29 8:1 /srv/cand /etc/duskweave/m1/deployment.json rw - ext4 /dev/sda1 rw\n";
-    assert_eq!(
-        verify_readonly_private_bind(rw_bind, "/etc/duskweave/m1/deployment.json")
-            .unwrap_err()
-            .reason,
-        "bind_mount_not_readonly_private"
-    );
-
-    assert!(validate_mnt_ns_id(CHILD_NS).is_ok());
-    assert!(validate_mnt_ns_id("mnt:[abc]").is_err());
-    assert!(validate_mnt_ns_id(&format!("mnt:[{}]", "1".repeat(80))).is_err());
-
-    let stat = "123 (dw ) worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 19";
-    assert_eq!(parse_proc_stat_start_ticks(stat).unwrap(), 987_654);
-    assert!(parse_proc_stat_start_ticks("123 (short) S 1 2").is_err());
-}
-
-#[test]
-fn pid_ns_match_and_disposal_never_mask_unreadable_or_malformed_start_ticks() {
-    let proc_dir = mk_tmp("proc_fail");
-
-    // 1. Live matching namespace + valid stat.
-    let p1 = proc_dir.join("111");
-    fs::create_dir_all(p1.join("ns")).unwrap();
-    symlink(CHILD_NS, p1.join("ns/mnt")).unwrap();
-    fs::write(
-        p1.join("stat"),
-        "111 (core) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 19\n",
-    )
-    .unwrap();
-    assert_eq!(
-        pid_ns_match(&proc_dir, 111, CHILD_NS).unwrap(),
-        Some((111, 424_242))
-    );
-    assert_eq!(
-        find_pids_in_mnt_ns(&proc_dir, CHILD_NS, Some(111)).unwrap(),
-        vec![]
-    );
-    assert_eq!(
-        find_pids_in_mnt_ns(&proc_dir, CHILD_NS, None).unwrap(),
-        vec![(111, 424_242)]
-    );
-
-    // 2. Positively vanished PID dir -> Ok(None).
-    assert_eq!(pid_ns_match(&proc_dir, 999_999, CHILD_NS).unwrap(), None);
-
-    // 3. Matching namespace + malformed stat -> UNKNOWN (never Ok(None)!).
-    let p2 = proc_dir.join("222");
-    fs::create_dir_all(p2.join("ns")).unwrap();
-    symlink(CHILD_NS, p2.join("ns/mnt")).unwrap();
-    fs::write(p2.join("stat"), "222 (bad) S truncated").unwrap();
-    let bad_err = pid_ns_match(&proc_dir, 222, CHILD_NS).unwrap_err();
-    assert_eq!(bad_err.status, DeployStatus::Unknown);
-
-    // 4. Matching namespace + missing stat while pid dir exists -> UNKNOWN (never Ok(None)!).
-    let p3 = proc_dir.join("333");
-    fs::create_dir_all(p3.join("ns")).unwrap();
-    symlink(CHILD_NS, p3.join("ns/mnt")).unwrap();
-    let miss_err = pid_ns_match(&proc_dir, 333, CHILD_NS).unwrap_err();
-    assert_eq!(miss_err.status, DeployStatus::Unknown);
-
-    // 5. Disposal reinspection error propagates UNKNOWN.
-    let disp_err = dispose_namespace_processes(
-        &proc_dir,
-        CHILD_NS,
-        Some(111),
-        Instant::now() + Duration::from_millis(80),
-    )
-    .unwrap_err();
-    assert_eq!(disp_err.status, DeployStatus::Unknown);
-
-    // 6. Persistent fake ns entry (non-existent PID 999999999 -> ESRCH) expires as unresolved UNKNOWN.
-    let proc2 = mk_tmp("proc_unres");
-    let p4 = proc2.join("999999999");
-    fs::create_dir_all(p4.join("ns")).unwrap();
-    symlink(CHILD_NS, p4.join("ns/mnt")).unwrap();
-    fs::write(
-        p4.join("stat"),
-        "999999999 (stub) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19\n",
-    )
-    .unwrap();
-    let unres = dispose_namespace_processes(
-        &proc2,
-        CHILD_NS,
-        None,
-        Instant::now() + Duration::from_millis(40),
-    )
-    .unwrap_err();
-    assert_eq!(
-        (unres.status, unres.reason.as_str()),
         (
             DeployStatus::Unknown,
             "context_namespace_disposal_unresolved"
         )
     );
-
-    let _ = fs::remove_dir_all(&proc_dir);
-    let _ = fs::remove_dir_all(&proc2);
-}
-
-fn dummy_snap() -> HostSnapshot {
-    HostSnapshot {
-        boot_id: Uuid::new_v4(),
-        parent_mnt_ns: PARENT_NS.into(),
-        active_manifest: HostFileIdentity {
-            sha256: "d".repeat(64),
-            meta: (1, 2, 3, 0o400, 0, 0, 1),
-        },
-        preparation_hashes: BTreeMap::new(),
-        installed_hashes: BTreeMap::new(),
-        descriptor_sha256: "e".repeat(64),
-    }
-}
-
-fn spawn_sh(script: &str, stdin: Stdio) -> std::process::Child {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", script])
-        .process_group(0)
-        .stdin(stdin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn().expect("spawn sh")
+    // Owned child reaped; unrelated child in parent namespace still alive!
+    assert!(matches!(
+        test_kill_process(Pid::from_raw(pid as i32).unwrap()),
+        Err(rustix::io::Errno::SRCH)
+    ));
+    assert!(test_kill_process(Pid::from_raw(un_pid as i32).unwrap()).is_ok());
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
 }
 
 #[test]
-fn spawn_followed_by_start_ticks_inspection_error_still_reaps_child() {
-    let mut child = spawn_sh("sleep 30", Stdio::null());
+fn ack_write_failure_retains_namespace_custody_and_unverified_frame_never_sweeps() {
+    // 1. Peer closes right after NAMESPACE_READY so writing ACK fails; custody MUST still sweep.
+    let (fx, child_ns, backing) = prepare_context_fx("ctx_ack_fail");
+    let mut child = spawn_sleep_child();
+    let pid = child.id();
+    let ticks = read_pid_start_ticks(Path::new("/proc"), pid).unwrap();
+    write_proc_pid(&fx.env.proc_root, pid, &child_ns, &backing, ticks);
+    write_proc_pid(&fx.env.proc_root, 999_999_998, &child_ns, &backing, 888);
+
+    let (ps, mut cs) = UnixStream::pair().unwrap();
+    let cns_t = child_ns.clone();
+    let peer = thread::spawn(move || {
+        let mut io = DeadlineSocket::new(&mut cs, Instant::now() + Duration::from_secs(2));
+        let _ = read_frame(&mut io).unwrap();
+        let nr = ControlPayload::NamespaceReady { child_ns: cns_t };
+        write_frame(&mut io, &ControlFrame::new(OP_ID, BridgeCase::Positive, nr)).unwrap();
+        drop(cs);
+    });
+    let win =
+        CommandWindow::from_durations(Duration::from_secs(2), Duration::from_millis(80)).unwrap();
+    let err = drive_spawned_context(
+        &mut child,
+        ps,
+        &fx.env,
+        &fx.dummy_snap(),
+        &sample_run(&fx.parent_ns),
+        &"f".repeat(64),
+        1036,
+        win,
+        read_pid_start_ticks,
+    )
+    .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.reason, "context_namespace_disposal_unresolved");
+
+    // 2. Forged unverified NAMESPACE_READY fails pin check and does NOT sweep forged namespace.
+    let (fx2, real_ns, backing2) = prepare_context_fx("ctx_forged");
+    let mut child2 = spawn_sleep_child();
+    let pid2 = child2.id();
+    let ticks2 = read_pid_start_ticks(Path::new("/proc"), pid2).unwrap();
+    write_proc_pid(&fx2.env.proc_root, pid2, &real_ns, &backing2, ticks2);
+    let (forged_ns, f_backing) = create_ns_link(&fx2.root.join("forged_ns"));
+    write_proc_pid(&fx2.env.proc_root, 999_999_997, &forged_ns, &f_backing, 777);
+
+    let (ps2, mut cs2) = UnixStream::pair().unwrap();
+    let peer2 = thread::spawn(move || {
+        let mut io = DeadlineSocket::new(&mut cs2, Instant::now() + Duration::from_secs(2));
+        let _ = read_frame(&mut io).unwrap();
+        let nr = ControlPayload::NamespaceReady {
+            child_ns: forged_ns,
+        };
+        write_frame(&mut io, &ControlFrame::new(OP_ID, BridgeCase::Positive, nr)).unwrap();
+    });
+    let win2 =
+        CommandWindow::from_durations(Duration::from_secs(2), Duration::from_millis(200)).unwrap();
+    let err2 = drive_spawned_context(
+        &mut child2,
+        ps2,
+        &fx2.env,
+        &fx2.dummy_snap(),
+        &sample_run(&fx2.parent_ns),
+        &"f".repeat(64),
+        1036,
+        win2,
+        read_pid_start_ticks,
+    )
+    .unwrap_err();
+    peer2.join().unwrap();
+    assert_eq!(
+        (err2.status, err2.reason.as_str()),
+        (DeployStatus::Unknown, "child_mnt_ns_custody_mismatch")
+    );
+}
+
+#[test]
+fn start_ticks_error_and_early_eof_after_consuming_run_reap_child_cleanly() {
+    let mut child = spawn_sleep_child();
     let pid = Pid::from_raw(child.id() as i32).unwrap();
     let (ps, _cs) = UnixStream::pair().unwrap();
     let win =
@@ -454,45 +297,78 @@ fn spawn_followed_by_start_ticks_inspection_error_still_reaps_child() {
         &mut child,
         ps,
         &DeployEnv::production(),
-        &dummy_snap(),
-        &sample_run(BridgeCase::Positive),
+        &BridgeFixture::create("ctx_tick_err", 1000, 9_999_999_999_000).dummy_snap(),
+        &sample_run("mnt:[4026531841]"),
         &"f".repeat(64),
         1036,
         win,
         |_, _| Err(DeployError::unknown("injected_start_ticks_error")),
     )
     .unwrap_err();
-    assert_eq!(
-        (err.status, err.reason.as_str()),
-        (DeployStatus::Unknown, "injected_start_ticks_error")
-    );
+    assert_eq!(err.reason, "injected_start_ticks_error");
     assert!(matches!(
         test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    ));
+
+    // 4817693202: exercise production Command/socket ownership path; child consumes complete RUN before EOF.
+    let run = sample_run("mnt:[4026531841]");
+    let run_len = encode_frame(&run).unwrap().len();
+    let (ps2, cs2) = UnixStream::pair().unwrap();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", &format!("head -c {run_len} >/dev/null; exit 0")]);
+    let mut child2 = spawn_command_with_socket(cmd, cs2, "spawn_eof_test").unwrap();
+    let pid2 = Pid::from_raw(child2.id() as i32).unwrap();
+    let t0 = Instant::now();
+    let win2 =
+        CommandWindow::from_durations(Duration::from_secs(5), Duration::from_millis(500)).unwrap();
+    let err2 = drive_spawned_context(
+        &mut child2,
+        ps2,
+        &DeployEnv::production(),
+        &BridgeFixture::create("ctx_eof", 1000, 9_999_999_999_000).dummy_snap(),
+        &run,
+        &"f".repeat(64),
+        1036,
+        win2,
+        |_, _| Ok(42),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err2.status, err2.reason.as_str()),
+        (DeployStatus::Unknown, "control_channel_read_failed")
+    );
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(matches!(
+        test_kill_process(pid2),
         Err(rustix::io::Errno::SRCH)
     ));
 }
 
 #[test]
-fn early_child_exit_reports_eof_fast_without_waiting_socket_timeout() {
-    let (ps, cs) = UnixStream::pair().unwrap();
-    ps.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    ps.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut child = spawn_sh("exit 1", Stdio::from(std::os::fd::OwnedFd::from(cs)));
-    let t0 = Instant::now();
-    let win =
-        CommandWindow::from_durations(Duration::from_secs(5), Duration::from_millis(500)).unwrap();
-    let err = drive_spawned_context(
-        &mut child,
-        ps,
-        &DeployEnv::production(),
-        &dummy_snap(),
-        &sample_run(BridgeCase::Positive),
-        &"f".repeat(64),
-        1036,
-        win,
-        |_, _| Ok(42),
-    )
-    .unwrap_err();
-    assert_eq!(err.status, DeployStatus::Unknown);
-    assert!(t0.elapsed() < Duration::from_secs(2));
+fn run_private_context_enforces_budget_and_handles_unprivileged_unshare_refusal() {
+    let now = system_now_ms().unwrap();
+    let fx = BridgeFixture::create("ctx_priv", now - 10_000, now + 60_000);
+    let snap = fx.dummy_snap();
+    let run = sample_run(&fx.parent_ns);
+
+    let expired = OperationBudget::with_caps(
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+    );
+    let e_exp =
+        run_private_context(&fx.env, &snap, &run, &"f".repeat(64), 1036, expired).unwrap_err();
+    assert_eq!(e_exp.reason, "operation_deadline_exceeded");
+
+    if geteuid().as_raw() != 0 {
+        let budget = OperationBudget::with_caps(
+            Duration::from_secs(3),
+            Duration::from_secs(2),
+            Duration::from_millis(400),
+        );
+        let err =
+            run_private_context(&fx.env, &snap, &run, &"f".repeat(64), 1036, budget).unwrap_err();
+        assert_eq!(err.status, DeployStatus::Unknown);
+    }
 }

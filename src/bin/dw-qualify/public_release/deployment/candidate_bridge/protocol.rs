@@ -1,11 +1,13 @@
-//! Closed case/frame schema, size-bounded codec, correlation, and four-phase handshake transitions.
+//! Closed case/frame schema, size-bounded codec, correlation, and absolute-deadline handshake.
 
 use super::super::super::descriptor::is_hex_lower;
 use super::super::input::{DRes, DeployError as E};
 use super::evidence::{BridgePins, ProbeCaseEvidence};
 use super::namespace::validate_mnt_ns_id;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(super) const BRIDGE_CONTROL_VERSION: &str = "dw_candidate_bridge_ctrl_v1";
@@ -40,6 +42,12 @@ pub(super) enum ControlPayload {
         bridge_pins: BridgePins,
         parent_ns: String,
     },
+    NamespaceReady {
+        child_ns: String,
+    },
+    NamespaceAck {
+        child_ns: String,
+    },
     ViewReady {
         child_ns: String,
         manifest_sha: String,
@@ -73,6 +81,119 @@ impl ControlFrame {
     }
 }
 
+pub(super) struct DeadlineSocket<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+fn classify_sock_err(err: &std::io::Error, tag: &str) -> DRes<bool> {
+    match err.kind() {
+        ErrorKind::Interrupted => Ok(true),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => Err(E::unknown("control_channel_timeout")),
+        _ => Err(E::unknown(tag)),
+    }
+}
+
+impl<'a> DeadlineSocket<'a> {
+    pub(super) fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
+    }
+
+    pub(super) fn check_deadline(&self) -> DRes<Duration> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(E::unknown("control_channel_timeout"));
+        }
+        Ok(rem)
+    }
+
+    fn set_rd_to(&self) -> DRes<()> {
+        let rem = self.check_deadline()?;
+        self.stream
+            .set_read_timeout(Some(rem))
+            .map_err(|_| E::unknown("control_socket_timeout_failed"))
+    }
+
+    fn set_wr_to(&self) -> DRes<()> {
+        let rem = self.check_deadline()?;
+        self.stream
+            .set_write_timeout(Some(rem))
+            .map_err(|_| E::unknown("control_socket_timeout_failed"))
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> DRes<usize> {
+        self.set_rd_to()?;
+        match self.stream.read(buf) {
+            Ok(0) => Err(E::unknown("control_channel_read_failed")),
+            Ok(n) => Ok(n),
+            Err(e) => {
+                classify_sock_err(&e, "control_channel_read_failed")?;
+                Ok(0)
+            }
+        }
+    }
+
+    fn read_exact_bounded(&mut self, buf: &mut [u8]) -> DRes<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            off += self.read_chunk(&mut buf[off..])?;
+        }
+        self.check_deadline()?;
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, buf: &[u8]) -> DRes<usize> {
+        self.set_wr_to()?;
+        match self.stream.write(buf) {
+            Ok(0) => Err(E::unknown("control_channel_write_failed")),
+            Ok(n) => Ok(n),
+            Err(e) => {
+                classify_sock_err(&e, "control_channel_write_failed")?;
+                Ok(0)
+            }
+        }
+    }
+
+    fn flush_bounded(&mut self) -> DRes<()> {
+        loop {
+            self.set_wr_to()?;
+            match self.stream.flush() {
+                Ok(()) => {
+                    self.check_deadline()?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    classify_sock_err(&e, "control_channel_write_failed")?;
+                }
+            }
+        }
+    }
+
+    fn write_all_bounded(&mut self, buf: &[u8]) -> DRes<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            off += self.write_chunk(&buf[off..])?;
+        }
+        self.flush_bounded()
+    }
+
+    pub(super) fn expect_eof(&mut self) -> DRes<()> {
+        loop {
+            self.set_rd_to()?;
+            match self.stream.read(&mut [0u8; 1]) {
+                Ok(0) => {
+                    self.check_deadline()?;
+                    return Ok(());
+                }
+                Ok(_) => return Err(E::refused("control_channel_extra_frame")),
+                Err(e) => {
+                    classify_sock_err(&e, "control_channel_eof_read_failed")?;
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn encode_frame(f: &ControlFrame) -> DRes<Vec<u8>> {
     let b = serde_json::to_vec(f).map_err(|_| E::unknown("control_frame_serialize_failed"))?;
     let bad = b.is_empty() || b.len() > MAX_CONTROL_FRAME_BYTES || std::str::from_utf8(&b).is_err();
@@ -85,34 +206,22 @@ pub(super) fn encode_frame(f: &ControlFrame) -> DRes<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn write_frame<W: Write>(io: &mut W, f: &ControlFrame) -> DRes<()> {
+pub(super) fn write_frame(io: &mut DeadlineSocket<'_>, f: &ControlFrame) -> DRes<()> {
     let b = encode_frame(f)?;
-    io.write_all(&b)
-        .and_then(|()| io.flush())
-        .map_err(|_| E::unknown("control_channel_write_failed"))
+    io.write_all_bounded(&b)
 }
 
-pub(super) fn read_frame<R: Read>(io: &mut R) -> DRes<ControlFrame> {
+pub(super) fn read_frame(io: &mut DeadlineSocket<'_>) -> DRes<ControlFrame> {
     let mut hdr = [0u8; 4];
-    io.read_exact(&mut hdr)
-        .map_err(|_| E::unknown("control_channel_read_failed"))?;
+    io.read_exact_bounded(&mut hdr)?;
     let len = u32::from_be_bytes(hdr) as usize;
     if !(1..=MAX_CONTROL_FRAME_BYTES).contains(&len) {
         return Err(E::refused("control_frame_length_invalid"));
     }
     let mut body = vec![0u8; len];
-    io.read_exact(&mut body)
-        .map_err(|_| E::unknown("control_channel_read_failed"))?;
+    io.read_exact_bounded(&mut body)?;
     let s = std::str::from_utf8(&body).map_err(|_| E::refused("control_frame_non_utf8"))?;
     serde_json::from_str(s).map_err(|_| E::refused("control_frame_malformed"))
-}
-
-pub(super) fn expect_channel_eof<R: Read>(io: &mut R) -> DRes<()> {
-    match io.read(&mut [0u8; 1]) {
-        Ok(0) => Ok(()),
-        Ok(_) => Err(E::refused("control_channel_extra_frame")),
-        Err(_) => Err(E::unknown("control_channel_eof_read_failed")),
-    }
 }
 
 pub(super) fn validate_child_run(f: ControlFrame) -> DRes<(String, BridgeCase, String, String)> {
@@ -149,13 +258,38 @@ pub(super) fn validate_child_run(f: ControlFrame) -> DRes<(String, BridgeCase, S
     ))
 }
 
-fn await_view_ready<T: Read + Write>(
-    io: &mut T,
+fn await_namespace_ready(
+    io: &mut DeadlineSocket<'_>,
     run: &ControlFrame,
     parent_ns: &str,
-    exp_sha: &str,
-) -> DRes<(String, String)> {
+) -> DRes<String> {
     write_frame(io, run)?;
+    let nr = read_frame(io)?;
+    let hdr_ok = nr.ok_for(&run.operation_id, run.case);
+    let ControlPayload::NamespaceReady { child_ns } = nr.payload else {
+        return Err(E::refused("control_namespace_ready_invalid"));
+    };
+    validate_mnt_ns_id(&child_ns)?;
+    let ok = [hdr_ok, child_ns != parent_ns].into_iter().all(|v| v);
+    ok.then_some(child_ns)
+        .ok_or_else(|| E::refused("control_namespace_ready_invalid"))
+}
+
+fn send_ack_and_await_view_ready(
+    io: &mut DeadlineSocket<'_>,
+    run: &ControlFrame,
+    ack_ns: &str,
+    exp_sha: &str,
+) -> DRes<String> {
+    io.check_deadline()?;
+    let ack = ControlFrame::new(
+        &run.operation_id,
+        run.case,
+        ControlPayload::NamespaceAck {
+            child_ns: ack_ns.to_owned(),
+        },
+    );
+    write_frame(io, &ack)?;
     let vr = read_frame(io)?;
     let vr_hdr = vr.ok_for(&run.operation_id, run.case);
     let ControlPayload::ViewReady {
@@ -167,21 +301,20 @@ fn await_view_ready<T: Read + Write>(
     else {
         return Err(E::refused("control_view_ready_invalid"));
     };
-    validate_mnt_ns_id(&child_ns)?;
-    let vr_ok = [vr_hdr, child_ns != parent_ns, manifest_sha == exp_sha]
+    let vr_ok = [vr_hdr, child_ns == ack_ns, manifest_sha == exp_sha]
         .into_iter()
         .all(|v| v);
-    if !vr_ok {
-        return Err(E::refused("control_view_ready_invalid"));
-    }
-    Ok((child_ns, manifest_sha))
+    vr_ok
+        .then_some(manifest_sha)
+        .ok_or_else(|| E::refused("control_view_ready_invalid"))
 }
 
-fn send_proceed_and_await_result<T: Read + Write>(
-    io: &mut T,
+fn send_proceed_and_await_result(
+    io: &mut DeadlineSocket<'_>,
     op: &str,
     case: BridgeCase,
 ) -> DRes<(String, i32)> {
+    io.check_deadline()?;
     let go = ControlFrame::new(
         op,
         case,
@@ -203,22 +336,25 @@ fn send_proceed_and_await_result<T: Read + Write>(
     if !res_hdr {
         return Err(E::refused("control_result_correlation_mismatch"));
     }
-    expect_channel_eof(io)?;
+    io.expect_eof()?;
     Ok((disposition, exit_code))
 }
 
-pub(super) fn drive_parent_handshake<T: Read + Write, F: FnMut(&str) -> DRes<()>>(
-    io: &mut T,
+pub(super) fn drive_parent_handshake(
+    io: &mut DeadlineSocket<'_>,
     run: &ControlFrame,
     exp_sha: &str,
     req_bytes: usize,
-    mut verify_host: F,
+    mut on_ns_ready: impl FnMut(&str) -> DRes<()>,
+    mut on_view_ready: impl FnMut(&str) -> DRes<()>,
 ) -> DRes<ProbeCaseEvidence> {
     let ControlPayload::Run { parent_ns, .. } = &run.payload else {
         return Err(E::refused("control_run_frame_expected"));
     };
-    let (child_ns, manifest_sha) = await_view_ready(io, run, parent_ns, exp_sha)?;
-    verify_host(&child_ns)?;
+    let child_ns = await_namespace_ready(io, run, parent_ns)?;
+    on_ns_ready(&child_ns)?;
+    let manifest_sha = send_ack_and_await_view_ready(io, run, &child_ns, exp_sha)?;
+    on_view_ready(&child_ns)?;
     let (disposition, exit_code) = send_proceed_and_await_result(io, &run.operation_id, run.case)?;
     Ok(ProbeCaseEvidence {
         disposition,
@@ -229,3 +365,7 @@ pub(super) fn drive_parent_handshake<T: Read + Write, F: FnMut(&str) -> DRes<()>
         isolated_private_ro_verified: true,
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/dw_qualify/candidate_bridge/protocol.rs"]
+mod tests;

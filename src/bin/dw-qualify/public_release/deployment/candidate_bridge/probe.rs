@@ -4,8 +4,10 @@ use super::super::super::descriptor::{is_hex_lower, sha256_hex};
 use super::super::binding::QualificationManifest;
 use super::super::host::CoreAccount;
 use super::super::input::{DRes, DeployError as E, MAX_MANIFEST_BYTES, new_random_uuid_v4};
-use super::super::process::{OperationBudget, run_command_window};
-use super::super::process_io::SubprocessOut;
+use super::super::process::run_command_window;
+use super::super::process_io::{CommandWindow, SubprocessOut};
+use super::custody::HostSnapshot;
+use super::evidence::ProbeCaseEvidence;
 use duskweave::m1_context_input::{Candidate, ContextRequest, Priority};
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
 use duskweave::m1_inference_budget::ReservationRequest;
@@ -220,7 +222,7 @@ pub(super) fn run_core_probe(
     core: &CoreAccount,
     req_path: &Path,
     stop_dsn: &Path,
-    b: OperationBudget,
+    win: CommandWindow,
 ) -> DRes<SubprocessOut> {
     let (uid, gid) = (core.uid.to_string(), core.gid.to_string());
     let mut cmd = Command::new(SETPRIV_BIN);
@@ -236,7 +238,7 @@ pub(super) fn run_core_probe(
         .args(["m1-run", "--input"])
         .arg(req_path)
         .args(["--timing-profile", PRO_V2_TIMING_PROFILE]);
-    run_command_window(cmd, Stdio::null(), b.command_window()?, "core_probe")
+    run_command_window(cmd, Stdio::null(), win, "core_probe")
 }
 
 pub(super) fn classify_negative_exit(out: &SubprocessOut) -> DRes<String> {
@@ -249,4 +251,19 @@ pub(super) fn classify_negative_exit(out: &SubprocessOut) -> DRes<String> {
         .find(|c| out.stdout == format!("error={c}\n").as_bytes())
         .map(|c| format!("negative_refused:{c}"))
         .ok_or_else(|| E::incomplete("negative_probe_unrecognized_refusal"))
+}
+
+pub(super) fn finish_host_probe(
+    out: SubprocessOut,
+    s: &HostSnapshot,
+    rb: usize,
+) -> DRes<ProbeCaseEvidence> {
+    Ok(ProbeCaseEvidence {
+        disposition: classify_negative_exit(&out)?,
+        exit_code: out.code.unwrap_or(-1),
+        child_mnt_ns: None,
+        viewed_manifest_sha256: s.active_manifest.sha256.clone(),
+        request_bytes: rb,
+        isolated_private_ro_verified: false,
+    })
 }

@@ -1,17 +1,58 @@
-//! Mountinfo private/readonly checks, mount-namespace identity, PID start identity, and disposal.
+//! Mountinfo checks, pinned mount-namespace custody, PID start identity, and pidfd disposal.
 
 use super::super::host::{MAX_PROC_HOST_BYTES, read_bounded_utf8_with_limit};
 use super::super::input::{DRes, DeployError as E};
+use rustix::fd::OwnedFd;
 use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat2};
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process};
-use std::fs::{self, File};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use std::fs::{self, DirEntry, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_MNT_NS_BYTES: usize = 64;
 const POLL_STEP: Duration = Duration::from_millis(10);
+
+pub(super) struct PinnedNamespace {
+    ns_id: String,
+    _fd: OwnedFd,
+}
+
+impl PinnedNamespace {
+    pub(super) fn ns_id(&self) -> &str {
+        &self.ns_id
+    }
+}
+
+pub(super) trait PidSignaler {
+    type Handle;
+    fn open_handle(&mut self, pid: u32) -> DRes<Option<Self::Handle>>;
+    fn send_kill(&mut self, handle: &Self::Handle) -> DRes<()>;
+}
+
+struct OsPidfdSignaler;
+
+impl PidSignaler for OsPidfdSignaler {
+    type Handle = OwnedFd;
+
+    fn open_handle(&mut self, pid: u32) -> DRes<Option<OwnedFd>> {
+        let raw = i32::try_from(pid).map_err(|_| E::unknown("context_pid_out_of_range"))?;
+        let p = Pid::from_raw(raw).ok_or_else(|| E::unknown("context_pid_invalid"))?;
+        match pidfd_open(p, PidfdFlags::empty()) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::SRCH) => Ok(None),
+            Err(_) => Err(E::unknown("context_pidfd_open_failed")),
+        }
+    }
+
+    fn send_kill(&mut self, handle: &OwnedFd) -> DRes<()> {
+        match pidfd_send_signal(handle, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => Ok(()),
+            Err(_) => Err(E::unknown("context_pidfd_signal_failed")),
+        }
+    }
+}
 
 fn has_prop(line: &str) -> bool {
     let Some((h, _)) = line.split_once(" - ") else {
@@ -63,6 +104,13 @@ pub(super) fn validate_mnt_ns_id(raw: &str) -> DRes<String> {
         .ok_or_else(|| E::refused("mnt_ns_id_invalid"))
 }
 
+fn parse_mnt_ns_inode(raw: &str) -> DRes<u64> {
+    let valid = validate_mnt_ns_id(raw)?;
+    valid[5..valid.len() - 1]
+        .parse::<u64>()
+        .map_err(|_| E::refused("mnt_ns_id_invalid"))
+}
+
 pub(super) fn read_mnt_ns_id(proc_root: &Path, pid: Option<u32>) -> DRes<String> {
     let sub = pid.map_or_else(|| "self/ns/mnt".into(), |p| format!("{p}/ns/mnt"));
     let link =
@@ -83,6 +131,63 @@ pub(super) fn read_pid_start_ticks(proc_root: &Path, pid: u32) -> DRes<u64> {
     let raw = read_bounded_utf8_with_limit(&p, "proc_stat", MAX_PROC_HOST_BYTES)
         .map_err(|_| E::unknown("proc_stat_read_failed"))?;
     parse_proc_stat_start_ticks(&raw)
+}
+
+fn open_ns_fd_and_stat(path: &Path, tag: &str) -> DRes<(OwnedFd, u64, u64)> {
+    // Follow the kernel /proc/<pid>/ns/mnt magic link to pin the exact mount namespace.
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let fd = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::empty())
+        .map_err(|_| E::unknown(format!("{tag}_open_failed")))?;
+    let st = fstat(&fd).map_err(|_| E::unknown(format!("{tag}_stat_failed")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(E::unknown(format!("{tag}_not_regular")));
+    }
+    Ok((fd, st.st_dev as u64, st.st_ino as u64))
+}
+
+fn verify_child_proc_identity(proc_root: &Path, pid: u32, ticks: u64, ns: &str) -> DRes<()> {
+    let ok = read_pid_start_ticks(proc_root, pid)? == ticks
+        && read_mnt_ns_id(proc_root, Some(pid))? == ns;
+    ok.then_some(())
+        .ok_or_else(|| E::unknown("child_mnt_ns_custody_mismatch"))
+}
+
+fn open_and_correlate_ns_fds(
+    proc_root: &Path,
+    pid: u32,
+    exp_ino: u64,
+) -> DRes<(OwnedFd, u64, u64)> {
+    let (_, pdev, pino) = open_ns_fd_and_stat(&proc_root.join("self/ns/mnt"), "parent_mnt_ns")?;
+    let cpath = proc_root.join(format!("{pid}/ns/mnt"));
+    let (fd, cdev, cino) = open_ns_fd_and_stat(&cpath, "child_mnt_ns")?;
+    if cino != exp_ino || (cdev, cino) == (pdev, pino) {
+        return Err(E::unknown("child_mnt_ns_custody_mismatch"));
+    }
+    Ok((fd, cdev, cino))
+}
+
+fn check_parent_ns_unchanged(proc_root: &Path, announced_ns: &str, parent_ns: &str) -> DRes<()> {
+    let ok = announced_ns != parent_ns && read_mnt_ns_id(proc_root, None)? == parent_ns;
+    ok.then_some(())
+        .ok_or_else(|| E::unknown("child_mnt_ns_custody_mismatch"))
+}
+
+pub(super) fn pin_child_mnt_ns(
+    proc_root: &Path,
+    pid: u32,
+    ticks: u64,
+    announced_ns: &str,
+    parent_ns: &str,
+) -> DRes<PinnedNamespace> {
+    let exp_ino = parse_mnt_ns_inode(announced_ns)?;
+    check_parent_ns_unchanged(proc_root, announced_ns, parent_ns)?;
+    verify_child_proc_identity(proc_root, pid, ticks, announced_ns)?;
+    let (fd, _, _) = open_and_correlate_ns_fds(proc_root, pid, exp_ino)?;
+    verify_child_proc_identity(proc_root, pid, ticks, announced_ns)?;
+    Ok(PinnedNamespace {
+        ns_id: announced_ns.to_owned(),
+        _fd: fd,
+    })
 }
 
 fn pid_dir_vanished(proc_root: &Path, pid: u32) -> bool {
@@ -163,35 +268,112 @@ pub(super) fn pid_ns_match(proc_root: &Path, pid: u32, ns: &str) -> DRes<Option<
     Ok(read_pid_start_ticks_or_vanished(proc_root, pid)?.map(|t| (pid, t)))
 }
 
+fn check_disposal_deadline(deadline: Instant) -> DRes<()> {
+    if Instant::now() >= deadline {
+        return Err(E::unknown("context_namespace_disposal_unresolved"));
+    }
+    Ok(())
+}
+
+fn inspect_proc_entry(
+    proc_root: &Path,
+    ns: &str,
+    skip: Option<u32>,
+    entry: std::io::Result<DirEntry>,
+    deadline: Instant,
+) -> DRes<Option<(u32, u64)>> {
+    check_disposal_deadline(deadline)?;
+    let ent = entry.map_err(|_| E::unknown("proc_scan_entry_failed"))?;
+    let Some(pid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+        return Ok(None);
+    };
+    if skip == Some(pid) {
+        return Ok(None);
+    }
+    pid_ns_match(proc_root, pid, ns)
+}
+
 pub(super) fn find_pids_in_mnt_ns(
     proc_root: &Path,
     ns: &str,
     skip: Option<u32>,
+    deadline: Instant,
 ) -> DRes<Vec<(u32, u64)>> {
+    check_disposal_deadline(deadline)?;
     let mut out = Vec::new();
     for entry in fs::read_dir(proc_root).map_err(|_| E::unknown("proc_scan_read_failed"))? {
-        let ent = entry.map_err(|_| E::unknown("proc_scan_entry_failed"))?;
-        let Some(pid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if skip != Some(pid)
-            && let Some(item) = pid_ns_match(proc_root, pid, ns)?
-        {
+        if let Some(item) = inspect_proc_entry(proc_root, ns, skip, entry, deadline)? {
             out.push(item);
         }
     }
     Ok(out)
 }
 
-fn kill_verified_ns_pid(proc_root: &Path, ns: &str, pid: u32, ticks: u64) -> DRes<()> {
-    if pid_ns_match(proc_root, pid, ns)? != Some((pid, ticks)) {
+fn verify_and_signal_handle<S: PidSignaler>(
+    proc_root: &Path,
+    ns: &str,
+    target: (u32, u64),
+    handle: &S::Handle,
+    deadline: Instant,
+    signaler: &mut S,
+) -> DRes<()> {
+    check_disposal_deadline(deadline)?;
+    if pid_ns_match(proc_root, target.0, ns)? != Some(target) {
         return Ok(());
     }
-    let raw = i32::try_from(pid).map_err(|_| E::unknown("context_pid_out_of_range"))?;
-    let p = Pid::from_raw(raw).ok_or_else(|| E::unknown("context_pid_invalid"))?;
-    match kill_process(p, Signal::KILL) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(_) => Err(E::unknown("context_pid_kill_failed")),
+    check_disposal_deadline(deadline)?;
+    signaler.send_kill(handle)
+}
+
+fn kill_verified_ns_pid_with<S: PidSignaler>(
+    proc_root: &Path,
+    ns: &str,
+    pid: u32,
+    ticks: u64,
+    deadline: Instant,
+    signaler: &mut S,
+) -> DRes<()> {
+    check_disposal_deadline(deadline)?;
+    let Some(handle) = signaler.open_handle(pid)? else {
+        return Ok(());
+    };
+    verify_and_signal_handle(proc_root, ns, (pid, ticks), &handle, deadline, signaler)
+}
+
+fn sweep_ns_once<S: PidSignaler>(
+    proc_root: &Path,
+    ns: &str,
+    skip: Option<u32>,
+    deadline: Instant,
+    signaler: &mut S,
+) -> DRes<bool> {
+    let pids = find_pids_in_mnt_ns(proc_root, ns, skip, deadline)?;
+    if pids.is_empty() {
+        check_disposal_deadline(deadline)?;
+        return Ok(true);
+    }
+    for (pid, ticks) in pids {
+        kill_verified_ns_pid_with(proc_root, ns, pid, ticks, deadline, signaler)?;
+    }
+    Ok(false)
+}
+
+pub(super) fn dispose_namespace_processes_with<S: PidSignaler>(
+    proc_root: &Path,
+    ns: &str,
+    skip: Option<u32>,
+    deadline: Instant,
+    signaler: &mut S,
+) -> DRes<()> {
+    loop {
+        if sweep_ns_once(proc_root, ns, skip, deadline, signaler)? {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(E::unknown("context_namespace_disposal_unresolved"));
+        }
+        std::thread::sleep(left.min(POLL_STEP));
     }
 }
 
@@ -201,18 +383,9 @@ pub(super) fn dispose_namespace_processes(
     skip: Option<u32>,
     deadline: Instant,
 ) -> DRes<()> {
-    loop {
-        let pids = find_pids_in_mnt_ns(proc_root, ns, skip)?;
-        if pids.is_empty() {
-            return Ok(());
-        }
-        for (pid, ticks) in pids {
-            kill_verified_ns_pid(proc_root, ns, pid, ticks)?;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(E::unknown("context_namespace_disposal_unresolved"));
-        }
-        std::thread::sleep(left.min(POLL_STEP));
-    }
+    dispose_namespace_processes_with(proc_root, ns, skip, deadline, &mut OsPidfdSignaler)
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/dw_qualify/candidate_bridge/namespace.rs"]
+mod tests;

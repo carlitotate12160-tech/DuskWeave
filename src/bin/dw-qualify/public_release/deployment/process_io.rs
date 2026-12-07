@@ -38,7 +38,6 @@ impl CommandWindow {
         self.work_end.saturating_duration_since(Instant::now())
     }
 
-    #[cfg(test)]
     pub(super) fn work_end(self) -> Instant {
         self.work_end
     }

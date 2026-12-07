@@ -1,5 +1,6 @@
 //! Candidate qualification bridge: private unapplied candidate view without host activation.
 
+mod child;
 mod context;
 mod custody;
 mod evidence;
@@ -32,7 +33,7 @@ use evidence::{
     sync_layout_dirs,
 };
 use namespace::read_mnt_ns_id;
-use probe::{BridgePayloads, classify_negative_exit, prepare_payloads, run_core_probe};
+use probe::{BridgePayloads, finish_host_probe, prepare_payloads, run_core_probe};
 use protocol::{BridgeCase, ControlFrame, ControlPayload};
 use rustix::fd::OwnedFd;
 use std::path::PathBuf;
@@ -147,8 +148,8 @@ trait BridgeOps {
 
 struct ProdBridgeOps;
 
-fn poll_host_probe_quiescence(env: &DeployEnv, b: OperationBudget, end: Instant) -> DRes<bool> {
-    let Err(e) = check_quiescence(env, true, b) else {
+fn poll_quiescence_step(check: &mut impl FnMut() -> DRes<()>, end: Instant) -> DRes<bool> {
+    let Err(e) = check() else {
         return Ok(true);
     };
     if e.reason != "active_runtime_processes_present" {
@@ -162,13 +163,12 @@ fn poll_host_probe_quiescence(env: &DeployEnv, b: OperationBudget, end: Instant)
     Ok(false)
 }
 
-fn wait_host_probe_quiescence(env: &DeployEnv, b: OperationBudget) -> DRes<()> {
-    let settle = b
-        .command_window()?
-        .remaining_work()
-        .min(Duration::from_secs(5));
-    let end = Instant::now() + settle;
-    while !poll_host_probe_quiescence(env, b, end)? {}
+fn wait_quiescence_with(b: OperationBudget, mut check: impl FnMut() -> DRes<()>) -> DRes<()> {
+    let end = Instant::now()
+        + b.command_window()?
+            .remaining_work()
+            .min(Duration::from_secs(5));
+    while !poll_quiescence_step(&mut check, end)? {}
     Ok(())
 }
 
@@ -176,7 +176,6 @@ impl BridgeOps for ProdBridgeOps {
     fn verify(&mut self, cx: BridgeCx<'_>, i: &PreparationIntent) -> DRes<()> {
         verify_bridge_identity(&cx.be.source_root, cx.env, &cx.inp.pins, i, cx.b)
     }
-
     fn reconcile(
         &mut self,
         cx: BridgeCx<'_>,
@@ -185,27 +184,20 @@ impl BridgeOps for ProdBridgeOps {
     ) -> DRes<ReconcileSummary> {
         run_orig_reconcile(&cx.be.orig_op_bin, cx.env, i, r, &cx.inp.prep_sha, cx.b)
     }
-
     fn host_probe(
         &mut self,
         cx: BridgeCx<'_>,
         (core, l, s, rb): HostArgs<'_>,
     ) -> DRes<ProbeCaseEvidence> {
         let bin = cx.env.install_bin_dir.join("duskweave");
-        let req = l.context_dir_path.join(REQ_POSITIVE_LEAF);
-        let dsn = l.context_dir_path.join(STOP_DSN_LEAF);
-        let out = run_core_probe(&bin, core, &req, &dsn, cx.b)?;
-        wait_host_probe_quiescence(cx.env, cx.b)?;
-        Ok(ProbeCaseEvidence {
-            disposition: classify_negative_exit(&out)?,
-            exit_code: out.code.unwrap_or(-1),
-            child_mnt_ns: None,
-            viewed_manifest_sha256: s.active_manifest.sha256.clone(),
-            request_bytes: rb,
-            isolated_private_ro_verified: false,
-        })
+        let (req, dsn) = (
+            l.context_dir_path.join(REQ_POSITIVE_LEAF),
+            l.context_dir_path.join(STOP_DSN_LEAF),
+        );
+        let out = run_core_probe(&bin, core, &req, &dsn, cx.b.command_window()?)?;
+        wait_quiescence_with(cx.b, || check_quiescence(cx.env, true, cx.b))?;
+        finish_host_probe(out, s, rb)
     }
-
     fn priv_probe(
         &mut self,
         cx: BridgeCx<'_>,
@@ -307,20 +299,22 @@ fn run_bridge_probes(
         };
         ControlFrame::new(&cx.inp.operation_id, c, p)
     };
-    let o_ev = ops.host_probe(cx, (core, layout, snap, pl.pos_req.len()))?;
-    let p_ev = ops.priv_probe(
-        cx,
-        (snap, &mk(BridgeCase::Positive), csha, pl.pos_req.len()),
-    )?;
-    let n_ev = ops.priv_probe(
-        cx,
-        (
-            snap,
-            &mk(BridgeCase::Negative),
-            &pl.neg_manifest_sha,
-            pl.neg_req.len(),
-        ),
-    )?;
+    let (o_ev, p_ev, n_ev) = (
+        ops.host_probe(cx, (core, layout, snap, pl.pos_req.len()))?,
+        ops.priv_probe(
+            cx,
+            (snap, &mk(BridgeCase::Positive), csha, pl.pos_req.len()),
+        )?,
+        ops.priv_probe(
+            cx,
+            (
+                snap,
+                &mk(BridgeCase::Negative),
+                &pl.neg_manifest_sha,
+                pl.neg_req.len(),
+            ),
+        )?,
+    );
     remove_transient_context_files(layout)?;
     Ok((o_ev, p_ev, n_ev))
 }
@@ -369,8 +363,11 @@ fn orchestrate_bridge(cx: BridgeCx<'_>, ops: &mut impl BridgeOps) -> DRes<Bridge
 
 fn run_bridge_public(args: &[&str]) -> DRes<BridgeReceipt> {
     sanitize_process_env()?;
-    let inp = BridgeInput::parse(args)?;
-    let (env, be) = (DeployEnv::production(), BridgeEnv::production());
+    let (inp, env, be) = (
+        BridgeInput::parse(args)?,
+        DeployEnv::production(),
+        BridgeEnv::production(),
+    );
     let cx = BridgeCx {
         inp: &inp,
         env: &env,
@@ -382,7 +379,7 @@ fn run_bridge_public(args: &[&str]) -> DRes<BridgeReceipt> {
 
 pub(super) fn run_cli(args: &[&str]) -> ExitCode {
     if let Some((&"__context", rest)) = args.split_first() {
-        return context::run_internal_context_cli(rest);
+        return child::run_internal_context_cli(rest);
     }
     match run_bridge_public(args) {
         Ok(receipt) => {

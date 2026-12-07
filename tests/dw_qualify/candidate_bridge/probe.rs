@@ -305,7 +305,7 @@ fn classifiers_enforce_exact_positive_and_closed_negative_refusals() {
 }
 
 #[test]
-fn bridge_input_and_exact_19_path_diff_allowlist_reject_drift() {
+fn bridge_input_and_exact_27_path_diff_allowlist_reject_drift() {
     use super::super::BridgeInput;
     use super::super::verify::{ALLOWED_BRIDGE_DIFF, verify_bridge_diff_paths};
 
@@ -346,7 +346,7 @@ fn bridge_input_and_exact_19_path_diff_allowlist_reject_drift() {
         "bridge_commit_tree_swap"
     );
 
-    assert_eq!(ALLOWED_BRIDGE_DIFF.len(), 19);
+    assert_eq!(ALLOWED_BRIDGE_DIFF.len(), 27);
     assert!(verify_bridge_diff_paths(b"").is_ok());
     let mut all = Vec::new();
     for path in ALLOWED_BRIDGE_DIFF {
@@ -381,5 +381,105 @@ fn core_traversable_ancestors_rejects_non_traversable_0700_dir() {
     };
     let err = verify_core_traversable_ancestors(&child, &root, &[uid], &other).unwrap_err();
     assert_eq!(err.reason, "context_ancestor_not_core_traversable");
+
+    // Matching primary group with 0701 (other +x only, group lacks +x) MUST be rejected per POSIX precedence.
+    let g0701 = root.join("g0701");
+    let gchild = g0701.join("c");
+    fs::create_dir_all(&gchild).unwrap();
+    fs::set_permissions(&g0701, fs::Permissions::from_mode(0o701)).unwrap();
+    fs::set_permissions(&gchild, fs::Permissions::from_mode(0o750)).unwrap();
+    let same_grp = CoreAccount { uid: uid + 1, gid };
+    let g_err = verify_core_traversable_ancestors(&gchild, &root, &[uid], &same_grp).unwrap_err();
+    assert_eq!(g_err.reason, "context_ancestor_not_core_traversable");
+
+    // Matching primary group with 0750 MUST be accepted.
+    fs::set_permissions(&g0701, fs::Permissions::from_mode(0o750)).unwrap();
+    verify_core_traversable_ancestors(&gchild, &root, &[uid], &same_grp).unwrap();
+
+    // Matching owner with 0411 (group/other +x, owner lacks +x) MUST be rejected.
+    let u0411 = root.join("u0411");
+    fs::create_dir_all(&u0411).unwrap();
+    fs::set_permissions(&u0411, fs::Permissions::from_mode(0o411)).unwrap();
+    let same_uid = CoreAccount { uid, gid: gid + 1 };
+    let u_err = verify_core_traversable_ancestors(&u0411, &root, &[uid], &same_uid).unwrap_err();
+    assert_eq!(u_err.reason, "context_ancestor_not_core_traversable");
+    fs::set_permissions(&u0411, fs::Permissions::from_mode(0o755)).unwrap();
+
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn root_request_custody_allows_core_read_and_forbids_core_write_chmod_or_replace() {
+    use super::super::super::input::system_now_ms;
+    use super::super::custody::{REQ_POSITIVE_LEAF, create_operation_layout, write_context_files};
+    use super::super::probe::prepare_payloads;
+    use super::fixture::BridgeFixture;
+
+    super::super::super::tests::run_as_root_with_witness(
+        module_path!(),
+        "root_request_custody_allows_core_read_and_forbids_core_write_chmod_or_replace",
+        || {
+            let now = system_now_ms().unwrap();
+            let fx = BridgeFixture::create("root_cust", now - 10_000, now + 60_000);
+            let pl = prepare_payloads(&fx.cand, fx.intent.valid_until_ms).unwrap();
+            let l = create_operation_layout(
+                &fx.be.report_root,
+                &fx.inp.operation_id,
+                &fx.core,
+                &fx.env,
+            )
+            .unwrap();
+            write_context_files(
+                &l,
+                &fx.core,
+                &fx.env,
+                (&pl.pos_req, &pl.neg_req, &pl.neg_manifest),
+            )
+            .unwrap();
+
+            let (uid_s, gid_s) = (fx.core.uid.to_string(), fx.core.gid.to_string());
+            let req = l.context_dir_path.join(REQ_POSITIVE_LEAF);
+            let rd = Command::new("/usr/bin/setpriv")
+                .args([
+                    "--reuid",
+                    &uid_s,
+                    "--regid",
+                    &gid_s,
+                    "--clear-groups",
+                    "--",
+                    "/bin/cat",
+                ])
+                .arg(&req)
+                .output()
+                .expect("core read request");
+            assert!(rd.status.success());
+            assert_eq!(rd.stdout, pl.pos_req);
+            RunRequest::parse(&rd.stdout).expect("core-read request parses");
+
+            let mut_cmd = format!(
+                "(echo x >> '{p}' 2>/dev/null && exit 10); \
+                 (chmod 666 '{p}' 2>/dev/null && exit 11); \
+                 (rm -f '{p}' 2>/dev/null && exit 12); exit 0",
+                p = req.display()
+            );
+            let wr = Command::new("/usr/bin/setpriv")
+                .args([
+                    "--reuid",
+                    &uid_s,
+                    "--regid",
+                    &gid_s,
+                    "--clear-groups",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                ])
+                .arg(&mut_cmd)
+                .status()
+                .expect("core mutation check");
+            assert!(
+                wr.success(),
+                "core must not write, chmod, or unlink request"
+            );
+        },
+    );
 }
