@@ -86,6 +86,7 @@ fn record_outcome(
     if !passed {
         return Err(Fail::State("native_scenario_failed"));
     }
+    println!("DW_DEV_NATIVE_PASSED:{name}");
     Ok(())
 }
 
@@ -193,7 +194,8 @@ pub(super) fn dispose_attempt_with(
     let disp_ok = ops.dispose_attempt(attempt);
     let absent_ok = ops.verify_absent(attempt);
     if r1.is_err() || r2.is_err() || !net_ok || !disp_ok || !absent_ok {
-        eprintln!("DW_DEV_NATIVE_UNRESOLVED:attempt={attempt}:guard_retained={guard_table}");
+        // stdout: the operator retains marker lines from stdout only.
+        println!("DW_DEV_NATIVE_UNRESOLVED:attempt={attempt}:guard_retained={guard_table}");
         return Err(Fail::Unresolved("live_disposal_unconfirmed"));
     }
     destroy_topo()
@@ -414,7 +416,8 @@ fn run_phase_b_control_loss(
             UnixStream::pair().map_err(|_| Fail::State("control_pair_failed"))?;
         let _ = parent.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = parent.set_write_timeout(Some(Duration::from_millis(200)));
-        let handle = std::thread::spawn(move || crate::control::watchdog(child));
+        let handle =
+            crate::docker::tests::spawn_sharing_records(move || crate::control::watchdog(child));
         handshake_control_channel(&mut parent, attempt)?;
         let t_ctrl = Instant::now();
         test_persistent_drop(

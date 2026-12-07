@@ -142,6 +142,19 @@ pub(in super::super) struct NativeCompletionWitness {
     pub scenarios: BTreeMap<String, NativeScenarioOutcome>,
 }
 
+/// What a failed native verifier run reported; only its own marker lines are retained.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct NativeVerifierFailure {
+    pub operation_id: String,
+    pub status: String,
+    pub reason: String,
+    pub exit_code: Option<i32>,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
+    pub markers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(in super::super) struct SqlStateCounts {

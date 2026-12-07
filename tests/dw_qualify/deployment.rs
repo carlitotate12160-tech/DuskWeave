@@ -287,13 +287,13 @@ fn dev_deploy_unit_native_runners_and_sentinel_outputs() {
     );
     let mut nreq = helpers::sample_native_req(&ws.root);
     nreq.native_test_exe = mock_ok.to_string_lossy().into_owned();
-    assert!(run_native_verifier_subprocess(&nreq, OperationBudget::new()).is_ok());
+    assert!(run_native_verifier_subprocess(&nreq, OperationBudget::new(), &|_| {}).is_ok());
 
     let fail_exec = ws.root.join("fail_exec.sh");
     fs::write(&fail_exec, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\\n'\n  exit 0\nfi\nexit 1\n").unwrap();
     fs::set_permissions(&fail_exec, fs::Permissions::from_mode(0o500)).unwrap();
     nreq.native_test_exe = fail_exec.to_string_lossy().into_owned();
-    let e_ex = run_native_verifier_subprocess(&nreq, OperationBudget::new()).unwrap_err();
+    let e_ex = run_native_verifier_subprocess(&nreq, OperationBudget::new(), &|_| {}).unwrap_err();
     assert_eq!(e_ex.reason, "native_verifier_execution_failed");
 
     let fail_list = ws.root.join("fail_list.sh");
@@ -337,7 +337,7 @@ fn dev_deploy_unit_native_timeout_stays_unknown() {
         Duration::from_millis(500),
     );
     // A verifier killed at its deadline never confirmed disposal: unresolved, not a refusal.
-    let err = run_native_verifier_subprocess(&nreq, budget).unwrap_err();
+    let err = run_native_verifier_subprocess(&nreq, budget, &|_| {}).unwrap_err();
     assert_eq!(
         (err.status, err.reason.as_str()),
         (DeployStatus::Unknown, "native_verifier_timeout")

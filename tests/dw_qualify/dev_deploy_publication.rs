@@ -470,7 +470,7 @@ fn dev_deploy_unit_candidate_custody_and_frames() {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o500)).unwrap();
         let mut nr = helpers::sample_native_req(&ws.root);
         nr.native_test_exe = p.to_string_lossy().into_owned();
-        let err = run_native_verifier_subprocess(&nr, OperationBudget::new()).unwrap_err();
+        let err = run_native_verifier_subprocess(&nr, OperationBudget::new(), &|_| {}).unwrap_err();
         assert_eq!((err.status, err.reason.as_str()), (exp_status, exp_reason));
     }
 }

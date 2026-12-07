@@ -17,8 +17,8 @@ use super::super::input::{
 };
 use super::super::process::OperationBudget;
 use super::input::{
-    DEV_NATIVE_SELECTOR, DevDeployRequest, DevPgRequest, NativeVerifierRequest, SqlStateCounts,
-    split_parent_and_leaf,
+    DEV_NATIVE_SELECTOR, DevDeployRequest, DevPgRequest, NativeVerifierFailure,
+    NativeVerifierRequest, SqlStateCounts, split_parent_and_leaf,
 };
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,7 @@ pub(in super::super) struct DevInspectReport {
     pub sql_state: Option<SqlStateCounts>,
     pub installed_hashes_match: Option<bool>,
     pub failure_record: Option<DevFailureRecord>,
+    pub native_verifier_failure: Option<NativeVerifierFailure>,
     pub receipt: Option<DevDeployReceipt>,
 }
 

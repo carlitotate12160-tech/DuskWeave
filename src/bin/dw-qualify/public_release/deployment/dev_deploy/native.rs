@@ -10,9 +10,13 @@ use super::super::input::{
 };
 use super::super::process::{OperationBudget, run_command_window};
 use super::super::process_io::SubprocessOut;
-use super::candidate::{build_native_req, find_exact_selector, verify_libtest_summary};
-use super::evidence::validate_witness_bytes;
-use super::input::{DevDeployRequest, NativeVerifierRequest, write_json_memfd};
+use super::candidate::{build_native_req, find_exact_selector};
+use super::evidence::{
+    NATIVE_FAILURE_LEAF, judge_native_run, validate_witness_bytes, write_op_json,
+};
+use super::input::{
+    DevDeployRequest, NativeVerifierFailure, NativeVerifierRequest, write_json_memfd,
+};
 use duskweave::m1_context_input::{Candidate, ContextRequest, Priority};
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
 use duskweave::m1_inference_budget::ReservationRequest;
@@ -34,7 +38,6 @@ pub(super) const DEV_WITNESS_LEAF: &str = "native-completion-witness.json";
 const FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const SETPRIV_BIN: &str = "/usr/bin/setpriv";
 const SENTINEL_HOST: &str = "dev-deploy-sentinel.invalid";
-const CLEANUP_UNRESOLVED_MARKER: &str = "DW_DEV_NATIVE_UNRESOLVED";
 const SENTINEL_STOP_DSN: &str = "host=127.0.0.1 port=5432 dbname=dw_dev_sentinel_invalid user=dw_dev_sentinel_invalid password=dw_dev_sentinel_unused\n";
 const EXPECTED_SENTINEL_OUT: &[u8] = b"config_owner=core\nerror=missing_database_url_file\n";
 
@@ -60,23 +63,10 @@ pub(in super::super) fn discover_verifier_selector(
     find_exact_selector(&list_out.stdout)
 }
 
-fn classify_failed_native_verifier(out: &SubprocessOut) -> DeployError {
-    if out.code.is_none() {
-        return DeployError::unknown("native_verifier_abnormal_termination_unresolved");
-    }
-    let text = std::str::from_utf8(&out.stdout).ok();
-    let unresolved =
-        out.code != Some(1) || text.is_none_or(|t| t.contains(CLEANUP_UNRESOLVED_MARKER));
-    if unresolved {
-        DeployError::unknown("native_verifier_cleanup_unresolved")
-    } else {
-        DeployError::refused("native_verifier_execution_failed")
-    }
-}
-
 pub(in super::super) fn run_native_verifier_subprocess(
     verifier_req: &NativeVerifierRequest,
     budget: OperationBudget,
+    keep: &dyn Fn(NativeVerifierFailure),
 ) -> DRes<()> {
     let exact = discover_verifier_selector(&verifier_req.native_test_exe, budget)?;
     let mut run_cmd = Command::new(&verifier_req.native_test_exe);
@@ -104,26 +94,19 @@ pub(in super::super) fn run_native_verifier_subprocess(
         budget.command_window()?,
         "native_verifier",
     )?;
-    if out.code != Some(0) {
-        return Err(classify_failed_native_verifier(&out));
-    }
-    verify_libtest_summary(&out.stdout)
+    judge_native_run(&verifier_req.operation_id, &out, keep)
 }
 
-#[cfg(not(test))]
-fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationBudget) -> DRes<()> {
-    run_native_verifier_subprocess(verifier_req, budget)
-}
-
-#[cfg(test)]
 fn exec_native_verifier(
     verifier_req: &NativeVerifierRequest,
-    _budget: OperationBudget,
+    budget: OperationBudget,
+    keep: &dyn Fn(NativeVerifierFailure),
 ) -> DRes<()> {
-    match super::test_run_native_verifier(verifier_req) {
-        Some(res) => res,
-        None => Err(DeployError::refused("native_verifier_test_hook_missing")),
+    #[cfg(test)]
+    if let Some(res) = super::test_run_native_verifier(verifier_req) {
+        return res;
     }
+    run_native_verifier_subprocess(verifier_req, budget, keep)
 }
 
 pub(super) fn verify_native_boundary(
@@ -136,7 +119,10 @@ pub(super) fn verify_native_boundary(
 ) -> DRes<String> {
     let verifier_req = build_native_req(env, req, installed, boot_id, DEV_WITNESS_LEAF)?;
     let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused);
-    exec_native_verifier(&verifier_req, budget)?;
+    // Best effort: a failed evidence write never replaces the verifier's own disposition.
+    exec_native_verifier(&verifier_req, budget, &|failure| {
+        let _ = write_op_json(op_dir, NATIVE_FAILURE_LEAF, &failure, &env.expected_uids);
+    })?;
     let raw = read_protected_file_bytes(
         op_dir,
         DEV_WITNESS_LEAF,
