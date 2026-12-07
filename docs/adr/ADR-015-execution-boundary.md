@@ -158,3 +158,31 @@ DESIGN checks links, ownership, dependencies and counterexamples under QUALITY_B
 The cases above are future assertions, not executed runtime tests. The product owner
 accepted R1 for the selected M1 lane on 2026-10-06. Runtime requires an issued bounded
 packet; acceptance grants no target permission, qualified deployment, merge or seal.
+
+## 8. MVP dev-host delivery and formal promotion (owner direction, 2026-12-07)
+
+The owner selects separate dev-host and formal-release delivery lanes for all
+MVP capability increments, as recorded in
+[the roadmap](../MVP_AND_DEFERRED_SCOPE.md#17-mvp-devlive-delivery-direction-owner-direction-2026-12-07).
+This changes delivery sequencing, not the accepted execution boundary.
+
+The dev lane records actual source/review provenance and binary/image digests
+without requiring the formal release baseline pin or candidate-path allowlist.
+One bounded deployment operation may update binaries, verify current admission
+and containment, and execute the already authorized functional episode. Avoid
+separate package/prepare/bridge deliveries on each iteration. Compatible owned
+operational databases and restricted roles may persist; schema/grants, custody
+and campaign separation must remain valid. A changed binary requires current
+binding/qualification checks, never an inherited PASS or a hash/TTL-only edit
+to manufacture qualification.
+
+Public effects retain the accepted public LIVE profile and all existing runtime
+authority, root custody, egress, budget, sensitive-data and STOP/UNKNOWN controls.
+An engineering dev host is not the synthetic LAB runtime profile. Formal bundle
+promotion checks apply when required by the issued release/client-delivery scope.
+Destructive verification fixtures retain their disposable isolation requirements.
+
+This records the selected architecture direction only. It introduces no new CLI,
+manifest field, SQL authority or runtime bypass; the consumer-complete dev lane
+must be delivered and reviewed before use. Existing release/recovery consumers
+and historical receipts remain supported until explicitly retired.
