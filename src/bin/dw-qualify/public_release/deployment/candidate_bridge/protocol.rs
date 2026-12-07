@@ -177,20 +177,22 @@ impl<'a> DeadlineSocket<'a> {
         self.flush_bounded()
     }
 
-    pub(super) fn expect_eof(&mut self) -> DRes<()> {
-        loop {
-            self.set_rd_to()?;
-            match self.stream.read(&mut [0u8; 1]) {
-                Ok(0) => {
-                    self.check_deadline()?;
-                    return Ok(());
-                }
-                Ok(_) => return Err(E::refused("control_channel_extra_frame")),
-                Err(e) => {
-                    classify_sock_err(&e, "control_channel_eof_read_failed")?;
-                }
+    fn poll_eof_once(&mut self) -> DRes<bool> {
+        self.set_rd_to()?;
+        match self.stream.read(&mut [0u8; 1]) {
+            Ok(0) => Ok(true),
+            Ok(_) => Err(E::refused("control_channel_extra_frame")),
+            Err(e) => {
+                classify_sock_err(&e, "control_channel_eof_read_failed")?;
+                Ok(false)
             }
         }
+    }
+
+    pub(super) fn expect_eof(&mut self) -> DRes<()> {
+        while !self.poll_eof_once()? {}
+        self.check_deadline()?;
+        Ok(())
     }
 }
 
