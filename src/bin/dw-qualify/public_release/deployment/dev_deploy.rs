@@ -377,13 +377,17 @@ pub(super) fn quarantine_failure_for_test(
 
 #[cfg(test)]
 pub(super) use candidate::{
-    find_exact_selector, verify_libtest_summary, verify_native_test_exe_custody,
+    extract_dev_pg_frame, find_exact_selector, read_dev_pg_req_from_fd,
+    verify_artifact_dir_custody, verify_libtest_summary, verify_native_test_exe_custody,
+    verify_self_exe_custody,
 };
 #[cfg(test)]
 pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome};
 #[cfg(test)]
 pub(super) use input::{DevDeployRequest, NativeVerifierRequest};
 #[cfg(test)]
-pub(super) use native::exercise_probe_dir_for_test;
+pub(super) use native::{
+    discover_verifier_selector, exercise_probe_dir_for_test, run_native_verifier_subprocess,
+};
 #[cfg(test)]
 pub(super) use publication::create_manifest_for_test;

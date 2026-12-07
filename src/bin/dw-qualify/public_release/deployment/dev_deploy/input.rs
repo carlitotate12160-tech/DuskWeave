@@ -44,7 +44,7 @@ pub(in super::super) struct DevArtifactBinaries {
 }
 
 impl DevArtifactBinaries {
-    pub(super) fn to_member_entries(&self) -> [MemberEntry; 4] {
+    pub(in super::super) fn to_member_entries(&self) -> [MemberEntry; 4] {
         [
             ("duskweave", &self.duskweave),
             ("dw-boundary-launcher", &self.dw_boundary_launcher),

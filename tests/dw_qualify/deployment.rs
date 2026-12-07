@@ -261,3 +261,54 @@ fn prepare_fault_before_and_after_first_replace_records_phase_journal() {
         },
     );
 }
+
+#[test]
+fn dev_deploy_unit_native_runners_and_sentinel_outputs() {
+    use super::dev_deploy::{
+        classify_sentinel_output_for_test, discover_verifier_selector,
+        run_native_verifier_subprocess,
+    };
+    use super::process_io::SubprocessOut;
+    use dev_deploy::helpers;
+
+    let ws = TestWorkspace::create("dd_nat_run", false, false);
+    let mock_ok = ws.root.join("mock_ok.sh");
+    fs::write(&mock_ok, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\\n'\n  exit 0\nfi\nprintf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\\n'\n").unwrap();
+    fs::set_permissions(&mock_ok, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(
+        discover_verifier_selector(mock_ok.to_str().unwrap(), OperationBudget::new()).unwrap(),
+        "dev_host_native::dev_host_native_boundary_verifier"
+    );
+    let mut nreq = helpers::sample_native_req(&ws.root);
+    nreq.native_test_exe = mock_ok.to_string_lossy().into_owned();
+    assert!(run_native_verifier_subprocess(&nreq, OperationBudget::new()).is_ok());
+
+    let fail_exec = ws.root.join("fail_exec.sh");
+    fs::write(&fail_exec, "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'dev_host_native::dev_host_native_boundary_verifier: test\\n'\n  exit 0\nfi\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_exec, fs::Permissions::from_mode(0o500)).unwrap();
+    nreq.native_test_exe = fail_exec.to_string_lossy().into_owned();
+    let e_ex = run_native_verifier_subprocess(&nreq, OperationBudget::new()).unwrap_err();
+    assert_eq!(e_ex.reason, "native_verifier_execution_failed");
+
+    let fail_list = ws.root.join("fail_list.sh");
+    fs::write(&fail_list, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_list, fs::Permissions::from_mode(0o500)).unwrap();
+    let e_ls = discover_verifier_selector(fail_list.to_str().unwrap(), OperationBudget::new())
+        .unwrap_err();
+    assert_eq!(e_ls.reason, "native_test_list_failed");
+
+    for out in [
+        SubprocessOut {
+            code: None,
+            stdout: vec![],
+            stderr_bytes: 0,
+        },
+        SubprocessOut {
+            code: Some(1),
+            stdout: b"bad".to_vec(),
+            stderr_bytes: 0,
+        },
+    ] {
+        assert!(classify_sentinel_output_for_test(&out).is_err());
+    }
+}

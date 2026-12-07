@@ -23,9 +23,7 @@ use super::input::{
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
-#[cfg(not(test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const NATIVE_REQ_VERSION: &str = "m1_dev_native_verifier_v1";
@@ -114,7 +112,7 @@ fn verify_one_binary_artifact(art_dir: &OwnedFd, entry: &MemberEntry, uids: &[u3
     Ok(())
 }
 
-pub(super) fn verify_artifact_dir_custody(
+pub(in super::super) fn verify_artifact_dir_custody(
     env: &DeployEnv,
     req: &DevDeployRequest,
     members: &[MemberEntry; 4],
@@ -200,8 +198,7 @@ pub(super) fn verify_dev_candidate(
     Ok(art_dir)
 }
 
-#[cfg(not(test))]
-pub(super) fn verify_self_exe_custody(env: &DeployEnv) -> DRes<PathBuf> {
+pub(in super::super) fn verify_self_exe_custody(env: &DeployEnv) -> DRes<PathBuf> {
     let exe = match env.operator_exe_override.as_deref() {
         Some(p) => p.to_path_buf(),
         None => std::fs::read_link("/proc/self/exe")
@@ -225,8 +222,7 @@ pub(super) fn verify_self_exe_custody(env: &DeployEnv) -> DRes<PathBuf> {
     Ok(exe)
 }
 
-#[cfg(not(test))]
-pub(super) fn extract_dev_pg_frame(
+pub(in super::super) fn extract_dev_pg_frame(
     stdout: &[u8],
     prefix: &str,
 ) -> DRes<super::input::DevPgResponse> {
@@ -292,9 +288,9 @@ pub(super) fn build_and_serialize_manifest(
     Ok((manifest, raw, sha))
 }
 
-fn verify_dev_pg_stdin_custody() -> DRes<()> {
-    let st = rustix::fs::fstat(std::io::stdin())
-        .map_err(|_| DeployError::refused("dev_pg_stdin_fstat_failed"))?;
+fn verify_dev_pg_fd_custody<F: rustix::fd::AsFd>(fd: &F) -> DRes<()> {
+    let st =
+        rustix::fs::fstat(fd).map_err(|_| DeployError::refused("dev_pg_stdin_fstat_failed"))?;
     if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile
         || st.st_uid != rustix::process::geteuid().as_raw()
     {
@@ -303,18 +299,24 @@ fn verify_dev_pg_stdin_custody() -> DRes<()> {
     Ok(())
 }
 
-pub(super) fn read_dev_pg_stdin_req(max_bytes: usize) -> DRes<DevPgRequest> {
-    use std::io::Read;
-    verify_dev_pg_stdin_custody()?;
+pub(in super::super) fn read_dev_pg_req_from_fd<F: rustix::fd::AsFd + std::io::Read>(
+    fd: F,
+    max_bytes: usize,
+) -> DRes<DevPgRequest> {
+    use std::io::Read as _;
+    verify_dev_pg_fd_custody(&fd)?;
     let mut buf = Vec::new();
-    std::io::stdin()
-        .take((max_bytes + 1) as u64)
+    fd.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|_| DeployError::unknown("dev_pg_stdin_read_failed"))?;
     if buf.is_empty() || buf.len() > max_bytes {
         return Err(DeployError::unknown("dev_pg_stdin_size_invalid"));
     }
     serde_json::from_slice(&buf).map_err(|_| DeployError::unknown("dev_pg_req_malformed"))
+}
+
+pub(super) fn read_dev_pg_stdin_req(max_bytes: usize) -> DRes<DevPgRequest> {
+    read_dev_pg_req_from_fd(std::io::stdin(), max_bytes)
 }
 
 pub(in super::super) fn find_exact_selector(list_stdout: &[u8]) -> DRes<String> {

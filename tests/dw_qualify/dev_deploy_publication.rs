@@ -3,10 +3,11 @@
 use super::super::super::descriptor::{BINARY_MEMBERS, sha256_hex};
 use super::super::dev_deploy::{
     DevDeployRequest, classify_sentinel_output_for_test, clear_test_hooks,
-    create_manifest_for_test, exercise_probe_dir_for_test, find_exact_selector,
-    observe_existing_manifest_for_test, quarantine_failure_for_test, run_dev_deploy,
-    run_dev_inspect_with_now, validate_witness_for_test, verify_libtest_summary,
-    verify_native_test_exe_custody,
+    create_manifest_for_test, exercise_probe_dir_for_test, extract_dev_pg_frame,
+    find_exact_selector, observe_existing_manifest_for_test, quarantine_failure_for_test,
+    read_dev_pg_req_from_fd, run_dev_deploy, run_dev_inspect_with_now, validate_witness_for_test,
+    verify_artifact_dir_custody, verify_libtest_summary, verify_native_test_exe_custody,
+    verify_self_exe_custody,
 };
 use super::super::host::{CoreAccount, HostSinks, observe_boot_id, resolve_core_account};
 use super::super::input::{DeployError, DeployStatus, new_random_uuid_v4, system_now_ms};
@@ -382,6 +383,60 @@ fn dev_deploy_unit_selector_summary_probe_dir_and_install_dir_native_refusal() {
     let (m, _, _) = create_manifest_for_test(&env, &op_dir, &manifest_req, &bins, &host).unwrap();
     let probe_path = exercise_probe_dir_for_test(&env, &host.core, &m).unwrap();
     assert!(!probe_path.exists(), "EphemeralProbeDir cleaned on drop");
+}
+
+#[test]
+fn dev_deploy_unit_candidate_custody_and_frames() {
+    let ws = TestWorkspace::create("dd_can_u", false, false);
+    let mut env = ws.deploy_env(false);
+    let art = helpers::write_dev_artifacts(&ws, "art_c", 4);
+    let nat = helpers::write_native_exe(&ws.root, "nat_c");
+    let op_id = new_random_uuid_v4().unwrap().to_string();
+    let req_p = helpers::write_protected_req(&ws, "reqc.json", &op_id, &art, &nat, 1, 99);
+    let req: DevDeployRequest = serde_json::from_slice(&fs::read(req_p).unwrap()).unwrap();
+    let mut members = req.binaries.to_member_entries();
+    members[0].size += 1;
+    let e_sz = verify_artifact_dir_custody(&env, &req, &members).unwrap_err();
+    assert_eq!(e_sz.reason, "artifact_size_mismatch:duskweave");
+    members[0].size -= 1;
+    members[0].sha256 = "0".repeat(64);
+    let e_dg = verify_artifact_dir_custody(&env, &req, &members).unwrap_err();
+    assert_eq!(e_dg.reason, "artifact_digest_mismatch:duskweave");
+    let mut bad_nat = req.clone();
+    bad_nat.native_test_sha256 = "0".repeat(64);
+    let e_nt = verify_native_test_exe_custody(&env, &bad_nat).unwrap_err();
+    assert_eq!(e_nt.reason, "native_test_exe_digest_mismatch");
+    env.operator_exe_override = Some(ws.op_exe.clone());
+    assert_eq!(verify_self_exe_custody(&env).unwrap(), ws.op_exe);
+    env.operator_exe_override = Some(ws.root.join("missing-op"));
+    assert!(verify_self_exe_custody(&env).is_err());
+
+    let ok_f = b"P:{\"ok\":true,\"operation_id\":\"a\",\"database\":\"d\"}\n";
+    assert_eq!(extract_dev_pg_frame(ok_f, "P:").unwrap().operation_id, "a");
+    for (raw, want) in [
+        (&b"\xff"[..], "dev_pg_output_non_utf8"),
+        (&b"none\n"[..], "dev_pg_frame_missing"),
+        (&b"P:{}\nP:{}\n"[..], "dev_pg_frame_duplicate"),
+        (&b"P:bad\n"[..], "dev_pg_frame_malformed"),
+    ] {
+        assert_eq!(extract_dev_pg_frame(raw, "P:").unwrap_err().reason, want);
+    }
+
+    let r1 = read_dev_pg_req_from_fd(fs::File::open(&ws.root).unwrap(), 64)
+        .err()
+        .unwrap();
+    assert_eq!(r1.reason, "dev_pg_stdin_custody_refused");
+    let bad_f = ws.root.join("bad_pg.json");
+    fs::write(&bad_f, b"").unwrap();
+    let r2 = read_dev_pg_req_from_fd(fs::File::open(&bad_f).unwrap(), 64)
+        .err()
+        .unwrap();
+    assert_eq!(r2.reason, "dev_pg_stdin_size_invalid");
+    fs::write(&bad_f, b"not-json").unwrap();
+    let r3 = read_dev_pg_req_from_fd(fs::File::open(&bad_f).unwrap(), 64)
+        .err()
+        .unwrap();
+    assert_eq!(r3.reason, "dev_pg_req_malformed");
 }
 
 fn create_manifest_for_test_inputs(

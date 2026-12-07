@@ -8,17 +8,11 @@ use super::super::host::CoreAccount;
 use super::super::input::{
     DRes, DeployEnv, DeployError, MAX_MANIFEST_BYTES, new_random_uuid_v4, os_random_hex,
 };
-use super::super::process::OperationBudget;
-#[cfg(not(test))]
-use super::super::process::run_command_window;
+use super::super::process::{OperationBudget, run_command_window};
 use super::super::process_io::SubprocessOut;
-use super::candidate::build_native_req;
-#[cfg(not(test))]
-use super::candidate::{find_exact_selector, verify_libtest_summary};
+use super::candidate::{build_native_req, find_exact_selector, verify_libtest_summary};
 use super::evidence::validate_witness_bytes;
-#[cfg(not(test))]
-use super::input::write_json_memfd;
-use super::input::{DevDeployRequest, NativeVerifierRequest};
+use super::input::{DevDeployRequest, NativeVerifierRequest, write_json_memfd};
 use duskweave::m1_context_input::{Candidate, ContextRequest, Priority};
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
 use duskweave::m1_inference_budget::ReservationRequest;
@@ -33,21 +27,20 @@ use rustix::fs::{Mode, fchmod, fchown, mkdirat, unlinkat};
 use rustix::process::{Gid, Uid, geteuid};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-#[cfg(not(test))]
 use std::process::{Command, Stdio};
 use uuid::Uuid;
 
 pub(super) const DEV_WITNESS_LEAF: &str = "native-completion-witness.json";
-#[cfg(not(test))]
 const FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-#[cfg(not(test))]
 const SETPRIV_BIN: &str = "/usr/bin/setpriv";
 const SENTINEL_HOST: &str = "dev-deploy-sentinel.invalid";
 const SENTINEL_STOP_DSN: &str = "host=127.0.0.1 port=5432 dbname=dw_dev_sentinel_invalid user=dw_dev_sentinel_invalid password=dw_dev_sentinel_unused\n";
 const EXPECTED_SENTINEL_OUT: &[u8] = b"config_owner=core\nerror=missing_database_url_file\n";
 
-#[cfg(not(test))]
-fn discover_verifier_selector(exe: &str, budget: OperationBudget) -> DRes<String> {
+pub(in super::super) fn discover_verifier_selector(
+    exe: &str,
+    budget: OperationBudget,
+) -> DRes<String> {
     let mut list_cmd = Command::new(exe);
     list_cmd
         .env_clear()
@@ -66,8 +59,10 @@ fn discover_verifier_selector(exe: &str, budget: OperationBudget) -> DRes<String
     find_exact_selector(&list_out.stdout)
 }
 
-#[cfg(not(test))]
-fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationBudget) -> DRes<()> {
+pub(in super::super) fn run_native_verifier_subprocess(
+    verifier_req: &NativeVerifierRequest,
+    budget: OperationBudget,
+) -> DRes<()> {
     let exact = discover_verifier_selector(&verifier_req.native_test_exe, budget)?;
     let mut run_cmd = Command::new(&verifier_req.native_test_exe);
     run_cmd
@@ -98,6 +93,11 @@ fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationB
         return Err(DeployError::refused("native_verifier_execution_failed"));
     }
     verify_libtest_summary(&out.stdout)
+}
+
+#[cfg(not(test))]
+fn exec_native_verifier(verifier_req: &NativeVerifierRequest, budget: OperationBudget) -> DRes<()> {
+    run_native_verifier_subprocess(verifier_req, budget)
 }
 
 #[cfg(test)]
@@ -290,13 +290,7 @@ fn write_sentinel_probe_files(
     Ok(())
 }
 
-#[cfg(not(test))]
-fn exec_core_sentinel(
-    env: &DeployEnv,
-    core: &CoreAccount,
-    dir: &EphemeralProbeDir,
-    budget: OperationBudget,
-) -> DRes<String> {
+fn build_sentinel_command(env: &DeployEnv, core: &CoreAccount, dir: &EphemeralProbeDir) -> Command {
     let (uid_s, gid_s) = (core.uid.to_string(), core.gid.to_string());
     let mut cmd = Command::new(SETPRIV_BIN);
     cmd.env_clear()
@@ -314,6 +308,17 @@ fn exec_core_sentinel(
         .args(["m1-run", "--input"])
         .arg(dir.dir_path.join("request.json"))
         .args(["--timing-profile", PRO_V2_TIMING_PROFILE]);
+    cmd
+}
+
+#[cfg(not(test))]
+fn exec_core_sentinel(
+    env: &DeployEnv,
+    core: &CoreAccount,
+    dir: &EphemeralProbeDir,
+    budget: OperationBudget,
+) -> DRes<String> {
+    let cmd = build_sentinel_command(env, core, dir);
     classify_sentinel_output(&run_command_window(
         cmd,
         Stdio::null(),
@@ -355,5 +360,7 @@ pub(in super::super) fn exercise_probe_dir_for_test(
     let req_bytes = build_sentinel_run_request(manifest)?;
     let dir = EphemeralProbeDir::create(env, core)?;
     write_sentinel_probe_files(&dir, core, &req_bytes)?;
+    let cmd = build_sentinel_command(env, core, &dir);
+    assert_eq!(cmd.get_program(), SETPRIV_BIN);
     Ok(dir.dir_path.clone())
 }
