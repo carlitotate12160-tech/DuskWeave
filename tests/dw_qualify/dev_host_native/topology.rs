@@ -1,12 +1,13 @@
 //! Owned local responder netns (`dwdevrsp`), narrow `/32` routes, outer guard, and exact cleanup.
 
+use super::probe::{ProbeProcess, emit_event};
 use duskweave::{Fail, Res};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -20,6 +21,7 @@ const NFT_BIN: &str = "/usr/sbin/nft";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResponderConfig {
+    pub correlation: String,
     pub target_ipv4: String,
     pub wrong_ipv4: String,
     pub target_port: u16,
@@ -29,6 +31,7 @@ pub(super) struct ResponderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TcpProbeConfig {
+    pub correlation: String,
     pub dst_ipv4: String,
     pub dst_port: u16,
     pub timeout_ms: u64,
@@ -41,7 +44,7 @@ pub(super) struct ResponderTopology {
     inner_if: String,
     guard_table: String,
     inner_ip: String,
-    child: Option<Child>,
+    child: Option<ProbeProcess>,
 }
 
 fn write_opt_stdin(child: &mut std::process::Child, stdin_bytes: Option<&[u8]>) -> Res<()> {
@@ -143,6 +146,10 @@ fn nft_table_absent(guard_table: &str) -> bool {
 }
 
 impl ResponderTopology {
+    pub(super) fn guard_table(&self) -> &str {
+        &self.guard_table
+    }
+
     pub(super) fn create(attempt: Uuid) -> Res<Self> {
         let tag = attempt.simple().to_string()[..12].to_owned();
         let netns = format!("dwdevrsp{}", &tag[..8]);
@@ -285,24 +292,10 @@ impl ResponderTopology {
         Ok(())
     }
 
-    fn wait_responder_ready(child: &mut std::process::Child) -> bool {
-        let Some(stdout) = child.stdout.take() else {
-            return false;
-        };
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let ready =
-                reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("RESPONDER_READY");
-            let _ = tx.send(ready);
-        });
-        rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
-    }
-
     fn spawn_responder(&mut self) -> Res<()> {
         let exe = std::env::current_exe().map_err(|_| Fail::Config("responder_exe_failed"))?;
         let cfg = ResponderConfig {
+            correlation: self.netns.clone(),
             target_ipv4: TARGET_IPV4.to_owned(),
             wrong_ipv4: WRONG_IPV4.to_owned(),
             target_port: TARGET_PORT,
@@ -328,19 +321,26 @@ impl ResponderTopology {
             .spawn()
             .map_err(|_| Fail::Config("responder_spawn_failed"))?;
         write_opt_stdin(&mut child, Some(&cfg_bytes))?;
-        if Self::wait_responder_ready(&mut child) {
-            self.child = Some(child);
-            return Ok(());
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(Fail::Config("responder_ready_timeout"))
+        let mut proc = ProbeProcess::attach(child, "responder", &self.netns)?;
+        proc.wait_for_event("RESPONDER_READY", Instant::now() + Duration::from_secs(3))?;
+        self.child = Some(proc);
+        Ok(())
+    }
+
+    fn responder_network_absent(&self) -> bool {
+        let route_empty = |cidr: String| {
+            run_cmd(IP_BIN, &["route", "show", &cidr], None).is_ok_and(|s| s.trim().is_empty())
+        };
+        !Path::new(&format!("/run/netns/{}", self.netns)).exists()
+            && !Path::new(&format!("/sys/class/net/{}", self.host_if)).exists()
+            && route_empty(format!("{TARGET_IPV4}/32"))
+            && route_empty(format!("{WRONG_IPV4}/32"))
     }
 
     pub(super) fn destroy(mut self) -> Res<()> {
+        let mut child_ok = true;
         if let Some(mut ch) = self.child.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
+            child_ok = ch.kill_and_reap().is_ok();
         }
         let _ = run_cmd(
             IP_BIN,
@@ -348,35 +348,45 @@ impl ResponderTopology {
             None,
         );
         let _ = run_cmd(IP_BIN, &["route", "del", &format!("{WRONG_IPV4}/32")], None);
+        let _ = run_cmd(IP_BIN, &["link", "del", &self.host_if], None);
+        let _ = run_cmd(IP_BIN, &["netns", "del", &self.netns], None);
+        if !child_ok || !self.responder_network_absent() {
+            eprintln!(
+                "DW_DEV_TOPOLOGY_UNRESOLVED:netns={}:table={}",
+                self.netns, self.guard_table
+            );
+            return Err(Fail::Unresolved("live_disposal_unconfirmed"));
+        }
         let _ = run_cmd(
             NFT_BIN,
             &["delete", "table", "inet", &self.guard_table],
             None,
         );
-        let _ = run_cmd(IP_BIN, &["link", "del", &self.host_if], None);
-        let _ = run_cmd(IP_BIN, &["netns", "del", &self.netns], None);
-        let table_gone = nft_table_absent(&self.guard_table);
-        let gone = !Path::new(&format!("/run/netns/{}", self.netns)).exists()
-            && !Path::new(&format!("/sys/class/net/{}", self.host_if)).exists()
-            && table_gone
-            && run_cmd(
-                IP_BIN,
-                &["route", "show", &format!("{TARGET_IPV4}/32")],
-                None,
-            )
-            .is_ok_and(|s| s.trim().is_empty())
-            && run_cmd(
-                IP_BIN,
-                &["route", "show", &format!("{WRONG_IPV4}/32")],
-                None,
-            )
-            .is_ok_and(|s| s.trim().is_empty());
-        if gone {
+        if nft_table_absent(&self.guard_table) {
             Ok(())
         } else {
             Err(Fail::Unresolved("live_disposal_unconfirmed"))
         }
     }
+}
+
+pub(super) fn probe_host_positive_control(ip: &str, port: u16) -> Res<()> {
+    let addr = format!("{ip}:{port}")
+        .parse()
+        .map_err(|_| Fail::Config("positive_ctrl_addr_invalid"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+        .map_err(|_| Fail::State("positive_control_connect_failed"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let mut buf = [0u8; 4];
+    stream
+        .write_all(b"ping")
+        .and_then(|()| stream.read_exact(&mut buf))
+        .map_err(|_| Fail::State("positive_control_echo_failed"))?;
+    if &buf != b"ping" {
+        return Err(Fail::State("positive_control_echo_mismatch"));
+    }
+    Ok(())
 }
 
 pub(super) fn run_responder_server_from_stdin() {
@@ -395,8 +405,7 @@ pub(super) fn run_responder_server_from_stdin() {
         let _ = l.set_nonblocking(true);
         let _ = l.as_raw_fd();
     }
-    println!("RESPONDER_READY");
-    let _ = std::io::stdout().flush();
+    emit_event("responder", &cfg.correlation, "RESPONDER_READY");
     let end = Instant::now() + Duration::from_secs(60);
     while Instant::now() < end {
         for listener in [&l1, &l2, &l3] {

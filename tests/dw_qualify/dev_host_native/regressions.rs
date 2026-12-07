@@ -1,0 +1,269 @@
+//! Deterministic RED/GREEN regressions for native child I/O, watchdog EOF, stop, and cleanup.
+
+use super::probe::{
+    MAX_CHILD_STDOUT_BYTES, ProbeProcess, emit_event, parse_event_line,
+    validate_persistent_drop_result,
+};
+use super::scenarios::{
+    CleanupOps, classify_watchdog_outcome, dispose_attempt_with, verify_stop_case_constraints,
+};
+use duskweave::{Fail, Res};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+fn write_fragmented_event(role: &str, corr: &str, event: &str) {
+    let json = format!(
+        "DW_DEV_EVT:{{\"role\":\"{role}\",\"correlation\":\"{corr}\",\"event\":\"{event}\"}}\n"
+    );
+    let mut out = std::io::stdout();
+    for chunk in json.as_bytes().chunks(7) {
+        let _ = out.write_all(chunk);
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn run_io_exit_and_fault_modes(mode: &str, corr: &str) {
+    match mode {
+        "panic_after_ping" => {
+            emit_event("tcp_probe", corr, "CONNECTED");
+            emit_event("tcp_probe", corr, "PING_OK");
+            panic!("simulated_helper_panic");
+        }
+        "exit_two" => {
+            emit_event("tcp_probe", corr, "CONNECTED");
+            emit_event("tcp_probe", corr, "PING_OK");
+            std::process::exit(2);
+        }
+        "stall" => std::thread::sleep(Duration::from_secs(10)),
+        "overflow" => {
+            let line = "X".repeat(1024);
+            for _ in 0..40 {
+                println!("{line}");
+            }
+        }
+        _ => std::process::exit(5),
+    }
+}
+
+fn emit_keep_pipe_open(corr: &str) {
+    println!("decoy line");
+    emit_event("responder", corr, "RESPONDER_READY");
+    std::thread::sleep(Duration::from_millis(40));
+    let mut out = std::io::stdout();
+    if out.write_all(b"TRAILING_OK\n").is_err() || out.flush().is_err() {
+        std::process::exit(9);
+    }
+}
+
+fn run_io_event_modes(mode: &str, corr: &str) {
+    match mode {
+        "fragmented_ok" => {
+            println!("\nbanner noise before event");
+            write_fragmented_event("tcp_probe", corr, "CONNECTED");
+            emit_event("tcp_probe", corr, "PING_OK");
+            emit_event("tcp_probe", corr, "NET_LOST");
+            std::process::exit(3);
+        }
+        "keep_pipe_open" => emit_keep_pipe_open(corr),
+        "no_marker" => println!("clean exit with zero markers"),
+        "wrong_corr" => emit_event("tcp_probe", "wrong-correlation", "CONNECTED"),
+        "duplicate" => {
+            emit_event("tcp_probe", corr, "CONNECTED");
+            emit_event("tcp_probe", corr, "CONNECTED");
+        }
+        _ => run_io_exit_and_fault_modes(mode, corr),
+    }
+}
+
+pub(super) fn run_child_io_contract_from_env() {
+    let Some(mode) = std::env::var_os("DW_DEV_NATIVE_TEST_IO_MODE") else {
+        return;
+    };
+    let corr = std::env::var("DW_DEV_NATIVE_TEST_CORR").unwrap_or_default();
+    run_io_event_modes(mode.to_string_lossy().as_ref(), &corr);
+}
+
+fn spawn_io_child(mode: &str, corr: &str, role: &str) -> ProbeProcess {
+    let exe = std::env::current_exe().expect("current test exe");
+    let child = Command::new(exe)
+        .env("DW_DEV_NATIVE_TEST_IO_MODE", mode)
+        .env("DW_DEV_NATIVE_TEST_CORR", corr)
+        .args([
+            "--exact",
+            "dev_host_native::dev_probe_io_test_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child IO regression");
+    ProbeProcess::attach(child, role, corr).expect("attach probe reader")
+}
+
+#[test]
+fn unit_child_io_banner_fragmentation_and_trailing_pipe() {
+    let corr = "attempt-1:revoke";
+    let mut proc = spawn_io_child("fragmented_ok", corr, "tcp_probe");
+    let dl = Instant::now() + Duration::from_secs(5);
+    proc.wait_for_event("CONNECTED", dl).unwrap();
+    proc.wait_for_event("PING_OK", dl).unwrap();
+    let (st, evs) = proc.wait_exit_with_events(dl, &[]).unwrap();
+    validate_persistent_drop_result(st, &evs).unwrap();
+
+    let mut resp = spawn_io_child("keep_pipe_open", "resp-1", "responder");
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    resp.wait_for_event("RESPONDER_READY", dl2).unwrap();
+    let (st2, _) = resp
+        .wait_exit_with_events(dl2, &["RESPONDER_READY"])
+        .unwrap();
+    assert_eq!(st2.code(), Some(0));
+}
+
+#[test]
+fn unit_child_io_rejects_missing_panic_exit2_overflow_stall_and_bad_events() {
+    let mut no_ev = spawn_io_child("no_marker", "c1", "tcp_probe");
+    let e_eof = no_ev
+        .wait_for_event("CONNECTED", Instant::now() + Duration::from_secs(3))
+        .unwrap_err();
+    assert_eq!(e_eof, Fail::State("probe_eof_before_event"));
+
+    for (mode, want_err) in [
+        (
+            "panic_after_ping",
+            Fail::State("probe_required_event_missing"),
+        ),
+        ("exit_two", Fail::State("probe_required_event_missing")),
+    ] {
+        let p = spawn_io_child(mode, "c2", "tcp_probe");
+        let (st, evs) = p
+            .wait_exit_with_events(Instant::now() + Duration::from_secs(5), &[])
+            .unwrap();
+        assert_eq!(validate_persistent_drop_result(st, &evs), Err(want_err));
+    }
+
+    let mut ovf = spawn_io_child("overflow", "c3", "tcp_probe");
+    let e_ovf = ovf
+        .wait_for_event("CONNECTED", Instant::now() + Duration::from_secs(3))
+        .unwrap_err();
+    assert_eq!(e_ovf, Fail::State("probe_stdout_overflow"));
+    const {
+        assert!(MAX_CHILD_STDOUT_BYTES == 32_768);
+    }
+
+    let mut stall = spawn_io_child("stall", "c4", "tcp_probe");
+    let e_to = stall
+        .wait_for_event("CONNECTED", Instant::now() + Duration::from_millis(120))
+        .unwrap_err();
+    assert_eq!(e_to, Fail::State("probe_event_timeout"));
+
+    let mut wc = spawn_io_child("wrong_corr", "expected-c5", "tcp_probe");
+    let e_wc = wc
+        .wait_for_event("CONNECTED", Instant::now() + Duration::from_secs(3))
+        .unwrap_err();
+    assert_eq!(e_wc, Fail::State("probe_event_correlation_mismatch"));
+
+    let mut dup = spawn_io_child("duplicate", "c6", "tcp_probe");
+    dup.wait_for_event("CONNECTED", Instant::now() + Duration::from_secs(3))
+        .unwrap();
+    let e_dup = dup
+        .wait_exit_with_events(Instant::now() + Duration::from_secs(3), &["CONNECTED"])
+        .unwrap_err();
+    assert_eq!(e_dup, Fail::State("duplicate_probe_event"));
+
+    assert_eq!(
+        parse_event_line("DW_DEV_EVT:{bad", "tcp_probe", "x").unwrap_err(),
+        Fail::State("probe_event_malformed")
+    );
+}
+
+#[derive(Default)]
+struct FakeCleanupOps {
+    log: Vec<&'static str>,
+    fail_capture_rm: bool,
+    fail_net: bool,
+}
+
+impl CleanupOps for FakeCleanupOps {
+    fn revoke_egress(&mut self, _: Uuid, _: Instant) {
+        self.log.push("revoke");
+    }
+    fn remove_capture(&mut self, _: Uuid, _: Instant) -> Res<()> {
+        self.log.push("rm_cap");
+        (!self.fail_capture_rm)
+            .then_some(())
+            .ok_or(Fail::Unresolved("live_disposal_unconfirmed"))
+    }
+    fn remove_exporter(&mut self, _: Uuid, _: Instant) -> Res<()> {
+        self.log.push("rm_exp");
+        Ok(())
+    }
+    fn destroy_network(&mut self, _: Uuid, _: Instant) -> bool {
+        self.log.push("net_destroy");
+        !self.fail_net
+    }
+    fn dispose_attempt(&mut self, _: Uuid) -> bool {
+        self.log.push("attempt_dispose");
+        true
+    }
+    fn verify_absent(&mut self, _: Uuid) -> bool {
+        self.log.push("verify_absent");
+        true
+    }
+}
+
+#[test]
+fn unit_watchdog_stop_and_guard_retention_invariants() {
+    assert!(classify_watchdog_outcome(Ok(Ok(())), true, true).is_ok());
+    assert!(classify_watchdog_outcome(Ok(Err(Fail::State("w_err"))), true, true).is_err());
+    let panic_res = std::thread::spawn(|| -> Res<()> { panic!("wd") }).join();
+    assert_eq!(
+        classify_watchdog_outcome(panic_res, true, true),
+        Err(Fail::State("control_thread_panicked"))
+    );
+    assert_eq!(
+        classify_watchdog_outcome(Ok(Ok(())), false, true),
+        Err(Fail::Unresolved("watchdog_stop_or_disposal_incomplete"))
+    );
+
+    verify_stop_case_constraints(true, 180, 2_000, true, true).unwrap();
+    assert!(verify_stop_case_constraints(true, 2_000, 2_000, true, true).is_err());
+    assert!(verify_stop_case_constraints(true, 1_100, 2_000, true, true).is_err());
+    assert!(verify_stop_case_constraints(false, 50, 2_000, true, true).is_err());
+    assert!(verify_stop_case_constraints(true, 50, 2_000, false, true).is_err());
+
+    let mut fail_ops = FakeCleanupOps {
+        fail_capture_rm: true,
+        ..Default::default()
+    };
+    let mut topo_called = false;
+    let res = dispose_attempt_with(Uuid::new_v4(), "dwdevgrd1", &mut fail_ops, || {
+        topo_called = true;
+        Ok(())
+    });
+    assert_eq!(res, Err(Fail::Unresolved("live_disposal_unconfirmed")));
+    assert!(!topo_called, "surviving worker must retain outer guard");
+
+    let mut ok_ops = FakeCleanupOps::default();
+    dispose_attempt_with(Uuid::new_v4(), "dwdevgrd2", &mut ok_ops, || {
+        topo_called = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(topo_called);
+    assert_eq!(
+        ok_ops.log,
+        [
+            "revoke",
+            "rm_cap",
+            "rm_exp",
+            "net_destroy",
+            "attempt_dispose",
+            "verify_absent"
+        ]
+    );
+}

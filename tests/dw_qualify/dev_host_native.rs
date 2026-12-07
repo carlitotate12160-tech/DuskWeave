@@ -2,20 +2,47 @@
 
 #[path = "dev_host_native/evidence.rs"]
 mod evidence;
+#[path = "dev_host_native/probe.rs"]
+mod probe;
+#[cfg(test)]
+#[path = "dev_host_native/regressions.rs"]
+mod regressions;
 #[path = "dev_host_native/scenarios.rs"]
 mod scenarios;
 #[path = "dev_host_native/topology.rs"]
 mod topology;
 
+fn fail_native_verifier(status: &str, code: i32) -> ! {
+    println!("{status}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code);
+}
+
+fn run_native_verifier_checked() -> duskweave::Res<()> {
+    let req = evidence::read_stdin_request()?;
+    evidence::verify_runtime_host_identity(&req)?;
+    let (scenarios, disposal_ok, conf_ok, stop_ok) = scenarios::execute_all_native_scenarios(&req)?;
+    evidence::write_exclusive_witness(&req, scenarios, disposal_ok, conf_ok, stop_ok)
+}
+
 #[test]
 #[ignore = "requires root, Linux netns/nftables, and pinned OCI worker image"]
 fn dev_host_native_boundary_verifier() {
-    let req = evidence::read_stdin_request().expect("valid native verifier request on stdin");
-    evidence::verify_runtime_host_identity(&req).expect("host boot/binary/image verification");
-    let (scenarios, disposal_ok, conf_ok, stop_ok) =
-        scenarios::execute_all_native_scenarios(&req).expect("native boundary scenarios");
-    evidence::write_exclusive_witness(&req, scenarios, disposal_ok, conf_ok, stop_ok)
-        .expect("exclusive completion witness creation");
+    match run_native_verifier_checked() {
+        Ok(()) => {}
+        Err(duskweave::Fail::Unresolved(r)) => {
+            fail_native_verifier(&format!("DW_DEV_NATIVE_UNRESOLVED:{r}"), 4)
+        }
+        Err(other) => {
+            fail_native_verifier(&format!("DW_DEV_NATIVE_CLEANUP:CONFIRMED:{other:?}"), 1)
+        }
+    }
+}
+
+#[test]
+#[ignore = "internal child-IO contract helper"]
+fn dev_probe_io_test_child() {
+    regressions::run_child_io_contract_from_env();
 }
 
 #[test]
@@ -32,7 +59,7 @@ fn dev_responder_child() {
 fn dev_tcp_probe_child() {
     if std::env::var_os("DW_DEV_NATIVE_ROLE").as_deref() == Some(std::ffi::OsStr::new("tcp_probe"))
     {
-        let code = scenarios::run_tcp_probe_from_stdin();
+        let code = probe::run_tcp_probe_from_stdin();
         if code != 0 {
             std::process::exit(code);
         }

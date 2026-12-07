@@ -34,6 +34,7 @@ pub(super) const DEV_WITNESS_LEAF: &str = "native-completion-witness.json";
 const FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const SETPRIV_BIN: &str = "/usr/bin/setpriv";
 const SENTINEL_HOST: &str = "dev-deploy-sentinel.invalid";
+const CLEANUP_UNRESOLVED_MARKER: &str = "DW_DEV_NATIVE_UNRESOLVED";
 const SENTINEL_STOP_DSN: &str = "host=127.0.0.1 port=5432 dbname=dw_dev_sentinel_invalid user=dw_dev_sentinel_invalid password=dw_dev_sentinel_unused\n";
 const EXPECTED_SENTINEL_OUT: &[u8] = b"config_owner=core\nerror=missing_database_url_file\n";
 
@@ -57,6 +58,20 @@ pub(in super::super) fn discover_verifier_selector(
         return Err(DeployError::refused("native_test_list_failed"));
     }
     find_exact_selector(&list_out.stdout)
+}
+
+fn classify_failed_native_verifier(out: &SubprocessOut) -> DeployError {
+    if out.code.is_none() {
+        return DeployError::unknown("native_verifier_abnormal_termination_unresolved");
+    }
+    let text = std::str::from_utf8(&out.stdout).ok();
+    let unresolved =
+        out.code != Some(1) || text.is_none_or(|t| t.contains(CLEANUP_UNRESOLVED_MARKER));
+    if unresolved {
+        DeployError::unknown("native_verifier_cleanup_unresolved")
+    } else {
+        DeployError::refused("native_verifier_execution_failed")
+    }
 }
 
 pub(in super::super) fn run_native_verifier_subprocess(
@@ -90,7 +105,7 @@ pub(in super::super) fn run_native_verifier_subprocess(
         "native_verifier",
     )?;
     if out.code != Some(0) {
-        return Err(DeployError::refused("native_verifier_execution_failed"));
+        return Err(classify_failed_native_verifier(&out));
     }
     verify_libtest_summary(&out.stdout)
 }

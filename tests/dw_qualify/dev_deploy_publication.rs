@@ -5,12 +5,13 @@ use super::super::dev_deploy::{
     DevDeployRequest, classify_sentinel_output_for_test, clear_test_hooks,
     create_manifest_for_test, exercise_probe_dir_for_test, extract_dev_pg_frame,
     find_exact_selector, observe_existing_manifest_for_test, quarantine_failure_for_test,
-    read_dev_pg_req_from_fd, run_dev_deploy, run_dev_inspect_with_now, validate_witness_for_test,
-    verify_artifact_dir_custody, verify_libtest_summary, verify_native_test_exe_custody,
-    verify_self_exe_custody,
+    read_dev_pg_req_from_fd, run_dev_deploy, run_dev_inspect_with_now,
+    run_native_verifier_subprocess, validate_witness_for_test, verify_artifact_dir_custody,
+    verify_libtest_summary, verify_native_test_exe_custody, verify_self_exe_custody,
 };
 use super::super::host::{CoreAccount, HostSinks, observe_boot_id, resolve_core_account};
 use super::super::input::{DeployError, DeployStatus, new_random_uuid_v4, system_now_ms};
+use super::super::process::OperationBudget;
 use super::super::process_io::SubprocessOut;
 use super::super::test_hooks;
 use super::deployment_fixture::TestWorkspace;
@@ -437,6 +438,41 @@ fn dev_deploy_unit_candidate_custody_and_frames() {
         .err()
         .unwrap();
     assert_eq!(r3.reason, "dev_pg_req_malformed");
+
+    for (tag, body, exp_status, exp_reason) in [
+        (
+            "p101",
+            "exit 101",
+            DeployStatus::Unknown,
+            "native_verifier_cleanup_unresolved",
+        ),
+        (
+            "unres",
+            "printf 'DW_DEV_NATIVE_UNRESOLVED:u\\n'; exit 1",
+            DeployStatus::Unknown,
+            "native_verifier_cleanup_unresolved",
+        ),
+        (
+            "sig",
+            "kill -9 $$",
+            DeployStatus::Unknown,
+            "native_verifier_abnormal_termination_unresolved",
+        ),
+        (
+            "clean",
+            "printf 'DW_DEV_NATIVE_CLEANUP:CONFIRMED\\n'; exit 1",
+            DeployStatus::Refused,
+            "native_verifier_execution_failed",
+        ),
+    ] {
+        let p = ws.root.join(format!("nat_{tag}.sh"));
+        fs::write(&p, format!("#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then printf 'dev_host_native::dev_host_native_boundary_verifier: test\\n'; exit 0; fi\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o500)).unwrap();
+        let mut nr = helpers::sample_native_req(&ws.root);
+        nr.native_test_exe = p.to_string_lossy().into_owned();
+        let err = run_native_verifier_subprocess(&nr, OperationBudget::new()).unwrap_err();
+        assert_eq!((err.status, err.reason.as_str()), (exp_status, exp_reason));
+    }
 }
 
 fn create_manifest_for_test_inputs(
