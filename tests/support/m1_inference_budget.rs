@@ -144,9 +144,9 @@ pub fn capacity_for(limits: &Value) -> Value {
 }
 
 /// Assert a ledger row carries the complete admitted identity for this
-/// fixture: scope, request, operation, generation/revision/kind, the real
-/// Broker writer OID, owner registration provenance, two distinct nonnil
-/// call identities and the exact derived capacity.
+/// fixture: scope, request, operation, generation/revision/kind, the shared
+/// fixture Broker's writer OID, owner registration provenance, two distinct
+/// nonnil call identities and the exact derived capacity.
 pub fn assert_full_record(
     row: &Value,
     q: &ReservationRequest,
@@ -154,6 +154,20 @@ pub fn assert_full_record(
     kind: &str,
     revision: i64,
     generation: i64,
+    source: &MissionRegistered,
+) {
+    let writer = session_support::broker_oid().to_string();
+    let lifecycle = (kind, revision, generation);
+    assert_full_record_by(&writer, row, q, op, lifecycle, source);
+}
+
+/// The same complete identity for an explicitly named writer login.
+pub fn assert_full_record_by(
+    writer: &str,
+    row: &Value,
+    q: &ReservationRequest,
+    op: OperationId,
+    (kind, revision, generation): (&str, i64, i64),
     source: &MissionRegistered,
 ) {
     let (reg_op, reg_event) =
@@ -165,10 +179,7 @@ pub fn assert_full_record(
     assert_eq!(row["generation"], json!(generation));
     assert_eq!(row["record_revision"], json!(revision));
     assert_eq!(row["kind"], json!(kind));
-    assert_eq!(
-        row["writer_oid"].as_str().unwrap(),
-        session_support::broker_oid().to_string()
-    );
+    assert_eq!(row["writer_oid"].as_str().unwrap(), writer);
     assert_eq!(row["request"], serde_json::to_value(q).unwrap());
     assert_eq!(row["registration_operation_id"], json!(reg_op));
     assert_eq!(row["registration_event_id"], json!(reg_event));

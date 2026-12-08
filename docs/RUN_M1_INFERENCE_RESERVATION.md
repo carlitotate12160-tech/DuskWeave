@@ -52,14 +52,40 @@ beforehand with `prepare-operation`; the command never allocates
 operations. Unknown commands reject as `unknown_command`; all existing
 commands keep their behavior.
 
-The command uses the existing qualified database connection and the fixed
-database wait policy (`RUN_DATABASE_WAIT_BOUNDS`). The login given through
-the configured credential source must be a member of `dw_m1_broker` for
-every action including `recover`: the guarded function checks group
-membership before dispatch, and EXECUTE is granted to that group only.
-The Broker test logins additionally hold `dw_runtime`. The function binds
-the writer identity from `session_user` through `pg_roles` — operator
-fields, SET ROLE and custom GUCs cannot supply it.
+The command uses the existing qualified database connections and the fixed
+database wait policy (`RUN_DATABASE_WAIT_BOUNDS`). Each owner has its own
+selector under the existing [database configuration](RUN_DATABASE_CONFIG.md)
+mode rules:
+
+| Owner | `file` mode | `env-local` mode | Needed by |
+| --- | --- | --- | --- |
+| Broker | `DW_INFERENCE_BROKER_DATABASE_URL_FILE` | `DW_INFERENCE_BROKER_DATABASE_URL` | `reserve`, `recover`, `cancel` |
+| core | `DW_DATABASE_URL_FILE` | `DW_DATABASE_URL` | `reserve` only |
+
+The Broker login writes the ledger. It must be a member of `dw_m1_broker`
+for every action including `recover`, because EXECUTE on the guarded
+function is granted to that group only. It must also pass the existing
+Broker owner qualification, which refuses a login that can `SET` to another
+owner group such as `dw_runtime`. There is no fallback to the core
+selector. `reserve` reads the Mission publication through the core login,
+which cannot execute the guarded function; `recover` and `cancel` need no
+core selector. The function binds the writer identity from `session_user`
+through `pg_roles` — operator fields, SET ROLE and custom GUCs cannot
+supply it.
+
+### Original writer compatibility
+
+A reservation stays with the login that wrote it. Replay, `recover` and
+`cancel` from any other login refuse, including another qualified Broker.
+A hold written by a login that also holds `dw_runtime` cannot be settled
+through this command: that login fails Broker qualification and no other
+login may take the hold over.
+
+Before replacing a deployed binary, inspect the retained holds in scope and
+their `writer_oid`. An unresolved hold that needs such a combined-role login
+blocks the replacement until the owner decides its disposition. Keep the
+historical rows, receipts and recovery artifacts; do not rewrite
+`writer_oid` or widen memberships.
 
 ## Reserve
 
@@ -135,15 +161,16 @@ The retry is the same identity — the ledger replays its original record.
 
 1. `duskweave prepare-operation --engagement E --campaign C` → new UUID.
 2. Write the bounded input document; run `m1-inference-budget
-   --action reserve` with the Broker credential source.
+   --action reserve` with both the core and Broker selectors.
 3. While a hold exists, session `prepare` on the same scope refuses;
    unrelated scopes stay writable. A second inference hold on the same
    scope refuses until the first is cancelled.
 4. Any `unknown` or 124 outcome: run `m1-inference-budget
-   --action recover` with the same operation on a fresh connection
-   before retrying; the same identity replays its original record.
+   --action recover` with the same operation and the same Broker login on
+   a fresh connection before retrying; the same identity replays its
+   original record.
 5. To release capacity explicitly, run `m1-inference-budget
-   --action cancel` with the original operation.
+   --action cancel` with the original operation and Broker login.
 
 ## Limits
 
