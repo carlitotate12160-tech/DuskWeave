@@ -6,16 +6,24 @@ use super::super::super::custody::{
 };
 use super::super::super::descriptor::{ErrorStatus, sha256_hex};
 use super::super::binding::QualificationManifest;
-use super::super::files::{PhaseJournal, publish_phase_journal, write_root_json_exclusive};
+use super::super::files::{
+    PhaseJournal, create_exclusive_owned_stage, finalize_exclusive_owned_file,
+    publish_phase_journal, remove_owned_leaf_confirmed, write_root_json_exclusive,
+};
 use super::super::input::{DRes, DeployEnv, DeployError, DeployStatus, MAX_MANIFEST_BYTES};
+use super::super::process_io::SubprocessOut;
+use super::candidate::verify_libtest_summary;
 pub(in super::super) use super::candidate::{
     DevDeployReceipt, DevFailureRecord, DevInspectReport, ManifestObservation,
 };
 use super::input::NativeVerifierRequest;
-pub(in super::super) use super::input::{NativeCompletionWitness, NativeScenarioOutcome};
+pub(in super::super) use super::input::{
+    NativeCompletionWitness, NativeScenarioOutcome, NativeVerifierFailure,
+};
 use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, statat};
+use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 use rustix::io::Errno;
+use rustix::process::{getegid, geteuid};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod inspection;
@@ -36,6 +44,72 @@ pub(super) const MANDATORY_NATIVE_SCENARIOS: [&str; 10] = [
 ];
 
 pub(super) const PUBLISHED_MANIFEST_MODE: u32 = 0o444;
+
+pub(super) const NATIVE_FAILURE_LEAF: &str = "native-verifier-failure.json";
+const NATIVE_FAILURE_STAGE: &str = ".native-verifier-failure.stage";
+const NATIVE_MARKER_PREFIX: &str = "DW_DEV_NATIVE_";
+const CLEANUP_UNRESOLVED_MARKER: &str = "DW_DEV_NATIVE_UNRESOLVED";
+// Both bounds keep the serialized record under `MAX_MANIFEST_BYTES` for `--inspect`.
+const MAX_NATIVE_MARKERS: usize = 32;
+const MAX_NATIVE_MARKER_CHARS: usize = 200;
+
+fn classify_failed_native_verifier(out: &SubprocessOut) -> DeployError {
+    if out.code.is_none() {
+        return DeployError::unknown("native_verifier_abnormal_termination_unresolved");
+    }
+    let text = std::str::from_utf8(&out.stdout).ok();
+    let unresolved =
+        out.code != Some(1) || text.is_none_or(|t| t.contains(CLEANUP_UNRESOLVED_MARKER));
+    if unresolved {
+        DeployError::unknown("native_verifier_cleanup_unresolved")
+    } else {
+        DeployError::refused("native_verifier_execution_failed")
+    }
+}
+
+/// Keeps only the verifier's own marker text; all other child output is dropped.
+fn native_markers(stdout: &[u8]) -> Vec<String> {
+    let printable = |c: char| {
+        if c.is_ascii_graphic() || c == ' ' {
+            c
+        } else {
+            '?'
+        }
+    };
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| line.find(NATIVE_MARKER_PREFIX).map(|at| &line[at..]))
+        .take(MAX_NATIVE_MARKERS)
+        .map(|marker| {
+            let bounded = marker.chars().take(MAX_NATIVE_MARKER_CHARS);
+            bounded.map(printable).collect()
+        })
+        .collect()
+}
+
+/// Accepts a completed verifier run, or hands `keep` what the failed run reported.
+pub(super) fn judge_native_run(
+    operation_id: &str,
+    out: &SubprocessOut,
+    keep: &dyn Fn(NativeVerifierFailure),
+) -> DRes<()> {
+    let judged = if out.code == Some(0) {
+        verify_libtest_summary(&out.stdout)
+    } else {
+        Err(classify_failed_native_verifier(out))
+    };
+    judged.inspect_err(|error| {
+        keep(NativeVerifierFailure {
+            operation_id: operation_id.to_owned(),
+            status: error.status.as_str().to_owned(),
+            reason: error.reason.clone(),
+            exit_code: out.code,
+            stdout_bytes: out.stdout.len(),
+            stderr_bytes: out.stderr_bytes,
+            markers: native_markers(&out.stdout),
+        });
+    })
+}
 
 pub(super) fn open_manifest_dir(
     env: &DeployEnv,
@@ -209,6 +283,40 @@ pub(super) fn write_op_json<T: serde::Serialize>(
     let (sha, _) = write_root_json_exclusive(op_fd, leaf, val, 0o400, uids)?;
     fsync_dirs(&[op_fd])?;
     Ok(sha)
+}
+
+/// Publishes the failed-verifier record only after it is completely written, so
+/// `--inspect` never has to load a partial one.
+pub(in super::super) fn retain_native_failure(
+    op_fd: &OwnedFd,
+    record: &NativeVerifierFailure,
+    uids: &[u32],
+) -> DRes<()> {
+    let mut raw = serde_json::to_vec_pretty(record)
+        .map_err(|_| DeployError::incomplete("native_failure_serialize_failed"))?;
+    raw.push(b'\n');
+    let owner = (geteuid().as_raw(), getegid().as_raw());
+    // Only unlink the stage after exclusive acquisition succeeds.
+    let file = create_exclusive_owned_stage(op_fd, NATIVE_FAILURE_STAGE)?;
+    let published =
+        finalize_exclusive_owned_file(op_fd, NATIVE_FAILURE_STAGE, file, &raw, 0o400, owner, uids)
+            .and_then(|_| promote_native_failure_stage(op_fd));
+    if published.is_err() {
+        remove_owned_leaf_confirmed(op_fd, NATIVE_FAILURE_STAGE)?;
+    }
+    published
+}
+
+fn promote_native_failure_stage(op_fd: &OwnedFd) -> DRes<()> {
+    renameat_with(
+        op_fd,
+        NATIVE_FAILURE_STAGE,
+        op_fd,
+        NATIVE_FAILURE_LEAF,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|_| DeployError::incomplete("native_failure_publish_failed"))?;
+    Ok(fsync_dirs(&[op_fd])?)
 }
 
 pub(super) fn record_journal(op_fd: &OwnedFd, journal: &PhaseJournal, uids: &[u32]) -> DRes<()> {

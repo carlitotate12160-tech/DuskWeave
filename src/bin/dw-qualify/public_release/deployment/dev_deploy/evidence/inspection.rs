@@ -16,8 +16,8 @@ use super::super::super::provision_custody::verify_config_custody_readonly;
 use super::super::database::inspect_sql_state;
 use super::super::input::{DevDeployRequest, SqlStateCounts};
 use super::{
-    DevDeployReceipt, DevFailureRecord, DevInspectReport, ManifestObservation,
-    inspect_active_manifest_readonly,
+    DevDeployReceipt, DevFailureRecord, DevInspectReport, ManifestObservation, NATIVE_FAILURE_LEAF,
+    NativeVerifierFailure, inspect_active_manifest_readonly,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, statat};
@@ -91,6 +91,7 @@ struct LoadedOpArtifacts {
     phase_journal: Option<PhaseJournal>,
     candidate_manifest: Option<QualificationManifest>,
     failure_record: Option<DevFailureRecord>,
+    native_verifier_failure: Option<NativeVerifierFailure>,
     receipt: Option<DevDeployReceipt>,
 }
 
@@ -100,6 +101,7 @@ fn load_op_artifacts(op_fd: &OwnedFd, uids: &[u32]) -> DRes<LoadedOpArtifacts> {
         phase_journal: read_opt(op_fd, "phase-journal.json", MAX_MANIFEST_BYTES, uids)?,
         candidate_manifest: read_opt(op_fd, "candidate-manifest.json", MAX_MANIFEST_BYTES, uids)?,
         failure_record: read_opt(op_fd, "failure-record.json", MAX_MANIFEST_BYTES, uids)?,
+        native_verifier_failure: read_opt(op_fd, NATIVE_FAILURE_LEAF, MAX_MANIFEST_BYTES, uids)?,
         receipt: read_opt(op_fd, "deploy-receipt.json", MAX_MANIFEST_BYTES, uids)?,
     })
 }
@@ -275,6 +277,7 @@ pub(in super::super) fn inspect_operation(
         sql_state,
         installed_hashes_match,
         failure_record: art.failure_record,
+        native_verifier_failure: art.native_verifier_failure,
         receipt: art.receipt,
     })
 }

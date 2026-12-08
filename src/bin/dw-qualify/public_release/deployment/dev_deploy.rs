@@ -352,6 +352,18 @@ pub(super) fn observe_existing_manifest_for_test(
     publication::observe_existing_active_manifest(env, now_ms)
 }
 
+/// Runs the production native-boundary step into a fresh operation directory.
+#[cfg(test)]
+pub(super) fn verify_native_boundary_for_test(
+    env: &DeployEnv,
+    req: &input::DevDeployRequest,
+    installed: &std::collections::BTreeMap<String, String>,
+) -> DRes<String> {
+    let (_, op_fd) = create_operation_dir(env, &req.operation_id)?;
+    let budget = OperationBudget::new();
+    verify_native_boundary(env, &op_fd, req, installed, uuid::Uuid::nil(), budget)
+}
+
 #[cfg(test)]
 pub(super) fn quarantine_failure_for_test(
     env: &DeployEnv,
@@ -371,7 +383,7 @@ pub(super) use candidate::{
     verify_self_exe_custody,
 };
 #[cfg(test)]
-pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome};
+pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome, retain_native_failure};
 #[cfg(test)]
 pub(super) use input::{
     DevDeployRequest, DevPgOp, DevPgRequest, DevPgResponse, NativeVerifierRequest,

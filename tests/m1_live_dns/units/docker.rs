@@ -2,7 +2,13 @@ use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+thread_local! {
+    static SHARED_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
 pub(super) fn root() -> PathBuf {
+    if let Some(shared) = SHARED_ROOT.with(|slot| slot.borrow().clone()) {
+        return shared;
+    }
     let path = std::env::temp_dir().join(format!(
         "dw-docker-{}-{}",
         std::process::id(),
@@ -10,6 +16,41 @@ pub(super) fn root() -> PathBuf {
     ));
     std::fs::create_dir_all(&path).unwrap();
     path
+}
+/// Spawns a thread that reads and removes teardown records in the caller's directory.
+pub(crate) fn spawn_sharing_records<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    let records = root();
+    std::thread::spawn(move || {
+        SHARED_ROOT.with(|slot| *slot.borrow_mut() = Some(records));
+        work()
+    })
+}
+#[test]
+fn a_sharing_thread_removes_the_container_its_caller_recorded() {
+    let attempt = Uuid::new_v4();
+    let record = record_path(attempt, false);
+    std::fs::write(&record, "sha256:expected").unwrap();
+    std::fs::write(record.with_extension("complete"), []).unwrap();
+    let removed = spawn_sharing_records(move || {
+        let gone = std::cell::Cell::new(false);
+        command::inject(move |args, _| match args[0] {
+            "ps" if gone.get() => Ok(String::new()),
+            "ps" => Ok("present".into()),
+            "inspect" => Ok(format!("id sha256:expected live-dns-20261030 {attempt}")),
+            "rm" => {
+                gone.set(true);
+                Ok(String::new())
+            }
+            _ => unreachable!(),
+        });
+        remove(attempt, false, Instant::now() + Duration::from_millis(1000))
+    })
+    .join()
+    .unwrap();
+    assert_eq!(removed, Ok(()));
+    assert!(!record.exists(), "the caller's teardown record is settled");
 }
 fn failed_create(result: Res<String>) -> Vec<String> {
     let calls = Rc::new(RefCell::new(Vec::new()));
