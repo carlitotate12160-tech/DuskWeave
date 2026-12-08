@@ -1,17 +1,20 @@
 //! Same-host revocation and premise lifecycle control. Local files never confer authority.
 use super::control_domain::m1_reasoning::transport_control::{Permit, ReportedGuard};
 use super::control_domain::m1_run::RunRequest;
+use super::control_domain::mission::{CampaignId, EngagementId};
 use super::control_domain::{Fail, Res};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, SyncSender, channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub(crate) mod custody_probe;
 pub(crate) mod premise;
 pub(crate) mod storage;
+use custody_probe::PreparationScope;
 
 #[allow(dead_code)] // This module is also included by the library's private control fixtures.
 static REPORTER: OnceLock<SyncSender<ReportedGuard>> = OnceLock::new();
@@ -64,6 +67,11 @@ pub(crate) const READY_PREFIX: &str = "m1_run_ready_v1";
 pub(crate) fn ready_frame(run: Uuid, phase: &str) -> String {
     format!("{READY_PREFIX} {run} {phase}")
 }
+/// Cumulative bound of one local-control preparation.
+#[allow(dead_code)]
+pub(crate) fn local_control_bound() -> Duration {
+    CONTROL_BOUND
+}
 /// Fixed launch-to-readiness policy; instrumentation cannot widen it.
 #[allow(dead_code)]
 pub(crate) fn preparation_bound() -> Duration {
@@ -73,19 +81,54 @@ pub(crate) fn preparation_bound() -> Duration {
 pub(crate) struct Binding {
     root: PathBuf,
     run: Uuid,
-    engagement: Uuid,
-    campaign: Uuid,
+    engagement: EngagementId,
+    campaign: CampaignId,
     generation: u64,
     request_sha256: String,
 }
 #[allow(unused_imports)]
 pub(crate) use premise::TerrainGuard;
-#[cfg(unix)]
-fn private_access(root: &Path, deadline: Instant) -> Res<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if Instant::now() >= deadline {
+fn safe_root(root: &Path) -> Res<()> {
+    if !local_absolute(root) || root.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(UNAVAILABLE);
     }
+    for ancestor in root.ancestors() {
+        let meta = fs::symlink_metadata(ancestor).map_err(|_| UNAVAILABLE)?;
+        if !meta.is_dir() || redirected(&meta) {
+            return Err(UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn local_absolute(root: &Path) -> bool {
+    use std::path::Prefix;
+    root.is_absolute()
+        && matches!(root.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+#[cfg(not(windows))]
+fn local_absolute(root: &Path) -> bool {
+    root.is_absolute()
+}
+
+#[cfg(windows)]
+fn redirected(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn redirected(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[cfg(unix)]
+fn private_access(root: &Path, scope: &PreparationScope) -> Res<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    scope.check()?;
     let metadata = fs::metadata(root).map_err(|_| UNAVAILABLE)?;
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err(UNAVAILABLE);
@@ -109,57 +152,29 @@ fn write_probe(root: &Path) -> Res<PathBuf> {
     Ok(probe)
 }
 #[cfg(windows)]
-fn private_access(root: &Path, deadline: Instant) -> Res<()> {
-    use std::process::{Command, Stdio};
-    if Instant::now() >= deadline {
-        return Err(UNAVAILABLE);
-    }
-    // Fixed read-only ACL query. No input is interpolated into script text.
-    let script = "$ErrorActionPreference='Stop'; $a=Get-Acl -LiteralPath $env:DW_M1_RUN_CONTROL_ROOT; \
-        $s=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
-        if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s){exit 1}; \
-        foreach($r in $a.Access){if($r.AccessControlType -eq 'Allow' -and \
-        $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin \
-        @($s,'S-1-5-18','S-1-5-32-544')){exit 1}}; exit 0";
-    let system = std::env::var_os("SystemRoot").ok_or(UNAVAILABLE)?;
-    let child =
-        Command::new(Path::new(&system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-            .env_clear()
-            .env("SystemRoot", system)
-            .env("DW_M1_RUN_CONTROL_ROOT", root)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| UNAVAILABLE)?;
-    wait_acl_probe(child, deadline)?;
+fn private_access(root: &Path, scope: &PreparationScope) -> Res<()> {
+    scope.query_custody(root)?;
     let probe = write_probe(root)?;
     fs::remove_file(probe).map_err(|_| UNAVAILABLE)
 }
-#[cfg(windows)]
-fn wait_acl_probe(mut child: std::process::Child, deadline: Instant) -> Res<()> {
-    let end = deadline.min(Instant::now() + Duration::from_millis(1500));
-    loop {
-        if let Some(status) = child.try_wait().map_err(|_| UNAVAILABLE)? {
-            return status.success().then_some(()).ok_or(UNAVAILABLE);
-        }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(UNAVAILABLE);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn qualify_root(root: &Path, scope: &PreparationScope) -> Res<()> {
+    scope.check()?;
+    safe_root(root)?;
+    private_access(root, scope)
 }
-fn qualify_root(root: &Path, deadline: Instant) -> Res<()> {
-    storage::safe_root(root)?;
-    private_access(root, deadline)
+/// Owner-local view of root custody qualification for startup tests.
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+pub(crate) fn qualify_root_within(root: &Path, scope: &PreparationScope) -> Res<()> {
+    qualify_root(root, scope)
+}
+fn root_within(scope: &PreparationScope) -> Res<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("DW_M1_RUN_CONTROL_ROOT").ok_or(UNAVAILABLE)?);
+    qualify_root(&root, scope)?;
+    Ok(root)
 }
 fn root_until(deadline: Instant) -> Res<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("DW_M1_RUN_CONTROL_ROOT").ok_or(UNAVAILABLE)?);
-    qualify_root(&root, deadline)?;
-    Ok(root)
+    root_within(&PreparationScope::until(deadline))
 }
 fn run_marker(root: &Path, run: Uuid) -> PathBuf {
     root.join(format!("{run}.run-stop"))
@@ -185,65 +200,68 @@ fn write_stop(path: &Path) -> Res<()> {
 impl Binding {
     #[allow(dead_code)]
     pub(crate) fn initialize(q: &RunRequest) -> Res<Self> {
-        let deadline = Instant::now() + CONTROL_BOUND;
-        let root = root_until(deadline)?;
-        Self::initialize_in_root(root, q, deadline)
+        Self::initialize_within(q, &PreparationScope::bounded())
+    }
+    /// Creates the run's one baseline under the caller's absolute preparation bound.
+    #[allow(dead_code)]
+    pub(crate) fn initialize_within(q: &RunRequest, scope: &PreparationScope) -> Res<Self> {
+        let root = root_within(scope)?;
+        Self::initialize_in_root(root, q, scope)
     }
     #[allow(dead_code)]
     pub(crate) fn initialize_with_root(root: &Path, q: &RunRequest) -> Res<Self> {
-        let deadline = Instant::now() + CONTROL_BOUND;
-        qualify_root(root, deadline)?;
-        Self::initialize_in_root(root.to_path_buf(), q, deadline)
+        let scope = PreparationScope::bounded();
+        qualify_root(root, &scope)?;
+        Self::initialize_in_root(root.to_path_buf(), q, &scope)
     }
     #[allow(dead_code)]
-    fn initialize_in_root(root: PathBuf, q: &RunRequest, deadline: Instant) -> Res<Self> {
+    fn initialize_in_root(root: PathBuf, q: &RunRequest, scope: &PreparationScope) -> Res<Self> {
         let request_sha256 = premise::request_sha256(q)?;
-        let (run, engagement, campaign) = (
-            q.run_id,
-            q.context.mission.engagement_id.0,
-            q.context.mission.campaign_id.0,
-        );
-        let lock = storage::lock_campaign(
-            &root,
-            &premise::lock_path(&root, engagement, campaign),
-            deadline,
-        )?;
-        Self::check_stop_markers(&root, run, engagement, campaign)?;
-        let generation =
-            premise::bind_new_run(&root, engagement, campaign, run, &request_sha256, deadline)?;
-        drop(lock);
-        if Instant::now() >= deadline {
-            return Err(UNAVAILABLE);
-        }
-        let binding = Self {
+        let mission = &q.context.mission;
+        let (run, engagement, campaign) = (q.run_id, mission.engagement_id, mission.campaign_id);
+        let mut binding = Self {
             root,
             run,
             engagement,
             campaign,
-            generation,
+            generation: 0,
             request_sha256,
         };
+        binding.generation = binding.claim_generation(scope)?;
+        scope.check()?;
         binding.current()?;
         Ok(binding)
     }
+    /// Publishes this run's one baseline while holding the campaign lock.
+    fn claim_generation(&self, scope: &PreparationScope) -> Res<u64> {
+        let (root, engagement, campaign) = (&self.root, self.engagement, self.campaign);
+        let deadline = scope.deadline();
+        let path = premise::lock_path(root, engagement, campaign);
+        let _lock = storage::lock_campaign(root, &path, deadline)?;
+        scope.check()?;
+        Self::check_stop_markers(root, self.run, engagement, campaign)?;
+        let sha = &self.request_sha256;
+        premise::bind_new_run(root, engagement, campaign, self.run, sha, deadline)
+    }
     pub(crate) fn qualify(q: &RunRequest) -> Res<Self> {
-        let deadline = Instant::now() + CONTROL_BOUND;
-        let root = root_until(deadline)?;
-        Self::load_in_root(root, q, deadline)
+        Self::qualify_within(q, &PreparationScope::bounded())
+    }
+    /// Load-only qualification; it never creates or advances local state.
+    pub(crate) fn qualify_within(q: &RunRequest, scope: &PreparationScope) -> Res<Self> {
+        let root = root_within(scope)?;
+        Self::load_in_root(root, q, scope)
     }
     #[allow(dead_code)]
     pub(crate) fn qualify_with_root(root: &Path, q: &RunRequest) -> Res<Self> {
-        let deadline = Instant::now() + CONTROL_BOUND;
-        qualify_root(root, deadline)?;
-        Self::load_in_root(root.to_path_buf(), q, deadline)
+        let scope = PreparationScope::bounded();
+        qualify_root(root, &scope)?;
+        Self::load_in_root(root.to_path_buf(), q, &scope)
     }
-    fn load_in_root(root: PathBuf, q: &RunRequest, deadline: Instant) -> Res<Self> {
+    fn load_in_root(root: PathBuf, q: &RunRequest, scope: &PreparationScope) -> Res<Self> {
         let request_sha256 = premise::request_sha256(q)?;
-        let (run, engagement, campaign) = (
-            q.run_id,
-            q.context.mission.engagement_id.0,
-            q.context.mission.campaign_id.0,
-        );
+        let mission = &q.context.mission;
+        let (run, engagement, campaign) = (q.run_id, mission.engagement_id, mission.campaign_id);
+        scope.check()?;
         let baseline = premise::load_baseline(&root, engagement, campaign, run, &request_sha256)?;
         let binding = Self {
             root,
@@ -254,20 +272,23 @@ impl Binding {
             request_sha256,
         };
         binding.current()?;
-        if Instant::now() >= deadline {
-            return Err(UNAVAILABLE);
-        }
+        scope.check()?;
         Ok(binding)
     }
-    fn check_stop_markers(root: &Path, run: Uuid, engagement: Uuid, campaign: Uuid) -> Res<()> {
+    fn check_stop_markers(
+        root: &Path,
+        run: Uuid,
+        engagement: EngagementId,
+        campaign: CampaignId,
+    ) -> Res<()> {
         let clear = absent(&run_marker(root, run))?
-            && absent(&campaign_marker(root, engagement, campaign))?;
+            && absent(&campaign_marker(root, engagement.0, campaign.0))?;
         clear
             .then_some(())
             .ok_or(Fail::State("run_control_stopped"))
     }
     pub(crate) fn current(&self) -> Res<()> {
-        storage::safe_root(&self.root)?;
+        safe_root(&self.root)?;
         Self::check_stop_markers(&self.root, self.run, self.engagement, self.campaign)?;
         premise::verify_current(
             &self.root,

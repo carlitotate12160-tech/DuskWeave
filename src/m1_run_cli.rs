@@ -6,6 +6,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 mod https_loop;
+mod startup;
 
 fn store() -> Res<PgRunStore> {
     Ok(PgRunStore::new(
@@ -130,13 +131,6 @@ pub(super) fn drive_phase(
     }
     outcome
 }
-fn init_phase_control(run: &RunRecord, phase: RunPhase) -> Res<()> {
-    if phase == RunPhase::DecisionOne && run.request.supervised_inference() {
-        super::m1_run_control::Binding::initialize(&run.request)?;
-    }
-    Ok(())
-}
-
 fn pre_spawn_diagnostic(
     run: &RunRecord,
     phase: RunPhase,
@@ -170,9 +164,7 @@ fn wait_phase(
     run_deadline: Instant,
 ) -> Res<()> {
     let r = run.request.run_id;
-    let launch_result = init_phase_control(run, phase)
-        .and_then(|()| super::m1_run_supervision::PhaseChild::launch(run, phase, deadline));
-    let mut child = match launch_result {
+    let mut child = match startup::launch(store, run, phase, deadline) {
         Ok(child) => child,
         Err(error) => {
             let diagnostic = pre_spawn_diagnostic(run, phase, error);

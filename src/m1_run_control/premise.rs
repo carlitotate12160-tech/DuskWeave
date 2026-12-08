@@ -1,11 +1,13 @@
 //! Campaign premise generation/pending state and immutable run baseline records.
 use super::super::control_domain::m1_run::RunRequest;
+use super::super::control_domain::mission::{CampaignId, EngagementId};
 use super::super::control_domain::{Fail, Res};
+use super::custody_probe::PreparationScope;
 use super::storage::{
-    CampaignLock, MAX_RECORD_BYTES, create_private_dir, dir_exists, lock_campaign, publish_atomic,
-    read_bounded_file, safe_root,
+    CampaignLock, MAX_RECORD_BYTES, Publication, create_private_dir, dir_exists, lock_campaign,
+    publish_atomic, read_bounded_file,
 };
-use super::{CONTROL_BOUND, UNAVAILABLE, qualify_root, root_until};
+use super::{CONTROL_BOUND, UNAVAILABLE, qualify_root, root_until, safe_root};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -19,8 +21,8 @@ pub(crate) const BASELINE_VERSION: &str = "m1_run_premise_binding_v1";
 #[serde(deny_unknown_fields)]
 pub(crate) struct PremiseState {
     pub version: String,
-    pub engagement_id: Uuid,
-    pub campaign_id: Uuid,
+    pub engagement_id: EngagementId,
+    pub campaign_id: CampaignId,
     pub generation: u64,
     pub pending: bool,
 }
@@ -29,23 +31,23 @@ pub(crate) struct PremiseState {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunBaseline {
     pub version: String,
-    pub engagement_id: Uuid,
-    pub campaign_id: Uuid,
+    pub engagement_id: EngagementId,
+    pub campaign_id: CampaignId,
     pub run_id: Uuid,
     pub generation: u64,
     pub request_sha256: String,
 }
 
 #[allow(dead_code)]
-pub(crate) fn lock_path(root: &Path, e: Uuid, c: Uuid) -> PathBuf {
+pub(crate) fn lock_path(root: &Path, e: EngagementId, c: CampaignId) -> PathBuf {
     root.join(format!("{e}.{c}.premise.lock"))
 }
 
-pub(crate) fn premise_dir(root: &Path, e: Uuid, c: Uuid) -> PathBuf {
+pub(crate) fn premise_dir(root: &Path, e: EngagementId, c: CampaignId) -> PathBuf {
     root.join(format!("{e}.{c}.premise"))
 }
 
-pub(crate) fn state_path(root: &Path, e: Uuid, c: Uuid) -> PathBuf {
+pub(crate) fn state_path(root: &Path, e: EngagementId, c: CampaignId) -> PathBuf {
     premise_dir(root, e, c).join("state.json")
 }
 
@@ -71,13 +73,13 @@ pub(crate) fn encode_record<T: Serialize>(value: &T) -> Res<Vec<u8>> {
     (utf8_ok && bounded).then_some(bytes).ok_or(UNAVAILABLE)
 }
 
-fn parse_state(bytes: &[u8], e: Uuid, c: Uuid) -> Res<PremiseState> {
+fn parse_state(bytes: &[u8], e: EngagementId, c: CampaignId) -> Res<PremiseState> {
     let text = std::str::from_utf8(bytes).map_err(|_| UNAVAILABLE)?;
     let state: PremiseState = serde_json::from_str(text).map_err(|_| UNAVAILABLE)?;
     let valid = [
         state.version == STATE_VERSION,
-        !e.is_nil(),
-        !c.is_nil(),
+        !e.0.is_nil(),
+        !c.0.is_nil(),
         state.engagement_id == e,
         state.campaign_id == c,
     ];
@@ -96,8 +98,8 @@ fn valid_sha256_hex(raw: &str, expected: &str) -> bool {
 
 fn parse_baseline(
     bytes: &[u8],
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     run: Uuid,
     expected_sha: &str,
 ) -> Res<RunBaseline> {
@@ -105,8 +107,8 @@ fn parse_baseline(
     let baseline: RunBaseline = serde_json::from_str(text).map_err(|_| UNAVAILABLE)?;
     let valid = [
         baseline.version == BASELINE_VERSION,
-        !e.is_nil(),
-        !c.is_nil(),
+        !e.0.is_nil(),
+        !c.0.is_nil(),
         !run.is_nil(),
         baseline.engagement_id == e,
         baseline.campaign_id == c,
@@ -120,7 +122,7 @@ fn parse_baseline(
         .ok_or(UNAVAILABLE)
 }
 
-pub(crate) fn load_state(root: &Path, e: Uuid, c: Uuid) -> Res<PremiseState> {
+pub(crate) fn load_state(root: &Path, e: EngagementId, c: CampaignId) -> Res<PremiseState> {
     let dir = premise_dir(root, e, c);
     let bytes = read_bounded_file(root, &dir, &state_path(root, e, c))?;
     parse_state(&bytes, e, c)
@@ -128,8 +130,8 @@ pub(crate) fn load_state(root: &Path, e: Uuid, c: Uuid) -> Res<PremiseState> {
 
 pub(crate) fn load_baseline(
     root: &Path,
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     run: Uuid,
     expected_sha: &str,
 ) -> Res<RunBaseline> {
@@ -138,23 +140,26 @@ pub(crate) fn load_baseline(
     parse_baseline(&bytes, e, c, run, expected_sha)
 }
 
-fn publish_state(root: &Path, state: &PremiseState, deadline: Instant) -> Res<()> {
+fn publish_state(root: &Path, state: &PremiseState, deadline: Instant) -> Res<Publication> {
     let bytes = encode_record(state)?;
     let dir = premise_dir(root, state.engagement_id, state.campaign_id);
     let target = state_path(root, state.engagement_id, state.campaign_id);
     publish_atomic(root, &dir, &target, &bytes, deadline)
 }
 
+fn require_scope(e: EngagementId, c: CampaignId) -> Res<()> {
+    let named = !e.0.is_nil() && !c.0.is_nil();
+    named.then_some(()).ok_or(UNAVAILABLE)
+}
+
 #[allow(dead_code)]
 pub(super) fn init_or_load_state(
     root: &Path,
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     deadline: Instant,
 ) -> Res<PremiseState> {
-    if e.is_nil() || c.is_nil() {
-        return Err(UNAVAILABLE);
-    }
+    require_scope(e, c)?;
     let dir = premise_dir(root, e, c);
     if dir_exists(&dir)? {
         return load_state(root, e, c);
@@ -167,21 +172,22 @@ pub(super) fn init_or_load_state(
         generation: 0,
         pending: false,
     };
-    publish_state(root, &initial, deadline)?;
+    publish_state(root, &initial, deadline)?.require_confirmed()?;
     Ok(initial)
 }
 
 #[allow(dead_code)]
 pub(super) fn create_baseline(
     root: &Path,
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     run: Uuid,
     generation: u64,
     request_sha256: String,
     deadline: Instant,
 ) -> Res<RunBaseline> {
-    if e.is_nil() || c.is_nil() || run.is_nil() {
+    require_scope(e, c)?;
+    if run.is_nil() {
         return Err(UNAVAILABLE);
     }
     let dir = run_dir(root, run);
@@ -195,12 +201,12 @@ pub(super) fn create_baseline(
         request_sha256,
     };
     let bytes = encode_record(&baseline)?;
-    publish_atomic(root, &dir, &baseline_path(root, run), &bytes, deadline)?;
+    publish_atomic(root, &dir, &baseline_path(root, run), &bytes, deadline)?.require_confirmed()?;
     Ok(baseline)
 }
 
 #[allow(dead_code)]
-fn next_generation(root: &Path, dir: &Path, e: Uuid, c: Uuid) -> Res<u64> {
+fn next_generation(root: &Path, dir: &Path, e: EngagementId, c: CampaignId) -> Res<u64> {
     if !dir_exists(dir)? {
         create_private_dir(root, dir)?;
         return Ok(1);
@@ -213,10 +219,13 @@ fn next_generation(root: &Path, dir: &Path, e: Uuid, c: Uuid) -> Res<u64> {
 }
 
 #[allow(dead_code)]
-pub(super) fn begin_mutation(root: &Path, e: Uuid, c: Uuid, deadline: Instant) -> Res<u64> {
-    if e.is_nil() || c.is_nil() {
-        return Err(UNAVAILABLE);
-    }
+pub(super) fn begin_mutation(
+    root: &Path,
+    e: EngagementId,
+    c: CampaignId,
+    deadline: Instant,
+) -> Res<u64> {
+    require_scope(e, c)?;
     let dir = premise_dir(root, e, c);
     let next = next_generation(root, &dir, e, c)?;
     let next_state = PremiseState {
@@ -226,18 +235,19 @@ pub(super) fn begin_mutation(root: &Path, e: Uuid, c: Uuid, deadline: Instant) -
         generation: next,
         pending: true,
     };
-    publish_state(root, &next_state, deadline)?;
+    // SQL may follow only a confirmed pending publication.
+    publish_state(root, &next_state, deadline)?.require_confirmed()?;
     Ok(next)
 }
 
 #[allow(dead_code)]
 pub(super) fn resolve_mutation(
     root: &Path,
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     expected_generation: u64,
     deadline: Instant,
-) -> Res<()> {
+) -> Res<Publication> {
     let current = load_state(root, e, c)?;
     let valid = current.pending && current.generation == expected_generation;
     if !valid {
@@ -256,8 +266,8 @@ pub(super) fn resolve_mutation(
 #[allow(dead_code)]
 pub(super) fn bind_new_run(
     root: &Path,
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     run: Uuid,
     request_sha256: &str,
     deadline: Instant,
@@ -280,8 +290,8 @@ pub(super) fn bind_new_run(
 
 pub(super) fn verify_current(
     root: &Path,
-    e: Uuid,
-    c: Uuid,
+    e: EngagementId,
+    c: CampaignId,
     run: Uuid,
     generation: u64,
     request_sha256: &str,
@@ -300,15 +310,15 @@ pub(super) fn verify_current(
 #[allow(dead_code)]
 pub(crate) struct TerrainGuard {
     root: PathBuf,
-    engagement: Uuid,
-    campaign: Uuid,
+    engagement: EngagementId,
+    campaign: CampaignId,
     generation: u64,
     _lock: CampaignLock,
 }
 
 impl TerrainGuard {
     #[allow(dead_code)]
-    pub(crate) fn begin(e: Uuid, c: Uuid) -> Res<Option<Self>> {
+    pub(crate) fn begin(e: EngagementId, c: CampaignId) -> Res<Option<Self>> {
         if std::env::var_os("DW_M1_RUN_CONTROL_ROOT").is_none() {
             return Ok(None);
         }
@@ -318,17 +328,20 @@ impl TerrainGuard {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn begin_with_root(root: &Path, e: Uuid, c: Uuid) -> Res<Self> {
+    pub(crate) fn begin_with_root(root: &Path, e: EngagementId, c: CampaignId) -> Res<Self> {
         let deadline = Instant::now() + CONTROL_BOUND;
-        qualify_root(root, deadline)?;
+        qualify_root(root, &PreparationScope::until(deadline))?;
         Self::begin_in_root(root.to_path_buf(), e, c, deadline)
     }
 
     #[allow(dead_code)]
-    fn begin_in_root(root: PathBuf, e: Uuid, c: Uuid, deadline: Instant) -> Res<Self> {
-        if e.is_nil() || c.is_nil() {
-            return Err(UNAVAILABLE);
-        }
+    fn begin_in_root(
+        root: PathBuf,
+        e: EngagementId,
+        c: CampaignId,
+        deadline: Instant,
+    ) -> Res<Self> {
+        require_scope(e, c)?;
         let lock = lock_campaign(&root, &lock_path(&root, e, c), deadline)?;
         let generation = begin_mutation(&root, e, c, deadline)?;
         if Instant::now() >= deadline {
@@ -344,7 +357,7 @@ impl TerrainGuard {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn resolve(&mut self) -> Res<()> {
+    pub(crate) fn resolve(&mut self) -> Res<Publication> {
         let deadline = Instant::now() + CONTROL_BOUND;
         safe_root(&self.root)?;
         resolve_mutation(

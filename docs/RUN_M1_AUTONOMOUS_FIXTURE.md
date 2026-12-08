@@ -402,15 +402,36 @@ generation/pending premise state (`<e>.<c>.premise.lock`,
 `<e>.<c>.premise/state.json`), aborting before SQL if local control fails to
 begin and invalidating prior runs before slow SQL. A new supervised run binds
 its immutable `<run>.premise-binding/binding.json` once at initial `DecisionOne`
-launch, while later phases and children load only. `m1-terrain-record` clears
-`pending=false` at the same advanced generation only on confirmed
-`committed`+(`completed`|`anomaly`) or confirmed `refused`/`not_committed`/
-`not_recorded`, and retains `pending=true` (`local_control=unresolved`) on
-crash, generic error, or pending history until separate owner disposal.
+launch, while later phases and children load only. The parent keeps renewing the
+run lease while local preparation waits, and spawns a phase only after the lease
+renews and the original phase deadline still holds.
 Markers/EOF only revoke local work: they do not commit SQL authority and
 cannot resume a run. Direct SQL writers still require their common fence;
 inspection and recovery remain database-only and never clear pending state or
 create bindings.
+
+`m1-terrain-record` reports the local-control acknowledgment separately from the
+SQL `publication` and `history` fields:
+
+| `local_control` | Meaning |
+| --- | --- |
+| absent | The premise advanced and `pending=false` was published and acknowledged. |
+| `unresolved` | Local state is not resolved or not known. Pending history, a crash, a generic error or a failure before publication leave `pending=true`; after an ambiguous publication failure neither state is proven. |
+| `published_durability_unconfirmed` | The resolved state is visible and a later run can bind it, but its directory acknowledgment failed. The command exits non-zero with `run_control_durability_unconfirmed`. Do not repeat the intake. |
+
+The same acknowledgment failure before SQL refuses the intake with
+`run_control_durability_unconfirmed` and leaves the visible `pending=true`
+state. The acknowledgment is a directory sync on Linux. Windows has no such
+step, so a successful rename is all that is confirmed there; neither platform
+claim covers storage hardware that ignores flushes.
+
+There is no clear or resume procedure for a blocked campaign scope. Preserve its
+control files and historical records, and reconcile outstanding durable
+obligations under their existing no-effect recovery contracts. Retire the
+blocked scope before any separately owner-authorized replacement campaign with
+its own current registration, permission, qualification and premises. A new
+campaign identifier is not permission to evade unresolved effects or budget
+obligations.
 
 The canonical finite successor allocations and independent clocks are in
 [ADR-016's timing table](adr/ADR-016-execution-broker.md#selected-successor-timing-policy-reasoning-bounded-v1),

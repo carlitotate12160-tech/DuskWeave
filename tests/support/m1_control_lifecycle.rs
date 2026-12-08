@@ -1,8 +1,9 @@
 use super::control_domain::Fail;
 use super::control_domain::m1_run::RunRequest;
+use super::control_domain::mission::{CampaignId, EngagementId};
 use super::m1_run_control::premise::{
-    BASELINE_VERSION, PremiseState, RunBaseline, STATE_VERSION, baseline_path, encode_record,
-    load_baseline, load_state, lock_path, premise_dir, request_sha256, run_dir, state_path,
+    PremiseState, STATE_VERSION, baseline_path, encode_record, load_baseline, load_state,
+    lock_path, premise_dir, request_sha256, run_dir, state_path,
 };
 use super::m1_run_control::storage::lock_campaign;
 use super::m1_run_control::{Binding, TerrainGuard};
@@ -13,14 +14,17 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-struct OwnedRoot(PathBuf);
+#[path = "m1_control_publication.rs"]
+mod publication;
+
+pub(crate) struct OwnedRoot(pub(crate) PathBuf);
 impl Drop for OwnedRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn private_root(tag: &str) -> OwnedRoot {
+pub(crate) fn private_root(tag: &str) -> OwnedRoot {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -57,7 +61,7 @@ fn private_root(tag: &str) -> OwnedRoot {
     OwnedRoot(root)
 }
 
-fn sample_request(e: Uuid, c: Uuid, run_id: Uuid) -> RunRequest {
+pub(crate) fn sample_request(e: EngagementId, c: CampaignId, run_id: Uuid) -> RunRequest {
     let asset = Uuid::from_u128(0x21);
     let perm = Uuid::from_u128(0x500);
     let raw = json!({
@@ -86,10 +90,10 @@ fn sample_request(e: Uuid, c: Uuid, run_id: Uuid) -> RunRequest {
     RunRequest::parse(&serde_json::to_vec(&raw).unwrap()).unwrap()
 }
 
-fn scope(seed: u128) -> (Uuid, Uuid, Uuid, Uuid) {
+pub(crate) fn scope(seed: u128) -> (EngagementId, CampaignId, Uuid, Uuid) {
     (
-        Uuid::from_u128(0x1000 + seed),
-        Uuid::from_u128(0x2000 + seed),
+        EngagementId(Uuid::from_u128(0x1000 + seed)),
+        CampaignId(Uuid::from_u128(0x2000 + seed)),
         Uuid::from_u128(0x3000 + seed),
         Uuid::from_u128(0x4000 + seed),
     )
@@ -99,85 +103,6 @@ fn assert_unqualified<T>(res: Result<T, Fail>, label: &str) {
     assert!(
         matches!(res, Err(Fail::Config("run_control_unqualified"))),
         "expected run_control_unqualified for {label}"
-    );
-}
-
-#[test]
-fn serializer_bounds_and_invalid_record_rejection() {
-    let min_state = PremiseState {
-        version: STATE_VERSION.to_owned(),
-        engagement_id: Uuid::nil(),
-        campaign_id: Uuid::nil(),
-        generation: 0,
-        pending: false,
-    };
-    let max_state = PremiseState {
-        generation: u64::MAX,
-        ..min_state.clone()
-    };
-    let max_base = RunBaseline {
-        version: BASELINE_VERSION.to_owned(),
-        engagement_id: Uuid::nil(),
-        campaign_id: Uuid::nil(),
-        run_id: Uuid::nil(),
-        generation: u64::MAX,
-        request_sha256: "f".repeat(64),
-    };
-    assert_eq!(encode_record(&min_state).unwrap().len(), 172);
-    assert_eq!(encode_record(&max_state).unwrap().len(), 191);
-    assert_eq!(encode_record(&max_base).unwrap().len(), 313);
-    let oversized_struct = PremiseState {
-        version: "v".repeat(400),
-        ..min_state
-    };
-    assert_unqualified(encode_record(&oversized_struct), "oversized struct");
-
-    let root = private_root("corrupt");
-    let (e, c, r1, r2) = scope(1);
-    let q1 = sample_request(e, c, r1);
-    let q2 = sample_request(e, c, r2);
-    let sha1 = request_sha256(&q1).unwrap();
-    let sha2 = request_sha256(&q2).unwrap();
-    let b1 = Binding::initialize_with_root(&root.0, &q1).unwrap();
-    let good_state = std::fs::read(state_path(&root.0, e, c)).unwrap();
-
-    for bad in [
-        b"{}".to_vec(),
-        b"{\"version\":\"m1_premise_state_v1\"}".to_vec(),
-        vec![0xff, 0xfe],
-        serde_json::to_vec(&json!({"version":"wrong","engagement_id":e,"campaign_id":c,"generation":0,"pending":false})).unwrap(),
-        serde_json::to_vec(&json!({"version":STATE_VERSION,"engagement_id":Uuid::from_u128(9),"campaign_id":c,"generation":0,"pending":false})).unwrap(),
-        serde_json::to_vec(&json!({"version":STATE_VERSION,"engagement_id":e,"campaign_id":c,"generation":0,"pending":false,"extra":1})).unwrap(),
-        vec![b' '; 513],
-    ] {
-        std::fs::write(state_path(&root.0, e, c), &bad).unwrap();
-        assert_unqualified(load_state(&root.0, e, c), "bad state load");
-        assert_unqualified(b1.current(), "bad state current");
-        assert_unqualified(Binding::initialize_with_root(&root.0, &q2), "bad state init");
-        assert_unqualified(TerrainGuard::begin_with_root(&root.0, e, c), "bad state begin");
-    }
-    std::fs::write(state_path(&root.0, e, c), good_state).unwrap();
-
-    for bad_base in [
-        b"{".to_vec(),
-        vec![0xff],
-        serde_json::to_vec(&json!({"version":"wrong","engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":sha1})).unwrap(),
-        serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r2,"generation":0,"request_sha256":sha1})).unwrap(),
-        serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":sha2})).unwrap(),
-        serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":"F".repeat(64)})).unwrap(),
-        serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":sha1,"extra":true})).unwrap(),
-        vec![b' '; 513],
-    ] {
-        std::fs::write(baseline_path(&root.0, r1), &bad_base).unwrap();
-        assert_unqualified(b1.current(), "bad baseline current");
-        assert_unqualified(Binding::qualify_with_root(&root.0, &q1), "bad baseline qualify");
-    }
-    let mismatched_gen = serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":1,"request_sha256":sha1})).unwrap();
-    std::fs::write(baseline_path(&root.0, r1), &mismatched_gen).unwrap();
-    assert_unqualified(b1.current(), "tampered baseline generation vs bound");
-    assert_eq!(
-        Binding::qualify_with_root(&root.0, &q1).err(),
-        Some(Fail::State("run_control_stopped"))
     );
 }
 
@@ -336,8 +261,8 @@ fn control_lifecycle_worker() {
         return;
     };
     let root = PathBuf::from(std::env::var_os("DW_M1_RUN_CONTROL_ROOT").unwrap());
-    let e = Uuid::parse_str(&std::env::var("DW_CTRL_ENG").unwrap()).unwrap();
-    let c = Uuid::parse_str(&std::env::var("DW_CTRL_CMP").unwrap()).unwrap();
+    let e = EngagementId::parse(&std::env::var("DW_CTRL_ENG").unwrap()).unwrap();
+    let c = CampaignId::parse(&std::env::var("DW_CTRL_CMP").unwrap()).unwrap();
     let mut guard = TerrainGuard::begin_with_root(&root, e, c).unwrap();
     std::fs::write(root.join("worker-ready"), b"ok").unwrap();
     if mode == "crash_pending" {
@@ -349,7 +274,7 @@ fn control_lifecycle_worker() {
     guard.resolve().unwrap();
 }
 
-fn spawn_worker(mode: &str, root: &Path, e: Uuid, c: Uuid) -> std::process::Child {
+fn spawn_worker(mode: &str, root: &Path, e: EngagementId, c: CampaignId) -> std::process::Child {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.env_clear()
         .env("DW_CONTROL_LIFECYCLE_WORKER", mode)
@@ -443,50 +368,4 @@ fn cross_process_lock_contention_bounded_timeout_and_crash_retention() {
         TerrainGuard::begin_with_root(&root2.0, ec, cc).err(),
         Some(Fail::State("run_control_unresolved"))
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn unix_symlinks_and_group_world_modes_refuse() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = private_root("unix");
-    let (e, c, r1, r2) = scope(10);
-    let q1 = sample_request(e, c, r1);
-    let q2 = sample_request(e, c, r2);
-    let b1 = Binding::initialize_with_root(&root.0, &q1).unwrap();
-
-    let sym_root = std::env::temp_dir().join(format!("dw-ctrl-sym-{}", std::process::id()));
-    let _ = std::fs::remove_file(&sym_root);
-    symlink(&root.0, &sym_root).unwrap();
-    assert_unqualified(
-        Binding::initialize_with_root(&sym_root, &q2),
-        "symlink root",
-    );
-    let _ = std::fs::remove_file(&sym_root);
-
-    let decoy = root.0.join("decoy.json");
-    std::fs::copy(state_path(&root.0, e, c), &decoy).unwrap();
-    std::fs::remove_file(state_path(&root.0, e, c)).unwrap();
-    symlink(&decoy, state_path(&root.0, e, c)).unwrap();
-    assert_unqualified(b1.current(), "symlink state.json");
-    std::fs::remove_file(state_path(&root.0, e, c)).unwrap();
-    std::fs::rename(&decoy, state_path(&root.0, e, c)).unwrap();
-
-    std::fs::set_permissions(
-        state_path(&root.0, e, c),
-        std::fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
-    assert_unqualified(b1.current(), "world-readable state.json");
-    std::fs::set_permissions(
-        state_path(&root.0, e, c),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-
-    let bad_dir = root.0.join("bad-perms");
-    std::fs::create_dir(&bad_dir).unwrap();
-    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_unqualified(Binding::initialize_with_root(&bad_dir, &q2), "0755 root");
-    let _ = std::fs::remove_dir(&bad_dir);
 }

@@ -12,6 +12,8 @@ mod run_control_host {
     pub(super) mod m1_run_control;
 }
 use run_control_host::m1_run_control as run_control;
+#[path = "m1_autonomous_control_markers.rs"]
+mod control_markers;
 
 struct Basis {
     checks: AtomicUsize,
@@ -345,14 +347,10 @@ fn autonomous_control_worker() {
         return;
     }
     if std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
-        let m = &request.context.mission;
-        let signaled = match mode.as_str() {
-            "signal_run" => run_control::signal_run(request.run_id),
-            _ => run_control::signal_campaign(m.engagement_id.0, m.campaign_id.0),
-        };
-        signaled.unwrap();
-        assert!(run_control::Binding::qualify(&request).is_err());
-        return;
+        return control_markers::signal_only(&mode, &request);
+    }
+    if mode == "baseline_only" {
+        return control_markers::establish_baseline(&request);
     }
     let preparation = run_control::Preparation::start().unwrap();
     let binding = run_control::Binding::initialize(&request).unwrap();
@@ -1078,40 +1076,6 @@ fn actual_control_eof_marker_and_coordinator_loss_close_owned_idle_io_and_reap()
             "actual control mode={mode} closed/reaped after {}ms",
             started.elapsed().as_millis()
         );
-    }
-}
-
-#[test]
-fn private_root_and_write_once_markers_refuse_traversal_and_cannot_resume() {
-    use std::process::Stdio;
-    let root = private_root();
-    assert!(
-        child("reject_root", &root.join(".."))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        child("signal_run", &root)
-            .env("DW_AUTONOMOUS_SIGNAL_ONLY", "1")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        child("reject_root", &root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    for marker in std::fs::read_dir(&root).unwrap() {
-        assert_eq!(std::fs::read(marker.unwrap().path()).unwrap(), b"STOP\n");
     }
 }
 

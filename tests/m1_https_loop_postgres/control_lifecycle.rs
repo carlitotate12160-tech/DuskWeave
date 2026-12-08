@@ -2,6 +2,8 @@
 mod history_fault;
 #[path = "../support/m1_local_control_fixture.rs"]
 mod local_control_fixture;
+#[path = "control_lifecycle_startup.rs"]
+mod startup;
 
 use crate::{
     https_support, run_support,
@@ -287,19 +289,6 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
     wait_req_count(&reqs, 2);
     assert_eq!(req_count(&reqs), 2);
 
-    // Direct between-phase child on the invalidated run cannot rebaseline or call SDK.
-    let run1_id = q1["run_id"].as_str().unwrap();
-    let p2_args = [
-        "m1-run-phase",
-        "--run",
-        run1_id,
-        "--phase",
-        "decision_two",
-        "--timing-profile",
-        "reasoning-bounded-pro-v2",
-    ];
-    assert!(!cli(Some(&root.0), &[], &p2_args).0);
-    assert_eq!(req_count(&reqs), 2);
     assert_state(&root.0, e, c, Some(1), false);
     let stop_marker = root.0.join(format!("{}.{}.campaign-stop", e.0, c.0));
     assert!(!stop_marker.exists());
@@ -446,48 +435,4 @@ fn killed_writer_generic_failure_history_pending_and_confirmed_refusal_dispose_h
     assert_state(&rr.0, er, cr, None, false);
     assert_deferred_run(&rr.0, &q_ref);
     assert_eq!(req_count(&reqs), 1);
-}
-
-#[ignore]
-#[test]
-fn startup_with_permanent_marker_records_local_stop_and_bad_state_stays_unavailable() {
-    let _guard = native::qualified_existing_db();
-    let (_server, reqs) = defer_server();
-
-    let (q1, e1, c1) = two_asset_campaign(0xf208);
-    let r1 = OwnedControlRoot(run_support::control_root());
-    fs::write(
-        r1.0.join(format!("{}.{}.campaign-stop", e1.0, c1.0)),
-        b"STOP\n",
-    )
-    .unwrap();
-    let (ok1, rec1) = run_m1(&r1.0, &q1);
-    assert!(!ok1);
-    assert_eq!(rec1["status"], "unknown");
-    let d1 = &rec1["diagnostics"][0];
-    assert_eq!(d1["cause"], "local_stop");
-    assert_eq!(d1["cause_source"], "parent_observed");
-    assert_eq!(d1["readiness_observed"], false);
-    assert!(d1["child_error"].is_null());
-    assert!(d1["exit_code"].is_null());
-    assert!(d1["elapsed_ms"].is_null());
-    let run1 = q1["run_id"].as_str().unwrap();
-    for cmd in ["m1-run-inspect", "m1-run-recover"] {
-        let (ok_ro, ro) = cli(None, &[], &[cmd, "--run", run1]);
-        assert!(ok_ro);
-        assert_eq!(ro["diagnostics"], rec1["diagnostics"]);
-        assert_eq!(ro["dns_effect_count"], 0);
-        assert_eq!(ro["head_effect_count"], 0);
-    }
-
-    let (q2, e2, c2) = two_asset_campaign(0xf209);
-    let r2 = OwnedControlRoot(run_support::control_root());
-    let pdir = r2.0.join(format!("{}.{}.premise", e2.0, c2.0));
-    fs::create_dir(&pdir).unwrap();
-    fs::write(pdir.join("state.json"), b"{corrupt").unwrap();
-    let (ok2, rec2) = run_m1(&r2.0, &q2);
-    assert!(!ok2);
-    assert_eq!(rec2["diagnostics"][0]["cause"], "unavailable");
-    assert_eq!(rec2["diagnostics"][0]["cause_source"], "unavailable");
-    assert_eq!(req_count(&reqs), 0);
 }

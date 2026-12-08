@@ -237,21 +237,53 @@ fn begin_guard(
     if command != "m1-terrain-record" {
         return Ok(None);
     }
-    super::m1_run_control::TerrainGuard::begin(req.engagement_id.0, req.campaign_id.0)
+    super::m1_run_control::TerrainGuard::begin(req.engagement_id, req.campaign_id)
 }
+
+/// Local-control acknowledgment, kept separate from the SQL receipt fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalControl {
+    Settled,
+    Unresolved(Fail),
+    /// The resolved state is visible; its crash durability is unconfirmed.
+    PublishedDurabilityUnconfirmed,
+}
+
+impl LocalControl {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Settled => None,
+            Self::Unresolved(_) => Some("unresolved"),
+            Self::PublishedDurabilityUnconfirmed => Some("published_durability_unconfirmed"),
+        }
+    }
+    fn failure(self) -> Option<Fail> {
+        match self {
+            Self::Settled => None,
+            Self::Unresolved(failure) => Some(failure),
+            Self::PublishedDurabilityUnconfirmed => Some(DURABILITY_UNCONFIRMED),
+        }
+    }
+}
+
+const DURABILITY_UNCONFIRMED: Fail = Fail::Unresolved("run_control_durability_unconfirmed");
 
 fn finalize_guard(
     guard: Option<super::m1_run_control::TerrainGuard>,
     receipt: &TerrainReceipt,
-) -> Option<Fail> {
-    let mut guard = guard?;
-    let outcome = if can_resolve_premise(receipt) {
-        guard.resolve().err()
-    } else {
-        Some(Fail::State("run_control_unresolved"))
+) -> LocalControl {
+    use super::m1_run_control::storage::Publication;
+    let Some(mut guard) = guard else {
+        return LocalControl::Settled;
     };
-    drop(guard);
-    outcome
+    if !can_resolve_premise(receipt) {
+        return LocalControl::Unresolved(Fail::State("run_control_unresolved"));
+    }
+    match guard.resolve() {
+        Ok(Publication::Confirmed) => LocalControl::Settled,
+        Ok(Publication::DurabilityUnconfirmed) => LocalControl::PublishedDurabilityUnconfirmed,
+        Err(failure) => LocalControl::Unresolved(failure),
+    }
 }
 
 fn build_failure_outcome(
@@ -260,7 +292,11 @@ fn build_failure_outcome(
     op_captured: Option<OperationId>,
     f: Fail,
 ) -> (TerrainReceipt, Option<Fail>) {
-    let (res, code, mapped) = map_fail(f);
+    let (res, code, mapped) = match f {
+        // Refused before SQL, so no commit is in doubt; local control is.
+        DURABILITY_UNCONFIRMED => ("refused", "run_control_durability_unconfirmed", f),
+        _ => map_fail(f),
+    };
     let mut receipt = TerrainReceipt::failure(res, code, req_captured, op_captured);
     if historical_read(command, op_captured) {
         // A failed read establishes neither rollback nor absence of history.
@@ -295,18 +331,18 @@ pub(super) fn command(command: &str, args: &[String]) -> Res<()> {
         Ok(pair) => pair,
         Err(f) => build_failure_outcome(command, req_captured.as_ref(), op_captured, f),
     };
-    let local_control_failure = begin_failure.or_else(|| finalize_guard(guard, &receipt));
-    emit_receipt(&receipt, local_control_failure.is_some())?;
-    err_opt.or(local_control_failure).map_or(Ok(()), Err)
+    let local =
+        begin_failure.map_or_else(|| finalize_guard(guard, &receipt), LocalControl::Unresolved);
+    println!("{}", render_receipt(&receipt, local)?);
+    err_opt.or(local.failure()).map_or(Ok(()), Err)
 }
 
-fn emit_receipt(receipt: &TerrainReceipt, local_control_failed: bool) -> Res<()> {
+fn render_receipt(receipt: &TerrainReceipt, local: LocalControl) -> Res<serde_json::Value> {
     let mut json = serde_json::to_value(receipt).map_err(|_| Fail::State("receipt_encode"))?;
-    if local_control_failed {
-        json["local_control"] = "unresolved".into();
+    if let Some(label) = local.label() {
+        json["local_control"] = label.into();
     }
-    println!("{json}");
-    Ok(())
+    Ok(json)
 }
 
 fn historical_read(command: &str, operation: Option<OperationId>) -> bool {
@@ -325,3 +361,7 @@ fn execute_request(
         _ => Err(Fail::Input("invalid_args")),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/m1_terrain_control_receipt.rs"]
+mod control_receipt_tests;
