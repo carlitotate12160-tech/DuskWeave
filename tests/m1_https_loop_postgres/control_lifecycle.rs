@@ -103,7 +103,7 @@ fn completed_terrain_intake_under_shared_control_root_permits_new_m1_run() {
             "none",
         )
     });
-    let (q, e, c) = two_asset_campaign(0xb201);
+    let (q, e, c) = two_asset_campaign(0xf201);
     let root = OwnedControlRoot(run_support::control_root());
 
     let dns_file = write_json("terrain", &terrain_b_json(e, c, pg_now_s() - 10, 0));
