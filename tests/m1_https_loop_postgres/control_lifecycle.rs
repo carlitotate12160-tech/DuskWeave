@@ -200,7 +200,7 @@ fn assert_deferred_run(root: &Path, q: &Value) {
     let run_id = Uuid::parse_str(q["run_id"].as_str().unwrap()).unwrap();
     let row = native::admin()
         .query_one(
-            "SELECT (SELECT count(*) FROM execution.https_loop_steps WHERE run_id=$1 AND status='decision_completed'), \
+            "SELECT (SELECT count(*) FROM execution.https_loop_steps WHERE run_id=$1 AND status='terminal' AND disposition='deferred'), \
              (SELECT count(*) FROM trajectory.reasoning_history th JOIN execution.https_loop_steps s ON s.decision_id=th.operation_id WHERE s.run_id=$1 AND th.status='accepted'), \
              (SELECT count(*) FROM execution.fixture_dns_attempts WHERE run_id=$1), \
              (SELECT count(*) FROM execution.fixture_https_attempts WHERE run_id=$1)",
@@ -300,9 +300,14 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
     ];
     assert!(!cli(Some(&root.0), &[], &p2_args).0);
     assert_eq!(req_count(&reqs), 2);
+    assert_state(&root.0, e, c, Some(1), false);
+    assert!(!root.0.join(format!("{}.{}.campaign-stop", e.0, c.0)).exists());
 
-    assert_deferred_run(&root.0, &with_new_run_id(&q1));
-    assert_eq!(req_count(&reqs), 3);
+    // An unresolved unknown prior run remains guarded by DB run_start without calling SDK.
+    let (ok_r2, rec_r2) = run_m1(&root.0, &with_new_run_id(&q1));
+    assert!(!ok_r2);
+    assert_eq!(rec_r2["stdout"], "error=run_start_refused");
+    assert_eq!(req_count(&reqs), 2);
 }
 
 #[ignore]
