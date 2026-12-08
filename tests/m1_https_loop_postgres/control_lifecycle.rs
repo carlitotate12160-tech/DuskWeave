@@ -301,7 +301,8 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
     assert!(!cli(Some(&root.0), &[], &p2_args).0);
     assert_eq!(req_count(&reqs), 2);
     assert_state(&root.0, e, c, Some(1), false);
-    assert!(!root.0.join(format!("{}.{}.campaign-stop", e.0, c.0)).exists());
+    let stop_marker = root.0.join(format!("{}.{}.campaign-stop", e.0, c.0));
+    assert!(!stop_marker.exists());
 
     // An unresolved unknown prior run remains guarded by DB run_start without calling SDK.
     let (ok_r2, rec_r2) = run_m1(&root.0, &with_new_run_id(&q1));
