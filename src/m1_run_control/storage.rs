@@ -137,29 +137,65 @@ pub(super) fn create_private_dir(root: &Path, dir: &Path) -> Res<()> {
     check_private_meta(&meta, owner_uid, true)
 }
 
+fn check_private_path(path: &Path, owner_uid: u32) -> Res<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
+    check_private_meta(&meta, owner_uid, false)?;
+    Ok(meta)
+}
+
+fn open_verified_file(
+    path: &Path,
+    owner_uid: u32,
+    opener: impl FnOnce(&Path) -> Res<File>,
+) -> Res<File> {
+    let path_meta = check_private_path(path, owner_uid)?;
+    let file = opener(path)?;
+    let handle_meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+    check_private_meta(&handle_meta, owner_uid, false)?;
+    same_file_identity(&path_meta, &handle_meta)
+        .then_some(file)
+        .ok_or(UNAVAILABLE)
+}
+
+#[allow(dead_code)]
+fn open_new_lock_file(lock_path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(lock_path)
+}
+
+#[allow(dead_code)]
+fn create_lock_file(lock_path: &Path, owner_uid: u32) -> Res<()> {
+    match open_new_lock_file(lock_path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            check_private_path(lock_path, owner_uid).map(|_| ())
+        }
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
 #[allow(dead_code)]
 fn ensure_lock_file(lock_path: &Path, owner_uid: u32) -> Res<()> {
     match fs::symlink_metadata(lock_path) {
         Ok(meta) => check_private_meta(&meta, owner_uid, false),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(lock_path) {
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(lock_path).map_err(|_| UNAVAILABLE)?;
-                    check_private_meta(&meta, owner_uid, false)
-                }
-                Err(_) => Err(UNAVAILABLE),
-            }
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => create_lock_file(lock_path, owner_uid),
         Err(_) => Err(UNAVAILABLE),
     }
+}
+
+#[allow(dead_code)]
+fn open_for_read_write(path: &Path) -> Res<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|_| UNAVAILABLE)
 }
 
 #[allow(dead_code)]
@@ -170,18 +206,7 @@ pub(crate) fn lock_campaign(root: &Path, lock_path: &Path, deadline: Instant) ->
     safe_root(root)?;
     let owner_uid = root_owner_uid(root)?;
     ensure_lock_file(lock_path, owner_uid)?;
-    let path_meta = fs::symlink_metadata(lock_path).map_err(|_| UNAVAILABLE)?;
-    check_private_meta(&path_meta, owner_uid, false)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(|_| UNAVAILABLE)?;
-    let handle_meta = file.metadata().map_err(|_| UNAVAILABLE)?;
-    check_private_meta(&handle_meta, owner_uid, false)?;
-    if !same_file_identity(&path_meta, &handle_meta) {
-        return Err(UNAVAILABLE);
-    }
+    let file = open_verified_file(lock_path, owner_uid, open_for_read_write)?;
     acquire_lock_bounded(file, deadline)
 }
 
@@ -221,17 +246,7 @@ fn open_for_read(path: &Path) -> Res<File> {
     File::open(path).map_err(|_| UNAVAILABLE)
 }
 
-pub(super) fn read_bounded_file(root: &Path, dir: &Path, path: &Path) -> Res<Vec<u8>> {
-    verify_private_dir(root, dir)?;
-    let owner_uid = root_owner_uid(root)?;
-    let path_meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
-    check_private_meta(&path_meta, owner_uid, false)?;
-    let file = open_for_read(path)?;
-    let handle_meta = file.metadata().map_err(|_| UNAVAILABLE)?;
-    check_private_meta(&handle_meta, owner_uid, false)?;
-    if !same_file_identity(&path_meta, &handle_meta) {
-        return Err(UNAVAILABLE);
-    }
+fn read_limited_bytes(file: File) -> Res<Vec<u8>> {
     let mut bytes = Vec::with_capacity(MAX_RECORD_BYTES);
     file.take((MAX_RECORD_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -240,6 +255,13 @@ pub(super) fn read_bounded_file(root: &Path, dir: &Path, path: &Path) -> Res<Vec
         return Err(UNAVAILABLE);
     }
     Ok(bytes)
+}
+
+pub(super) fn read_bounded_file(root: &Path, dir: &Path, path: &Path) -> Res<Vec<u8>> {
+    verify_private_dir(root, dir)?;
+    let owner_uid = root_owner_uid(root)?;
+    let file = open_verified_file(path, owner_uid, open_for_read)?;
+    read_limited_bytes(file)
 }
 
 fn open_temp_file(dir: &Path) -> Res<(std::path::PathBuf, File)> {
@@ -305,6 +327,18 @@ fn write_temp_and_rename(dir: &Path, target: &Path, bytes: &[u8], deadline: Inst
     sync_dir(dir)
 }
 
+fn check_optional_private_target(target: &Path, owner_uid: u32) -> Res<()> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        check_private_meta(&meta, owner_uid, false)?;
+    }
+    Ok(())
+}
+
+fn check_publish_bounds(bytes: &[u8], deadline: Instant) -> Res<()> {
+    let ok = !bytes.is_empty() && bytes.len() <= MAX_RECORD_BYTES && Instant::now() < deadline;
+    ok.then_some(()).ok_or(UNAVAILABLE)
+}
+
 pub(super) fn publish_atomic(
     root: &Path,
     dir: &Path,
@@ -312,15 +346,9 @@ pub(super) fn publish_atomic(
     bytes: &[u8],
     deadline: Instant,
 ) -> Res<()> {
-    let valid_input =
-        !bytes.is_empty() && bytes.len() <= MAX_RECORD_BYTES && Instant::now() < deadline;
-    if !valid_input {
-        return Err(UNAVAILABLE);
-    }
+    check_publish_bounds(bytes, deadline)?;
     verify_private_dir(root, dir)?;
     let owner_uid = root_owner_uid(root)?;
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        check_private_meta(&meta, owner_uid, false)?;
-    }
+    check_optional_private_target(target, owner_uid)?;
     write_temp_and_rename(dir, target, bytes, deadline)
 }

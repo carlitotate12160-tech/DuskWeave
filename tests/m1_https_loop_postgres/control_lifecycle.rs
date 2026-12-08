@@ -1,3 +1,5 @@
+#[path = "control_lifecycle_history_fault.rs"]
+mod history_fault;
 #[path = "../support/m1_local_control_fixture.rs"]
 mod local_control_fixture;
 
@@ -7,6 +9,7 @@ use crate::{
 };
 use duskweave::m1_run::RunRequest;
 use duskweave::mission::{CampaignId, EngagementId};
+use history_fault::{TempFile, parse_receipt, write_json};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,31 +18,14 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
-
-struct TempFile(PathBuf);
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
 
 struct OwnedControlRoot(PathBuf);
 impl Drop for OwnedControlRoot {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn write_json(tag: &str, value: &Value) -> TempFile {
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let p = std::env::temp_dir().join(format!("dw-hl-ctrl-{tag}-{}-{ns}.json", std::process::id()));
-    fs::write(&p, serde_json::to_vec(value).unwrap()).unwrap();
-    TempFile(p)
 }
 
 fn cli(root: Option<&Path>, extra: &[(&str, &str)], args: &[&str]) -> (bool, Value) {
@@ -50,16 +36,7 @@ fn cli(root: Option<&Path>, extra: &[(&str, &str)], args: &[&str]) -> (bool, Val
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let out = cmd.args(args).output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let rec = stdout
-        .lines()
-        .find(|l| l.starts_with('{'))
-        .and_then(|l| serde_json::from_str::<Value>(l).ok())
-        .unwrap_or_else(
-            || json!({"stdout": stdout.trim(), "stderr": String::from_utf8_lossy(&out.stderr).trim()}),
-        );
-    (out.status.success(), rec)
+    parse_receipt(&cmd.args(args).output().unwrap())
 }
 
 fn run_m1(root: &Path, q: &Value) -> (bool, Value) {
@@ -180,6 +157,38 @@ fn with_new_run_id(base: &Value) -> Value {
     next
 }
 
+fn req_count(reqs: &Arc<Mutex<Vec<Value>>>) -> usize {
+    reqs.lock().unwrap().len()
+}
+
+fn wait_req_count(reqs: &Arc<Mutex<Vec<Value>>>, min_count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while req_count(reqs) < min_count {
+        assert!(Instant::now() < deadline, "mock server reqs timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_lock_held(root: &Path, e: EngagementId, c: CampaignId) {
+    let path = root.join(format!("{}.{}.premise.lock", e.0, c.0));
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+}
+
+fn scope_count(sql: &str, e: EngagementId, c: CampaignId) -> i64 {
+    native::admin()
+        .query_one(sql, &[&e.0, &c.0])
+        .unwrap()
+        .get(0)
+}
+
 fn assert_deferred_run(root: &Path, q: &Value) {
     let (ok_r, rec_r) = run_m1(root, q);
     assert!(ok_r, "m1-run failed: {rec_r}");
@@ -191,8 +200,8 @@ fn assert_deferred_run(root: &Path, q: &Value) {
     let run_id = Uuid::parse_str(q["run_id"].as_str().unwrap()).unwrap();
     let row = native::admin()
         .query_one(
-            "SELECT (SELECT count(*) FROM execution.https_loop_steps WHERE run_id=$1 AND status='completed'), \
-             (SELECT count(*) FROM trajectory.reasoning_history th JOIN execution.https_loop_steps s ON s.decision_id=th.operation_id WHERE s.run_id=$1), \
+            "SELECT (SELECT count(*) FROM execution.https_loop_steps WHERE run_id=$1 AND status='decision_completed'), \
+             (SELECT count(*) FROM trajectory.reasoning_history th JOIN execution.https_loop_steps s ON s.decision_id=th.operation_id WHERE s.run_id=$1 AND th.status='accepted'), \
              (SELECT count(*) FROM execution.fixture_dns_attempts WHERE run_id=$1), \
              (SELECT count(*) FROM execution.fixture_https_attempts WHERE run_id=$1)",
             &[&run_id],
@@ -228,14 +237,14 @@ fn completed_terrain_intake_under_shared_control_root_permits_new_m1_run() {
     let now = pg_now_s();
     record_terrain_ok(&root.0, e, c, now - 10, 0);
     assert_deferred_run(&root.0, &q1);
-    assert_eq!(reqs.lock().unwrap().len(), 1);
+    assert_eq!(req_count(&reqs), 1);
     assert!(!stop_marker.exists());
 
     // Multiple completed intakes still permit a genuinely new run on the same shared root.
     record_terrain_ok(&root.0, e, c, now - 2, 1);
     assert_state(&root.0, e, c, Some(2), false);
     assert_deferred_run(&root.0, &with_new_run_id(&q1));
-    assert_eq!(reqs.lock().unwrap().len(), 2);
+    assert_eq!(req_count(&reqs), 2);
     assert!(!stop_marker.exists());
 }
 
@@ -248,6 +257,7 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
     let root_cb = root.0.clone();
     let calls = AtomicUsize::new(0);
     let perceived = pg_now_s() - 5;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let (_server, reqs) = https_support::start_server(move |_| {
         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
         if n == 1 {
@@ -262,6 +272,7 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
         }
         if n == 2 {
             record_terrain_ok(&root_cb, e, c, perceived, 0);
+            let _ = done_tx.send(());
         }
         defer_json()
     });
@@ -270,7 +281,11 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
     assert!(!ok_r1);
     assert_ne!(rec_r1["status"], "completed");
     assert_eq!(rec_r1["head_effect_count"], 0);
-    assert_eq!(reqs.lock().unwrap().len(), 2);
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("terrain intake completed");
+    wait_req_count(&reqs, 2);
+    assert_eq!(req_count(&reqs), 2);
 
     // Direct between-phase child on the invalidated run cannot rebaseline or call SDK.
     let run1_id = q1["run_id"].as_str().unwrap();
@@ -284,10 +299,10 @@ fn active_and_between_phase_run_stops_after_terrain_generation_advance() {
         "reasoning-bounded-pro-v2",
     ];
     assert!(!cli(Some(&root.0), &[], &p2_args).0);
-    assert_eq!(reqs.lock().unwrap().len(), 2);
+    assert_eq!(req_count(&reqs), 2);
 
     assert_deferred_run(&root.0, &with_new_run_id(&q1));
-    assert_eq!(reqs.lock().unwrap().len(), 3);
+    assert_eq!(req_count(&reqs), 3);
 }
 
 #[ignore]
@@ -327,22 +342,21 @@ fn held_sql_fence_invalidates_old_run_and_blocks_racing_start_before_sql_complet
         .get(0);
     assert_eq!(st, "running");
     assert!(local_control_fixture::is_stopped(&root.0, &req1));
-
-    assert!(!run_m1(&root.0, &with_new_run_id(&q1)).0);
-    assert_eq!(reqs.lock().unwrap().len(), 0);
+    assert_lock_held(&root.0, e, c);
 
     run_support::unlock_scope(&mut locker, &key);
     let out = writer.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    let (ok_w, rec_w) = parse_receipt(&out);
+    assert!(ok_w, "{rec_w}");
+    assert_eq!(rec_w["publication"], "committed");
+    assert_eq!(rec_w["history"], "completed");
+    assert!(rec_w.get("local_control").is_none(), "{rec_w}");
+    assert_state(&root.0, e, c, Some(1), false);
     assert!(local_control_fixture::is_stopped(&root.0, &req1));
     broker.stop(req1.run_id).unwrap();
 
     assert_deferred_run(&root.0, &with_new_run_id(&q1));
-    assert_eq!(reqs.lock().unwrap().len(), 1);
+    assert_eq!(req_count(&reqs), 1);
 }
 
 #[ignore]
@@ -369,20 +383,13 @@ fn killed_writer_generic_failure_history_pending_and_confirmed_refusal_dispose_h
     assert_eq!(rec_t2["reason"], "run_control_unresolved");
     assert_eq!(rec_t2["local_control"], "unresolved");
     assert!(!run_m1(&rk.0, &q_kill).0);
-    let (ok_rec, rec_rec) = cli(
-        None,
-        &[],
-        &[
-            "m1-run-recover",
-            "--run",
-            q_kill["run_id"].as_str().unwrap(),
-        ],
-    );
+    let run_id = q_kill["run_id"].as_str().unwrap();
+    let (ok_rec, rec_rec) = cli(None, &[], &["m1-run-recover", "--run", run_id]);
     assert!(ok_rec);
     assert_eq!(rec_rec["status"], "unknown");
     assert_eq!(rec_rec["dns_effect_count"], 0);
     assert_eq!(rec_rec["head_effect_count"], 0);
-    assert_eq!(reqs.lock().unwrap().len(), 0);
+    assert_eq!(req_count(&reqs), 0);
     assert_state(&rk.0, ek, ck, None, true);
 
     // B. Generic failure after begin retains pending without SQL commit.
@@ -400,12 +407,14 @@ fn killed_writer_generic_failure_history_pending_and_confirmed_refusal_dispose_h
     let (_, eh, ch) = two_asset_campaign(0xf206);
     let rh = OwnedControlRoot(run_support::control_root());
     let req_h = terrain_b_json(eh, ch, pg_now_s() - 5, 0);
-    let mut tx_admin = native::admin();
-    let mut tx = tx_admin.transaction().unwrap();
-    tx.batch_execute("LOCK TABLE trajectory.terrain_history IN ACCESS EXCLUSIVE MODE")
-        .unwrap();
-    let (ok_h, rec_h) = terrain_cmd(&rh.0, &[], "m1-terrain-record", &req_h, "new");
-    drop(tx);
+    let fault = history_fault::HistoryFaultWriter::start_and_observe(&rh.0, &req_h);
+    let outbox_sql =
+        "SELECT count(*) FROM terrain.outbox WHERE engagement_id=$1 AND campaign_id=$2";
+    let hist_sql = "SELECT count(*) FROM trajectory.terrain_history WHERE engagement_id=$1 AND campaign_id=$2 AND status='accepted'";
+    assert_eq!(scope_count(outbox_sql, eh, ch), 1);
+    assert_eq!(scope_count(hist_sql, eh, ch), 0);
+    assert_state(&rh.0, eh, ch, None, true);
+    let (ok_h, rec_h) = fault.close_relay_and_finish();
     assert!(!ok_h);
     assert_eq!(rec_h["publication"], "committed");
     assert_eq!(rec_h["history"], "pending");
@@ -415,11 +424,7 @@ fn killed_writer_generic_failure_history_pending_and_confirmed_refusal_dispose_h
     let (ok_hr, rec_hr) = terrain_cmd(&rh.0, &[], "m1-terrain-recover", &req_h, op_h);
     assert!(ok_hr);
     assert_eq!(rec_hr["history"], "completed");
-    let th_cnt: i64 = native::admin()
-        .query_one("SELECT count(*) FROM trajectory.terrain_history WHERE engagement_id=$1 AND campaign_id=$2 AND status='accepted'", &[&eh.0, &ch.0])
-        .unwrap()
-        .get(0);
-    assert_eq!(th_cnt, 1);
+    assert_eq!(scope_count(hist_sql, eh, ch), 1);
     assert_state(&rh.0, eh, ch, None, true);
 
     // D. Confirmed refusal resolves pending=false so a distinct run can bind.
@@ -434,7 +439,7 @@ fn killed_writer_generic_failure_history_pending_and_confirmed_refusal_dispose_h
     assert!(rec_ref.get("local_control").is_none());
     assert_state(&rr.0, er, cr, None, false);
     assert_deferred_run(&rr.0, &q_ref);
-    assert_eq!(reqs.lock().unwrap().len(), 1);
+    assert_eq!(req_count(&reqs), 1);
 }
 
 #[ignore]
@@ -478,5 +483,5 @@ fn startup_with_permanent_marker_records_local_stop_and_bad_state_stays_unavaila
     assert!(!ok2);
     assert_eq!(rec2["diagnostics"][0]["cause"], "unavailable");
     assert_eq!(rec2["diagnostics"][0]["cause_source"], "unavailable");
-    assert_eq!(reqs.lock().unwrap().len(), 0);
+    assert_eq!(req_count(&reqs), 0);
 }

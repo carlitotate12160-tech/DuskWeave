@@ -200,21 +200,25 @@ pub(super) fn create_baseline(
 }
 
 #[allow(dead_code)]
+fn next_generation(root: &Path, dir: &Path, e: Uuid, c: Uuid) -> Res<u64> {
+    if !dir_exists(dir)? {
+        create_private_dir(root, dir)?;
+        return Ok(1);
+    }
+    let current = load_state(root, e, c)?;
+    if current.pending {
+        return Err(Fail::State("run_control_unresolved"));
+    }
+    current.generation.checked_add(1).ok_or(UNAVAILABLE)
+}
+
+#[allow(dead_code)]
 pub(super) fn begin_mutation(root: &Path, e: Uuid, c: Uuid, deadline: Instant) -> Res<u64> {
     if e.is_nil() || c.is_nil() {
         return Err(UNAVAILABLE);
     }
     let dir = premise_dir(root, e, c);
-    let next = if dir_exists(&dir)? {
-        let current = load_state(root, e, c)?;
-        if current.pending {
-            return Err(Fail::State("run_control_unresolved"));
-        }
-        current.generation.checked_add(1).ok_or(UNAVAILABLE)?
-    } else {
-        create_private_dir(root, &dir)?;
-        1
-    };
+    let next = next_generation(root, &dir, e, c)?;
     let next_state = PremiseState {
         version: STATE_VERSION.to_owned(),
         engagement_id: e,
