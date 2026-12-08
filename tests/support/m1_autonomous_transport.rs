@@ -1,13 +1,17 @@
 //! Private loopback construction; production exposes no endpoint/CA override.
 use super::tests::Server;
 use super::*;
-use crate as control_domain;
 use crate::m1_reasoning::{proposal::Admission, request};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[path = "../../src/m1_run_control.rs"]
-mod run_control;
+#[path = "../../src"]
+mod run_control_host {
+    pub(super) use crate as control_domain;
+    #[allow(dead_code)]
+    pub(super) mod m1_run_control;
+}
+use run_control_host::m1_run_control as run_control;
 
 struct Basis {
     checks: AtomicUsize,
@@ -340,8 +344,18 @@ fn autonomous_control_worker() {
         assert!(run_control::Binding::qualify(&request).is_err());
         return;
     }
+    if std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
+        let m = &request.context.mission;
+        let signaled = match mode.as_str() {
+            "signal_run" => run_control::signal_run(request.run_id),
+            _ => run_control::signal_campaign(m.engagement_id.0, m.campaign_id.0),
+        };
+        signaled.unwrap();
+        assert!(run_control::Binding::qualify(&request).is_err());
+        return;
+    }
     let preparation = run_control::Preparation::start().unwrap();
-    let binding = run_control::Binding::qualify(&request).unwrap();
+    let binding = run_control::Binding::initialize(&request).unwrap();
     drop(preparation);
     if mode.starts_with("successor_") {
         return successor_clock_case(&mode, binding);
@@ -351,20 +365,6 @@ fn autonomous_control_worker() {
     }
     if mode.starts_with("pre_send_") {
         return pre_send_control_case(&mode, binding);
-    }
-    if mode == "signal_run" && std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
-        run_control::signal_run(request.run_id).unwrap();
-        assert!(binding.current().is_err());
-        return;
-    }
-    if mode == "signal_campaign" && std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
-        run_control::signal_campaign(
-            request.context.mission.engagement_id.0,
-            request.context.mission.campaign_id.0,
-        )
-        .unwrap();
-        assert!(binding.current().is_err());
-        return;
     }
     let b = bound(mode == "repair_remaining");
     let p = permit();

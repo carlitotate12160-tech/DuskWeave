@@ -32,9 +32,18 @@ fn local_stop_failure_survives_configuration_failure() {
         ],
     );
     assert!(!ok);
-    assert_eq!(receipt["reason"], "invalid_configuration");
+    assert_eq!(receipt["reason"], "run_control_unqualified");
     assert_eq!(receipt["publication"], "not_committed");
+    assert_eq!(receipt["history"], "not_recorded");
     assert_eq!(receipt["local_control"], "unresolved");
+    let count: i64 = terrain_client()
+        .query_one(
+            "SELECT count(*) FROM terrain.outbox WHERE engagement_id=$1 AND campaign_id=$2",
+            &[&e.0, &c.0],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -45,9 +54,23 @@ fn local_stop_failure_preserves_durable_record_and_authoritative_refusal() {
     let mut raw = dns_request_json(e, c, now - 5);
     let path = write_temp_json("stop-record", &raw);
     let invalid = [("DW_M1_RUN_CONTROL_ROOT", "invalid-relative-root")];
-    let (ok, _, receipt) = cli_run("m1-terrain-record", &path, "new", &invalid);
-    assert!(!ok);
-    assert_eq!(receipt["local_control"], "unresolved");
+    let (ok_blocked, _, blocked) = cli_run("m1-terrain-record", &path, "new", &invalid);
+    assert!(!ok_blocked);
+    assert_eq!(blocked["reason"], "run_control_unqualified");
+    assert_eq!(blocked["publication"], "not_committed");
+    assert_eq!(blocked["history"], "not_recorded");
+    assert_eq!(blocked["local_control"], "unresolved");
+    let pre_count: i64 = terrain_client()
+        .query_one(
+            "SELECT count(*) FROM terrain.outbox WHERE engagement_id=$1 AND campaign_id=$2",
+            &[&e.0, &c.0],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(pre_count, 0);
+    let (ok, _, receipt) = cli_run("m1-terrain-record", &path, "new", &[]);
+    assert!(ok);
+    assert!(receipt.get("local_control").is_none());
     assert_eq!(receipt["publication"], "committed");
     assert_eq!(receipt["history"], "completed");
     let op = receipt["operation_id"].as_str().unwrap();
@@ -68,11 +91,15 @@ fn local_stop_failure_preserves_durable_record_and_authoritative_refusal() {
     }
     raw["answers"][0]["ipv4"] = json!("198.51.100.250");
     std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-    let (ok, _, refusal) = cli_run("m1-terrain-record", &path, op, &invalid);
+    let (ok, _, refusal) = cli_run("m1-terrain-record", &path, op, &[]);
     assert!(!ok);
     assert_eq!(refusal["reason"], "input_mismatch");
-    assert_eq!(refusal["local_control"], "unresolved");
     assert_eq!(refusal["operation_id"], receipt["operation_id"]);
+    let (ok_fail, _, refused_local) = cli_run("m1-terrain-record", &path, op, &invalid);
+    assert!(!ok_fail);
+    assert_eq!(refused_local["reason"], "run_control_unqualified");
+    assert_eq!(refused_local["publication"], "not_committed");
+    assert_eq!(refused_local["local_control"], "unresolved");
     std::fs::remove_file(path).unwrap();
 }
 

@@ -393,13 +393,24 @@ Before any provider contact:
   not receive or need it. Never put it in input JSON, arguments or reports.
 
 Use the same single `m1-run --input` entrypoint. There is no phase-by-phase
-operator input. Keep the same trusted control-root configuration for separate
-stop, withdrawal and manual Terrain-writer commands. Run-stop writes the UUID
-run marker before database lookup; withdrawal and manual premise replacement
-signal the campaign before slow SQL. Markers/EOF only revoke local work: they do
-not commit authenticated SQL authority and cannot resume a run. Direct SQL
-writers still require their common fence; their fallback is permit loss, not an
-assumed shared in-process flag. Inspection/recovery does not emit a new stop.
+operator input. Keep the same trusted control-root configuration across
+`m1-run`, `m1-run-stop`, `withdraw`, and `m1-terrain-record`. Run-stop and
+withdrawal still write monotonic `<run>.run-stop` and `<e>.<c>.campaign-stop`
+markers; retained legacy markers stay effective and are never deleted or
+reassigned. `m1-terrain-record` instead uses a campaign lock and
+generation/pending premise state (`<e>.<c>.premise.lock`,
+`<e>.<c>.premise/state.json`), aborting before SQL if local control fails to
+begin and invalidating prior runs before slow SQL. A new supervised run binds
+its immutable `<run>.premise-binding/binding.json` once at initial `DecisionOne`
+launch, while later phases and children load only. `m1-terrain-record` clears
+`pending=false` at the same advanced generation only on confirmed
+`committed`+(`completed`|`anomaly`) or confirmed `refused`/`not_committed`/
+`not_recorded`, and retains `pending=true` (`local_control=unresolved`) on
+crash, generic error, or pending history until separate owner disposal.
+Markers/EOF only revoke local work: they do not commit SQL authority and
+cannot resume a run. Direct SQL writers still require their common fence;
+inspection and recovery remain database-only and never clear pending state or
+create bindings.
 
 The canonical finite successor allocations and independent clocks are in
 [ADR-016's timing table](adr/ADR-016-execution-broker.md#selected-successor-timing-policy-reasoning-bounded-v1),
