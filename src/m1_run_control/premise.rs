@@ -5,7 +5,7 @@ use super::super::control_domain::{Fail, Res};
 use super::custody_probe::PreparationScope;
 use super::storage::{
     CampaignLock, MAX_RECORD_BYTES, Publication, create_private_dir, dir_exists, lock_campaign,
-    publish_atomic, read_bounded_file,
+    publish_atomic, read_bounded_file, sync_dir,
 };
 use super::{CONTROL_BOUND, UNAVAILABLE, qualify_root, root_until, safe_root};
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,13 @@ fn publish_state(root: &Path, state: &PremiseState, deadline: Instant) -> Res<Pu
     publish_atomic(root, &dir, &target, &bytes, deadline)
 }
 
+/// A new record directory is durable only once the root that names it is synced,
+/// so nothing is written into it before that is acknowledged.
+fn create_record_dir(root: &Path, dir: &Path) -> Res<()> {
+    create_private_dir(root, dir)?;
+    sync_dir(root).or_else(|_| Publication::DurabilityUnconfirmed.require_confirmed())
+}
+
 fn require_scope(e: EngagementId, c: CampaignId) -> Res<()> {
     let named = !e.0.is_nil() && !c.0.is_nil();
     named.then_some(()).ok_or(UNAVAILABLE)
@@ -164,7 +171,7 @@ pub(super) fn init_or_load_state(
     if dir_exists(&dir)? {
         return load_state(root, e, c);
     }
-    create_private_dir(root, &dir)?;
+    create_record_dir(root, &dir)?;
     let initial = PremiseState {
         version: STATE_VERSION.to_owned(),
         engagement_id: e,
@@ -191,7 +198,7 @@ pub(super) fn create_baseline(
         return Err(UNAVAILABLE);
     }
     let dir = run_dir(root, run);
-    create_private_dir(root, &dir)?;
+    create_record_dir(root, &dir)?;
     let baseline = RunBaseline {
         version: BASELINE_VERSION.to_owned(),
         engagement_id: e,
@@ -208,7 +215,7 @@ pub(super) fn create_baseline(
 #[allow(dead_code)]
 fn next_generation(root: &Path, dir: &Path, e: EngagementId, c: CampaignId) -> Res<u64> {
     if !dir_exists(dir)? {
-        create_private_dir(root, dir)?;
+        create_record_dir(root, dir)?;
         return Ok(1);
     }
     let current = load_state(root, e, c)?;

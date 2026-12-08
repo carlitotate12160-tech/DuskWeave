@@ -77,3 +77,16 @@ fn unacknowledged_begin_refuses_before_sql_and_reports_unresolved_local_control(
     assert_eq!(json["publication"], "not_committed");
     assert_eq!(json["local_control"], "unresolved");
 }
+
+#[test]
+fn unacknowledged_resolution_outranks_the_sql_refusal_in_the_exit_error() {
+    let refusal = Some(Fail::State("mission_permission_refused"));
+    let unconfirmed = LocalControl::PublishedDurabilityUnconfirmed;
+    assert_eq!(
+        unconfirmed.exit_failure(refusal),
+        Some(DURABILITY_UNCONFIRMED)
+    );
+    let unresolved = LocalControl::Unresolved(Fail::State("run_control_unresolved"));
+    assert_eq!(unresolved.exit_failure(refusal), refusal);
+    assert_eq!(LocalControl::Settled.exit_failure(refusal), refusal);
+}

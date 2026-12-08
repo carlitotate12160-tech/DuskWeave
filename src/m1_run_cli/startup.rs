@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 const RENEW_CADENCE: Duration = Duration::from_millis(400);
 const POLL: Duration = Duration::from_millis(5);
+/// Lifetime `execution.run_renew` grants. Counted from before the request is
+/// sent, it never outlives the server's expiry.
+const LEASE_LIFETIME: Duration = Duration::from_millis(2000);
 const UNQUALIFIED: Fail = Fail::Config("run_control_unqualified");
 
 pub(super) fn launch(
@@ -36,16 +39,25 @@ fn admitted_copy(bytes: &[u8]) -> Res<RunRequest> {
     Ok(request)
 }
 
-/// Spawns only after preparation settled, the lease renewed and the phase
-/// deadline still holds.
+/// Spawns only after preparation settled and the delivered phase passes the gate.
 fn supervise_start(
     renew: &mut dyn FnMut() -> Res<()>,
     deadline: Instant,
     prepare: impl FnOnce(&PreparationScope) -> Res<PreparedPhase> + Send + 'static,
 ) -> Res<PhaseChild> {
     let prepared = await_preparation(renew, deadline, prepare)?;
+    renew_and_spawn(renew, prepared, deadline)
+}
+
+/// Renews, then spawns only inside the phase deadline and the renewed lease.
+fn renew_and_spawn(
+    renew: &mut dyn FnMut() -> Res<()>,
+    prepared: PreparedPhase,
+    deadline: Instant,
+) -> Res<PhaseChild> {
+    let requested = Instant::now();
     renew()?;
-    prepared.spawn(deadline)
+    prepared.spawn(deadline, requested + LEASE_LIFETIME)
 }
 
 fn await_preparation(
@@ -81,7 +93,7 @@ fn wait_prepared(
 ) -> Res<PreparedPhase> {
     let mut renewal = Instant::now() + RENEW_CADENCE;
     loop {
-        renew_when_due(renew, &mut renewal)?;
+        renew_when_due(renew, &mut renewal, until)?;
         probes.service()?;
         match delivered(results, until)? {
             Some(result) => return accept(result, probes.settled(), until),
@@ -90,8 +102,14 @@ fn wait_prepared(
     }
 }
 
-fn renew_when_due(renew: &mut dyn FnMut() -> Res<()>, due: &mut Instant) -> Res<()> {
-    if Instant::now() >= *due {
+/// No renewal starts once the preparation cutoff has passed.
+fn renew_when_due(
+    renew: &mut dyn FnMut() -> Res<()>,
+    due: &mut Instant,
+    until: Instant,
+) -> Res<()> {
+    let now = Instant::now();
+    if now >= *due && now < until {
         renew()?;
         *due = Instant::now() + RENEW_CADENCE;
     }

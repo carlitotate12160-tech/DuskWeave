@@ -415,7 +415,7 @@ SQL `publication` and `history` fields:
 
 | `local_control` | Meaning |
 | --- | --- |
-| absent | The premise advanced and `pending=false` was published and acknowledged. |
+| absent | Nothing to report. Either an acquired guard published and acknowledged `pending=false`, or local control was not attempted: no control root is configured, the command does not record, or the input was refused before the guard. |
 | `unresolved` | Local state is not resolved or not known. Pending history, a crash, a generic error or a failure before publication leave `pending=true`; after an ambiguous publication failure neither state is proven. |
 | `published_durability_unconfirmed` | The resolved state is visible and a later run can bind it, but its directory acknowledgment failed. The command exits non-zero with `run_control_durability_unconfirmed`. Do not repeat the intake. |
 
@@ -424,6 +424,11 @@ The same acknowledgment failure before SQL refuses the intake with
 state. The acknowledgment is a directory sync on Linux. Windows has no such
 step, so a successful rename is all that is confirmed there; neither platform
 claim covers storage hardware that ignores flushes.
+
+A new premise or run-baseline directory is also synced into the control root
+before any record is written in it. If that fails, the command refuses with
+`run_control_durability_unconfirmed`; the empty directory remains and later use
+of it refuses.
 
 There is no clear or resume procedure for a blocked campaign scope. Preserve its
 control files and historical records, and reconcile outstanding durable

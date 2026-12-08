@@ -266,6 +266,17 @@ impl LocalControl {
     }
 }
 
+impl LocalControl {
+    /// An unacknowledged resolution outranks the SQL outcome, which the receipt
+    /// still reports; otherwise the SQL error stays first.
+    fn exit_failure(self, sql: Option<Fail>) -> Option<Fail> {
+        match self {
+            Self::PublishedDurabilityUnconfirmed => Some(DURABILITY_UNCONFIRMED),
+            _ => sql.or(self.failure()),
+        }
+    }
+}
+
 const DURABILITY_UNCONFIRMED: Fail = Fail::Unresolved("run_control_durability_unconfirmed");
 
 fn finalize_guard(
@@ -334,7 +345,7 @@ pub(super) fn command(command: &str, args: &[String]) -> Res<()> {
     let local =
         begin_failure.map_or_else(|| finalize_guard(guard, &receipt), LocalControl::Unresolved);
     println!("{}", render_receipt(&receipt, local)?);
-    err_opt.or(local.failure()).map_or(Ok(()), Err)
+    local.exit_failure(err_opt).map_or(Ok(()), Err)
 }
 
 fn render_receipt(receipt: &TerrainReceipt, local: LocalControl) -> Res<serde_json::Value> {

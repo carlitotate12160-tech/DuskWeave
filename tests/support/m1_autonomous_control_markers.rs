@@ -56,8 +56,10 @@ fn metadata(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 #[test]
 fn private_root_and_write_once_markers_refuse_traversal_and_cannot_resume() {
     let root = private_root();
-    succeeds("reject_root", &root.join(".."), false);
     succeeds("baseline_only", &root, false);
+    // The same qualifying root, named through a parent component.
+    let traversal = root.join("..").join(root.file_name().unwrap());
+    succeeds("reject_root", &traversal, false);
     let before = metadata(&root);
     assert_eq!(before.len(), 2, "one premise state and one run baseline");
     succeeds("signal_run", &root, true);

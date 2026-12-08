@@ -79,6 +79,19 @@ fn wait_for(child: &mut Child, label: &str, mut observed: impl FnMut() -> bool) 
     }
 }
 
+/// Two lease advances after phase start show the parent renewing while it waits.
+fn wait_two_heartbeats(admin: &mut postgres::Client, child: &mut Child, run: Uuid) {
+    let lease = "SELECT lease_until_ms FROM execution.autonomous_control WHERE run_id=$1";
+    let mut seen = count(admin, lease, run);
+    let mut advances = 0;
+    wait_for(child, "lease heartbeat during preparation", || {
+        let current = count(admin, lease, run);
+        advances += u32::from(current > seen);
+        seen = current;
+        advances >= 2
+    });
+}
+
 fn binding_dir(root: &Path, run: Uuid) -> std::path::PathBuf {
     root.join(format!("{run}.premise-binding"))
 }
@@ -98,15 +111,7 @@ fn parent_renews_the_lease_while_preparation_waits_and_completes_after_release()
         phase_rows(&mut admin, run, "started") == 1
     });
 
-    let lease = "SELECT lease_until_ms FROM execution.autonomous_control WHERE run_id=$1";
-    let mut seen = count(&mut admin, lease, run);
-    let mut advances = 0;
-    wait_for(&mut parent, "lease heartbeat during preparation", || {
-        let current = count(&mut admin, lease, run);
-        advances += u32::from(current > seen);
-        seen = current;
-        advances >= 2
-    });
+    wait_two_heartbeats(&mut admin, &mut parent, run);
     assert!(
         !binding_dir(&root.0, run).exists(),
         "still blocked on the lock"
@@ -136,17 +141,18 @@ fn failed_renewal_abandons_blocked_preparation_without_a_later_spawn() {
     wait_for(&mut parent, "decision phase start", || {
         phase_rows(&mut admin, run, "started") == 1
     });
+    wait_two_heartbeats(&mut admin, &mut parent, run);
     run_support::broker_store().stop(run).unwrap();
 
     let out = parent.wait_with_output().unwrap();
     assert!(!out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("error=run_stopped"), "{stdout}");
-    drop(lock);
-    std::thread::sleep(Duration::from_millis(100));
+    // The parent has exited: only durable outcomes remain to check.
     assert!(!binding_dir(&root.0, run).exists());
     assert_eq!(phase_rows(&mut admin, run, "claimed"), 0);
     assert_eq!(req_count(&reqs), 0);
+    drop(lock);
 }
 
 /// The fixed child with the parent's pipe held open, as the supervisor holds it.

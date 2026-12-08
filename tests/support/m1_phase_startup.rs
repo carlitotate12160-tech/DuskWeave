@@ -138,17 +138,29 @@ fn expiry_before_during_or_after_preparation_spawns_nothing() {
     done.recv_timeout(Duration::from_secs(5)).unwrap();
 
     // Expires after delivery: the real spawn port refuses.
-    let deadline = after(300);
-    let mut renewals = 0;
+    let deadline = after(50);
     let mut slow_final_renewal = || {
-        renewals += 1;
-        if renewals == 2 {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        }
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         Ok(())
     };
-    let outcome = supervise_start(&mut slow_final_renewal, deadline, ready(marker.clone()));
+    let prepared = PreparedPhase::observable(marker_command(&marker));
+    let outcome = renew_and_spawn(&mut slow_final_renewal, prepared, deadline);
     assert_eq!(outcome.err(), Some(Fail::Unresolved("run_child_deadline")));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn renewal_reply_older_than_its_lease_never_spawns() {
+    let root = private_root("startup-stale-lease");
+    let marker = marker_path(&root.0);
+    let mut delayed_reply = || {
+        std::thread::sleep(LEASE_LIFETIME);
+        Ok(())
+    };
+    let prepared = PreparedPhase::observable(marker_command(&marker));
+    let outcome = renew_and_spawn(&mut delayed_reply, prepared, after(20_000));
+    assert_eq!(outcome.err(), Some(Fail::State("run_stopped")));
     std::thread::sleep(Duration::from_millis(100));
     assert!(!marker.exists());
 }
@@ -201,13 +213,21 @@ fn cancellation_reaps_the_parent_owned_custody_query_and_blocks_a_late_one() {
     let (control, spawn_marker) = (root.0.clone(), marker.clone());
     let (report, late) = channel();
     assert!(witness::log().is_empty());
-    let outcome = supervise_start(&mut || Ok(()), after(60), move |scope| {
+    witness::withhold_exit(true);
+    let mut cancel_once_started = || {
+        if witness::log().is_empty() {
+            return Ok(());
+        }
+        witness::withhold_exit(false);
+        Err(Fail::State("run_stopped"))
+    };
+    let outcome = supervise_start(&mut cancel_once_started, after(20_000), move |scope| {
         let first = qualify_root_within(&control, scope);
         let second = qualify_root_within(&control, scope);
         let _ = report.send((first.is_err(), second.is_err(), witness::log().len()));
         Ok(PreparedPhase::observable(marker_command(&spawn_marker)))
     });
-    assert_eq!(outcome.err(), Some(UNQUALIFIED));
+    assert_eq!(outcome.err(), Some(Fail::State("run_stopped")));
     let log = witness::log();
     assert_eq!(log.len(), 1, "one query, started by the parent: {log:?}");
     assert!(log[0].1, "the parent reaped it before returning: {log:?}");
@@ -236,4 +256,51 @@ fn normal_preparation_runs_every_custody_query_on_the_parent() {
     let log = witness::log();
     assert_eq!(log.len(), before + 1);
     assert!(log.iter().all(|entry| entry.1));
+}
+
+#[test]
+fn no_heartbeat_starts_once_the_preparation_cutoff_has_passed() {
+    let root = private_root("startup-cutoff");
+    let (release, done, prepare) = parked(marker_path(&root.0));
+    // The first cadence renewal falls due just after this cutoff.
+    let deadline = Instant::now() + RENEW_CADENCE;
+    let mut late = 0;
+    let mut renew = || {
+        late += u32::from(Instant::now() >= deadline);
+        Ok(())
+    };
+    let outcome = supervise_start(&mut renew, deadline, prepare);
+    assert_eq!(outcome.err(), Some(UNQUALIFIED));
+    assert_eq!(late, 0, "no SQL work starts after the cutoff");
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+/// One bounded disposal wait, even though the probe is dropped afterwards.
+#[cfg(windows)]
+#[test]
+fn unresolved_query_disposal_waits_only_once() {
+    use crate::m1_run_control::custody_probe::witness;
+    use crate::m1_run_control::qualify_root_within;
+    let root = private_root("startup-probe-stuck");
+    let control = root.0.clone();
+    let (scope, mut probes) = PreparationScope::parent_owned(after(20_000));
+    let worker = std::thread::spawn(move || qualify_root_within(&control, &scope).is_err());
+    witness::withhold_exit(true);
+    let end = after(5_000);
+    while witness::log().is_empty() {
+        assert!(Instant::now() < end);
+        probes.service().unwrap();
+        std::thread::sleep(POLL);
+    }
+    let closing = Instant::now();
+    let closed = probes.close();
+    let waited = closing.elapsed();
+    witness::withhold_exit(false);
+    assert_eq!(
+        closed,
+        Err(Fail::Unresolved("run_control_probe_unresolved"))
+    );
+    assert!(waited < Duration::from_millis(3000), "waited {waited:?}");
+    assert!(worker.join().unwrap());
 }

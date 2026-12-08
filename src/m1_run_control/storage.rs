@@ -302,14 +302,14 @@ fn rename_bounded(temp: &Path, target: &Path, deadline: Instant) -> Res<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> Res<()> {
+pub(super) fn sync_dir(dir: &Path) -> Res<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|_| UNAVAILABLE)
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Res<()> {
+pub(super) fn sync_dir(_dir: &Path) -> Res<()> {
     Ok(())
 }
 

@@ -137,6 +137,7 @@ struct OwnedProbe {
     child: Child,
     end: Instant,
     reaped: bool,
+    abandoned: bool,
 }
 
 impl OwnedProbe {
@@ -153,9 +154,16 @@ impl OwnedProbe {
             child,
             end: deadline.min(Instant::now() + QUERY_CEILING),
             reaped: false,
+            abandoned: false,
         })
     }
     fn exited(&mut self) -> Option<bool> {
+        #[cfg(test)]
+        {
+            if witness::withheld() {
+                return None;
+            }
+        }
         let status = self.child.try_wait().ok().flatten()?;
         self.reaped = true;
         #[cfg(test)]
@@ -173,15 +181,19 @@ impl OwnedProbe {
         }
         Some(self.dispose().and(Err(UNAVAILABLE)))
     }
-    /// Bounded cleanup; unconfirmed disposal stays unresolved.
+    /// One bounded cleanup wait; unconfirmed disposal stays unresolved.
     fn dispose(&mut self) -> Res<()> {
         if self.reaped {
             return Ok(());
+        }
+        if self.abandoned {
+            return Err(UNRESOLVED);
         }
         let _ = self.child.kill();
         let end = Instant::now() + DISPOSAL_BOUND;
         while self.exited().is_none() {
             if Instant::now() >= end {
+                self.abandoned = true;
                 return Err(UNRESOLVED);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -240,9 +252,18 @@ fn custody_command(_root: &Path) -> Res<Command> {
 /// Per-thread record of query processes, so tests can prove which thread owned them.
 #[cfg(test)]
 pub(crate) mod witness {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     thread_local! {
         static LOG: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
+        static WITHHELD: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Hide query exit from the calling thread, so a query stays live until released.
+    #[allow(dead_code)]
+    pub(crate) fn withhold_exit(on: bool) {
+        WITHHELD.set(on);
+    }
+    pub(super) fn withheld() -> bool {
+        WITHHELD.get()
     }
     pub(super) fn started(pid: u32) {
         LOG.with_borrow_mut(|log| log.push((pid, false)));

@@ -143,6 +143,18 @@ fn serializer_bounds_and_invalid_record_rejection() {
     let sha2 = request_sha256(&q2).unwrap();
     let b1 = Binding::initialize_with_root(&root.0, &q1).unwrap();
     let good_state = std::fs::read(state_path(&root.0, e, c)).unwrap();
+    let good_base = std::fs::read(baseline_path(&root.0, r1)).unwrap();
+    // Valid records padded with JSON whitespace isolate the reader's byte cap.
+    let padded = |record: &[u8], len: usize| {
+        let mut bytes = record.to_vec();
+        bytes.resize(len, b' ');
+        bytes
+    };
+    std::fs::write(state_path(&root.0, e, c), padded(&good_state, 512)).unwrap();
+    std::fs::write(baseline_path(&root.0, r1), padded(&good_base, 512)).unwrap();
+    load_state(&root.0, e, c).unwrap();
+    b1.current().unwrap();
+    std::fs::write(baseline_path(&root.0, r1), &good_base).unwrap();
 
     for bad in [
         b"{}".to_vec(),
@@ -151,7 +163,7 @@ fn serializer_bounds_and_invalid_record_rejection() {
         serde_json::to_vec(&json!({"version":"wrong","engagement_id":e,"campaign_id":c,"generation":0,"pending":false})).unwrap(),
         serde_json::to_vec(&json!({"version":STATE_VERSION,"engagement_id":EngagementId(Uuid::from_u128(9)),"campaign_id":c,"generation":0,"pending":false})).unwrap(),
         serde_json::to_vec(&json!({"version":STATE_VERSION,"engagement_id":e,"campaign_id":c,"generation":0,"pending":false,"extra":1})).unwrap(),
-        vec![b' '; 513],
+        padded(&good_state, 513),
     ] {
         std::fs::write(state_path(&root.0, e, c), &bad).unwrap();
         assert_unqualified(load_state(&root.0, e, c), "bad state load");
@@ -159,7 +171,7 @@ fn serializer_bounds_and_invalid_record_rejection() {
         assert_unqualified(Binding::initialize_with_root(&root.0, &q2), "bad state init");
         assert_unqualified(TerrainGuard::begin_with_root(&root.0, e, c), "bad state begin");
     }
-    std::fs::write(state_path(&root.0, e, c), good_state).unwrap();
+    std::fs::write(state_path(&root.0, e, c), &good_state).unwrap();
 
     for bad_base in [
         b"{".to_vec(),
@@ -169,7 +181,7 @@ fn serializer_bounds_and_invalid_record_rejection() {
         serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":sha2})).unwrap(),
         serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":"F".repeat(64)})).unwrap(),
         serde_json::to_vec(&json!({"version":BASELINE_VERSION,"engagement_id":e,"campaign_id":c,"run_id":r1,"generation":0,"request_sha256":sha1,"extra":true})).unwrap(),
-        vec![b' '; 513],
+        padded(&good_base, 513),
     ] {
         std::fs::write(baseline_path(&root.0, r1), &bad_base).unwrap();
         assert_unqualified(b1.current(), "bad baseline current");
@@ -252,4 +264,24 @@ fn unix_symlinks_and_group_world_modes_refuse() {
     std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_unqualified(Binding::initialize_with_root(&bad_dir, &q2), "0755 root");
     let _ = std::fs::remove_dir(&bad_dir);
+}
+
+/// A real fault: the root can be written and searched but not opened to sync it.
+#[cfg(unix)]
+#[test]
+fn unsynced_new_premise_directory_refuses_before_any_record_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = private_root("new-dir-sync");
+    let (e, c, _, _) = scope(27);
+    let mode = |bits| std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(bits));
+    mode(0o300).unwrap();
+    let readable = std::fs::File::open(&root.0).is_ok();
+    let begun = TerrainGuard::begin_with_root(&root.0, e, c).err();
+    mode(0o700).unwrap();
+    assert!(!readable, "this fault needs an unprivileged test user");
+    assert_eq!(
+        begun,
+        Some(Fail::Unresolved("run_control_durability_unconfirmed"))
+    );
+    assert!(!state_path(&root.0, e, c).exists());
 }

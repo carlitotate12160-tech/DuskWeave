@@ -26,19 +26,28 @@ pub(crate) fn prepare_phase(
     phase: RunPhase,
     scope: &PreparationScope,
 ) -> Res<PreparedPhase> {
-    if phase == RunPhase::DecisionOne && request.supervised_inference() {
-        Binding::initialize_within(request, scope)?;
+    let creates = phase == RunPhase::DecisionOne && request.supervised_inference();
+    let created = creates
+        .then(|| Binding::initialize_within(request, scope))
+        .transpose()?;
+    assemble(request, phase, created, scope)
+}
+
+fn spawn_gate(now: Instant, deadline: Instant, lease_until: Instant) -> Res<()> {
+    if now >= deadline {
+        return Err(Fail::Unresolved("run_child_deadline"));
     }
-    assemble(request, phase, scope)
+    (now < lease_until)
+        .then_some(())
+        .ok_or(Fail::State("run_stopped"))
 }
 
 impl PreparedPhase {
-    /// Last gate before a process exists: the original phase deadline.
-    pub(crate) fn spawn(mut self, deadline: Instant) -> Res<PhaseChild> {
+    /// Last gate before a process exists: the original phase deadline and the
+    /// renewed lease. Supervision keeps the phase deadline.
+    pub(crate) fn spawn(mut self, deadline: Instant, lease_until: Instant) -> Res<PhaseChild> {
         let launched = Instant::now();
-        if launched >= deadline {
-            return Err(Fail::Unresolved("run_child_deadline"));
-        }
+        spawn_gate(launched, deadline, lease_until)?;
         let prepared_by = launched + preparation_bound();
         let mut spawned = self
             .command
@@ -99,15 +108,20 @@ impl PhaseChild {
     }
 }
 
+/// A baseline this preparation just created is not qualified a second time.
 fn ready_control(
     request: &RunRequest,
     phase: RunPhase,
+    created: Option<Binding>,
     scope: &PreparationScope,
 ) -> Res<(Option<Binding>, Option<String>)> {
     if !request.supervised_inference() {
         return Ok((None, None));
     }
-    let control = Some(Binding::qualify_within(request, scope)?);
+    let control = match created {
+        Some(binding) => Some(binding),
+        None => Some(Binding::qualify_within(request, scope)?),
+    };
     let readiness = phase
         .is_decision()
         .then(|| ready_frame(request.run_id, phase.name()));
@@ -122,10 +136,15 @@ fn final_check(control: Option<&Binding>, scope: &PreparationScope) -> Res<()> {
     scope.check()
 }
 
-fn assemble(request: &RunRequest, phase: RunPhase, scope: &PreparationScope) -> Res<PreparedPhase> {
+fn assemble(
+    request: &RunRequest,
+    phase: RunPhase,
+    created: Option<Binding>,
+    scope: &PreparationScope,
+) -> Res<PreparedPhase> {
     request.validate()?;
     scope.check()?;
-    let (control, readiness) = ready_control(request, phase, scope)?;
+    let (control, readiness) = ready_control(request, phase, created, scope)?;
     let command = phase_arguments(request, phase)?;
     final_check(control.as_ref(), scope)?;
     Ok(PreparedPhase {
@@ -162,7 +181,7 @@ pub(super) fn phase_command(
     run: &RunRecord,
     phase: RunPhase,
 ) -> Res<(Command, Option<Binding>, Option<String>)> {
-    assemble(&run.request, phase, &PreparationScope::bounded())
+    assemble(&run.request, phase, None, &PreparationScope::bounded())
         .map(|p| (p.command, p.control, p.readiness))
 }
 
