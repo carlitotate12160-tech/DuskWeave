@@ -202,6 +202,18 @@ fn internal_copy_keeps_identity_and_is_not_capped_again() {
     assert!(admitted_copy(b"{}").is_err());
 }
 
+/// Whether the operating system still lists this query process as running.
+#[cfg(windows)]
+fn query_running(pid: u32) -> bool {
+    let system = std::env::var_os("SystemRoot").unwrap();
+    let list = Command::new(Path::new(&system).join("System32/tasklist.exe"))
+        .args(["/NH", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    String::from_utf8_lossy(&list.stdout).contains("powershell.exe")
+}
+
 /// Real fixed ACL query: the parent starts it, cancels it and reaps it.
 #[cfg(windows)]
 #[test]
@@ -213,12 +225,14 @@ fn cancellation_reaps_the_parent_owned_custody_query_and_blocks_a_late_one() {
     let (control, spawn_marker) = (root.0.clone(), marker.clone());
     let (report, late) = channel();
     assert!(witness::log().is_empty());
-    witness::withhold_exit(true);
+    // The real query stays running until cancellation stops it.
+    witness::linger(true);
+    let mut running_at_cancel = None;
     let mut cancel_once_started = || {
-        if witness::log().is_empty() {
+        let Some(&(pid, _)) = witness::log().first() else {
             return Ok(());
-        }
-        witness::withhold_exit(false);
+        };
+        running_at_cancel = Some(query_running(pid));
         Err(Fail::State("run_stopped"))
     };
     let outcome = supervise_start(&mut cancel_once_started, after(20_000), move |scope| {
@@ -227,10 +241,13 @@ fn cancellation_reaps_the_parent_owned_custody_query_and_blocks_a_late_one() {
         let _ = report.send((first.is_err(), second.is_err(), witness::log().len()));
         Ok(PreparedPhase::observable(marker_command(&spawn_marker)))
     });
+    witness::linger(false);
     assert_eq!(outcome.err(), Some(Fail::State("run_stopped")));
     let log = witness::log();
     assert_eq!(log.len(), 1, "one query, started by the parent: {log:?}");
+    assert_eq!(running_at_cancel, Some(true), "cancelled a running query");
     assert!(log[0].1, "the parent reaped it before returning: {log:?}");
+    assert!(!query_running(log[0].0), "the query was stopped");
     let (first_refused, second_refused, worker_started) =
         late.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(first_refused && second_refused);

@@ -229,6 +229,8 @@ fn custody_command(root: &Path) -> Res<Command> {
         foreach($r in $a.Access){if($r.AccessControlType -eq 'Allow' -and \
         $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin \
         @($s,'S-1-5-18','S-1-5-32-544')){exit 1}}; exit 0";
+    #[cfg(test)]
+    let script: &str = &witness::lingered(script);
     let system = std::env::var_os("SystemRoot").ok_or(UNAVAILABLE)?;
     let mut command =
         Command::new(Path::new(&system).join("System32/WindowsPowerShell/v1.0/powershell.exe"));
@@ -256,6 +258,21 @@ pub(crate) mod witness {
     thread_local! {
         static LOG: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
         static WITHHELD: Cell<bool> = const { Cell::new(false) };
+        static LINGER: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Keep queries the calling thread starts running after their custody check.
+    #[allow(dead_code)]
+    pub(crate) fn linger(on: bool) {
+        LINGER.set(on);
+    }
+    #[allow(dead_code)]
+    pub(super) fn lingered(script: &str) -> String {
+        let stay = if LINGER.get() {
+            "Start-Sleep -Seconds 30; exit 0"
+        } else {
+            "exit 0"
+        };
+        script.replace("; exit 0", &format!("; {stay}"))
     }
     /// Hide query exit from the calling thread, so a query stays live until released.
     #[allow(dead_code)]
