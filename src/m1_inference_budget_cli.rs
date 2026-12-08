@@ -40,7 +40,8 @@ fn execute(
     op: OperationId,
     q: &ReservationRequest,
 ) -> Res<Option<m1_inference_budget::ReservationRecord>> {
-    let mut store = PgInferenceReservationStore::new(super::connect()?);
+    // The guarded writer is Broker-owned; only reserve reads Mission through core.
+    let mut store = PgInferenceReservationStore::new(super::m1_reasoning_cli::broker_connection()?);
     let mut reader = matches!(action, ReservationAction::Reserve)
         .then(|| super::connect().map(PgMissionStore::new))
         .transpose()?;

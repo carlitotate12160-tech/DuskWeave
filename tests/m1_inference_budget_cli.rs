@@ -8,7 +8,7 @@
 //!
 //! Requires the packet's authorized disposable PostgreSQL service.
 
-use duskweave::m1_inference_budget::ReservationRequest;
+use duskweave::m1_inference_budget::{ReservationAction, ReservationRequest};
 use serde_json::{Value, json};
 use std::process::{Command, Output};
 use uuid::Uuid;
@@ -331,6 +331,55 @@ fn broker_configuration_is_required_with_no_fallback_to_core() {
         let text = roles::safe_text(&out);
         assert!(out.status.success(), "{} cancel: {text}", config.label);
     }
+}
+
+/// Neither a different qualified Broker nor the shared combined-role login
+/// may claim, cancel or rewrite a hold written by another login.
+#[test]
+fn a_hold_stays_with_its_original_writer_login() {
+    let _g = db();
+    let (historical, _source) = budget::fixture(0xf00c);
+    let (current, _source) = budget::fixture(0xf00d);
+    let config = roles::env_local();
+    let port = session_support::db_port();
+    let combined = (config.broker.0, session_support::broker_dsn(port));
+    let other = (config.broker.0, roles::other_broker_dsn());
+    // Synthetic historical hold written by the shared combined-role login.
+    let old = budget::run(&historical, budget::op(), ReservationAction::Reserve)
+        .unwrap()
+        .unwrap();
+    assert_ne!(old.writer_oid, roles::writer_oid());
+    let value = serde_json::to_value(&current).unwrap();
+    let input = wait_db::InputFile::new(&value, "budget-writer-current");
+    let held = budget::op();
+    let args = budget::args("reserve", held, input.path());
+    let out = config.separated(&args).output().unwrap();
+    let text = roles::safe_text(&out);
+    assert!(out.status.success(), "reserve: {text}");
+
+    let value = serde_json::to_value(&historical).unwrap();
+    let old_input = wait_db::InputFile::new(&value, "budget-writer-historical");
+    for (q, path, op, strangers) in [
+        (
+            &historical,
+            old_input.path(),
+            old.operation_id,
+            vec![&combined, &other, &config.broker],
+        ),
+        (&current, input.path(), held, vec![&combined, &other]),
+    ] {
+        for action in ["reserve", "recover", "cancel"] {
+            for stranger in &strangers {
+                let args = budget::args(action, op, path);
+                assert_refused_unchanged(q, config.command(&args, &[&config.core, stranger]));
+            }
+        }
+    }
+    // The original writer still settles its own hold.
+    let args = budget::args("cancel", held, input.path());
+    let out = config.separated(&args).output().unwrap();
+    let text = roles::safe_text(&out);
+    assert!(out.status.success(), "cancel: {text}");
 }
 
 /// A bounded refusal receipt, no credential echo and no scoped mutation.
