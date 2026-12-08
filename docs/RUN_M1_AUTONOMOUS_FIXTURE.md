@@ -663,6 +663,19 @@ an authorized operator updates the existing owned Linux ARM64 dev host
 over `dw-live-dns-20261030-pg`) using locked release-profile binaries without
 per-iteration R2 rollover or formal release repinning:
 
+**Host forwarding prerequisites (operator-owned; `dev-deploy` does not change
+them):** when the host firewall denies routed traffic by default, it needs narrow
+accept rules for TCP 443 from `10.203.0.0/24` entering on `dvh+`:
+
+- **Rule A**, required for every `dev-deploy`: out `dvrh+`, destination
+  `203.0.114.10` only (the native verifier's synthetic target).
+- **Rule B**, required before a public HTTPS functional episode: out the host
+  uplink interface.
+
+Return traffic relies on the firewall's established/related accept. A rule being
+present is not evidence of readiness. Changing host firewall rules needs the
+owner's explicit authorization.
+
 1. **Stage protected input (`0o400`/`0o600`, root-owned, `<= 32768` bytes):**
    write a closed `m1_dev_host_deploy_v1` JSON document at
    `/etc/duskweave/m1/dev-host-deploy/request.json` naming a fresh `operation_id`,
