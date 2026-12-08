@@ -383,7 +383,7 @@ pub(super) use candidate::{
     verify_self_exe_custody,
 };
 #[cfg(test)]
-pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome};
+pub(super) use evidence::{NativeCompletionWitness, NativeScenarioOutcome, retain_native_failure};
 #[cfg(test)]
 pub(super) use input::{
     DevDeployRequest, DevPgOp, DevPgRequest, DevPgResponse, NativeVerifierRequest,

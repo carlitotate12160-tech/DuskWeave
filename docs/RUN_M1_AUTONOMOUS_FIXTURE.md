@@ -684,10 +684,11 @@ per-iteration R2 rollover or formal release repinning:
 3. **Failure and inspection:** on any post-manifest fault or SQL `UNKNOWN`,
    the operator attempts confirmed removal/fsync of `/etc/duskweave/m1/deployment.json`.
    Inspect read-only via `dw-qualify dev-deploy --inspect --operation-id UUID`.
-   A native verifier that exits without success leaves
-   `native-verifier-failure.json` (exit code, output byte counts and its
-   `DW_DEV_NATIVE_` marker lines only), shown by `--inspect` as
-   `native_verifier_failure`; a timed-out verifier leaves no such record.
+   For a native verifier that exits without success, `dev-deploy` tries, best
+   effort, to keep `native-verifier-failure.json` (exit code, output byte counts
+   and its `DW_DEV_NATIVE_` marker lines only), shown by `--inspect` as
+   `native_verifier_failure`. A timed-out verifier leaves no such record, and an
+   absent record never indicates that the verifier succeeded.
    Never restore an old manifest over uncertain binaries or retry an uncertain SQL
    write without inspecting `/srv/duskweave/reports/dev-host-deploy/<operation_id>`.
    Following `READY_DEV_HOST`, run `duskweave m1-run` directly with current DB

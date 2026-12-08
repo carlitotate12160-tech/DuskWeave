@@ -1,7 +1,7 @@
 //! Read-only `--inspect` binding, failure precedence, and SQL-observation certainty.
 
 use super::super::dev_deploy::{
-    DevDeployRequest, DevPgRequest, DevPgResponse, run_dev_inspect_with_now,
+    DevDeployRequest, DevPgRequest, DevPgResponse, retain_native_failure, run_dev_inspect_with_now,
     run_native_verifier_subprocess, set_test_hooks, verify_native_boundary_for_test,
 };
 use super::super::input::{DRes, DeployError, MAX_MANIFEST_BYTES};
@@ -228,4 +228,19 @@ exit 1
     assert_eq!(record.markers.len(), 32);
     assert!(record.markers.iter().all(|marker| marker.len() == 200));
     assert!(serde_json::to_vec_pretty(&record).unwrap().len() < MAX_MANIFEST_BYTES);
+
+    // A write that fails after creating the file must leave nothing for inspect to load.
+    let env = ws.deploy_env(false);
+    let op_dir = ws.root.join("nat_op");
+    fs::create_dir(&op_dir).unwrap();
+    let op_fd = fs::File::open(&op_dir).unwrap().into();
+    let refused_uids = [u32::MAX - 1];
+    retain_native_failure(&op_fd, &record, &refused_uids).unwrap_err();
+    assert_eq!(fs::read_dir(&op_dir).unwrap().count(), 0);
+    retain_native_failure(&op_fd, &record, &env.expected_uids).unwrap();
+    let names: Vec<_> = fs::read_dir(&op_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["native-verifier-failure.json"]);
 }

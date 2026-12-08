@@ -11,9 +11,7 @@ use super::super::input::{
 use super::super::process::{OperationBudget, run_command_window};
 use super::super::process_io::SubprocessOut;
 use super::candidate::{build_native_req, find_exact_selector};
-use super::evidence::{
-    NATIVE_FAILURE_LEAF, judge_native_run, validate_witness_bytes, write_op_json,
-};
+use super::evidence::{judge_native_run, retain_native_failure, validate_witness_bytes};
 use super::input::{
     DevDeployRequest, NativeVerifierFailure, NativeVerifierRequest, write_json_memfd,
 };
@@ -121,7 +119,7 @@ pub(super) fn verify_native_boundary(
     let ctx = CustodyCtx::new(&env.expected_uids, ErrorStatus::Refused);
     // Best effort: a failed evidence write never replaces the verifier's own disposition.
     exec_native_verifier(&verifier_req, budget, &|failure| {
-        let _ = write_op_json(op_dir, NATIVE_FAILURE_LEAF, &failure, &env.expected_uids);
+        let _ = retain_native_failure(op_dir, &failure, &env.expected_uids);
     })?;
     let raw = read_protected_file_bytes(
         op_dir,
