@@ -56,6 +56,7 @@ pub(crate) fn ensure_0041(a: &mut Client) {
     }
 }
 
+/// `ipv4` may list several comma-separated answers (an endpoint set holds at most four).
 pub(crate) fn admit_operator_reviewed_dns(
     reg: &Value,
     ipv4: &str,
@@ -99,7 +100,7 @@ pub(crate) fn admit_operator_reviewed_dns(
         "truncated": false,
         "completeness": "complete",
         "limitations": ["single_vantage_only"],
-        "answers": [{"ipv4": ipv4, "ttl_seconds": ttl_seconds}]
+        "answers": ipv4.split(',').map(|ip| json!({"ipv4": ip, "ttl_seconds": ttl_seconds})).collect::<Vec<_>>()
     });
     let parsed = parse_terrain_dns_request(&serde_json::to_vec(&dns_json).unwrap()).unwrap();
     let mut alloc = PgAllocator::new(native::client("DW_TEST_DATABASE_URL"));

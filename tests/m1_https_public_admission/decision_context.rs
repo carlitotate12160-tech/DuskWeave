@@ -1,15 +1,16 @@
 //! Corrected public HTTPS decision context: producer -> pack/template -> SQL admission -> saved call.
 use crate::decision_context_fixture::{
     AdmissionProbe, ENVELOPE_MUTATIONS, SQL_0042, assert_corrected_call, assert_counts,
-    assert_old_calls_bind, assert_port_acl, avail, bind_public_d1_input, effects, ensure_0042,
-    infer_unchecked, intent_cfg, is_at_0042, measure, pack_json, prepare_public, proc_digests,
-    setup_ceiling_run, snapshot, stored_calls, table_counts, verify_saved_calls,
+    assert_old_calls_bind, assert_port_acl, bind_public_d1_input, ensure_0042, infer_unchecked,
+    intent_cfg, is_at_0042, measure, other_campaign_calls, pack_json, prepare_public, proc_digests,
+    setup_ceiling_run, setup_ceiling_run_ips, snapshot, stored_calls, table_counts,
+    verify_saved_calls,
 };
 use crate::pub_fixture::{assert_db_raise, broker, db_now_ms, defer_proposal_json};
 use crate::public_head_fixture::{
-    PublicCampaign, PublicProposalProvider, bind_public_step_input, commit_public_decision,
-    drive_d1_select_head, ensure_0041, setup_public_run, setup_public_run_unleased,
-    start_registered_campaign,
+    PUBLIC_TARGET_IPV4, PublicCampaign, PublicProposalProvider, bind_public_step_input,
+    commit_public_decision, drive_d1_select_head, ensure_0041, setup_public_run,
+    setup_public_run_unleased, start_registered_campaign,
 };
 use crate::public_head_protocol::{deliver_head_and_complete_acq1, run_public_head_step};
 use crate::{https_support, native};
@@ -23,6 +24,15 @@ use postgres::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
+
+fn effects(pack: &Value) -> &Value {
+    &pack["remaining_capacity"]["effects"]
+}
+
+fn avail<'a>(pack: &'a Value, reference: &str) -> &'a Value {
+    let all = pack["manifests"].as_array().unwrap();
+    &all.iter().find(|m| m["reference"] == reference).unwrap()["availability"]
+}
 
 fn start_decision(runs: &mut PgRunStore, camp: &PublicCampaign, phase: RunPhase) {
     runs.start_phase(camp.run_id, phase).unwrap();
@@ -117,6 +127,8 @@ fn native_public_head_ceiling_one_accounting_and_cross_scope() {
     camp.finish_lease();
 }
 
+const MAX_ENDPOINT_SET: &str = "93.184.216.34,93.184.216.35,93.184.216.36,93.184.216.37";
+
 struct StepTwo {
     camp: PublicCampaign,
     runs: PgRunStore,
@@ -128,7 +140,11 @@ struct StepTwo {
 impl StepTwo {
     /// One real HEAD attempt and predecessor feedback later, prepare the corrected D2 pack.
     fn drive(a: &mut Client, ceiling: i64) -> Self {
-        let (camp, mut runs) = setup_ceiling_run(a, ceiling, 120);
+        Self::drive_with(a, ceiling, PUBLIC_TARGET_IPV4)
+    }
+
+    fn drive_with(a: &mut Client, ceiling: i64, ips: &str) -> Self {
+        let (camp, mut runs) = setup_ceiling_run_ips(a, ceiling, 120, ips);
         let _ = drive_d1_select_head(a, &camp, &mut runs);
         let _ = run_public_head_step(a, camp.run_id, HttpsOutcome::HeadResponse, 200);
         let _ = deliver_head_and_complete_acq1(&mut runs, camp.run_id, true);
@@ -179,8 +195,14 @@ fn d2_head_proposal() -> PublicProposalProvider {
 fn native_public_run_cap_two_episodes_and_feedback_context() {
     let _guard = native::qualified_existing_db();
     let mut a = native::admin();
-    let mut s = StepTwo::drive(&mut a, 2);
+    // The full four-endpoint set is the largest reference set a public pack can issue.
+    let mut s = StepTwo::drive_with(&mut a, 2, MAX_ENDPOINT_SET);
     let pack = pack_json(&s.prep);
+    let refs = pack["references"].as_array().unwrap();
+    let endpoints = refs
+        .iter()
+        .filter(|r| r["id"].as_str().unwrap().starts_with("endpoint_"));
+    assert_eq!(endpoints.count(), 4, "{refs:?}");
     assert_counts(effects(&pack), [1, 1, 1], [1, 1, 2], true);
     assert_eq!(avail(&pack, "https-head-v1"), "qualified");
     assert_eq!(
@@ -413,10 +435,7 @@ fn fresh_0041_to_0042_preserves_empty_state() {
         .filter(|(k, v)| before.get(*k) != Some(*v))
         .collect();
     assert_eq!(changed.len(), 2, "unexpected changed procs: {changed:?}");
-    println!(
-        "FRESH_0041_TO_0042_WITNESS counts=[0,0,0,0,0] changed={}",
-        changed.len()
-    );
+    println!("FRESH_0041_TO_0042_WITNESS changed={}", changed.len());
 }
 
 #[ignore]
@@ -425,10 +444,7 @@ fn populated_0041_to_0042_preserves_history() {
     let _guard = native::qualified_existing_db();
     let mut a = native::admin();
     ensure_0041(&mut a);
-    assert!(
-        !is_at_0042(&mut a),
-        "populated upgrade requires a pre-0042 DB"
-    );
+    assert!(!is_at_0042(&mut a), "needs a pre-0042 DB");
     let (_srv, reqs) = https_support::start_server(https_support::principal_witness_proposal);
     let q = https_support::registered_with(0xf402, |_| {});
     let uuid = |v: &Value| Uuid::parse_str(v.as_str().unwrap()).unwrap();
@@ -449,18 +465,24 @@ fn populated_0041_to_0042_preserves_history() {
     };
     let charged_before = charged(&mut a);
     assert_eq!(assert_old_calls_bind(&mut a, e, c), 4);
+    // Calls another binary stored before this one (for example a pre-0042 public run).
+    let others = other_campaign_calls(&mut a, c);
 
-    a.batch_execute(SQL_0042)
-        .expect("apply 0042 over populated 0041");
+    a.batch_execute(SQL_0042).expect("apply 0042");
     assert!(is_at_0042(&mut a));
     assert_port_acl(&mut a);
     assert_eq!(table_counts(&mut a), counts);
     assert_eq!(
         stored_calls(&mut a, e, c, None),
         calls,
-        "stored calls are byte-identical"
+        "calls byte-identical"
     );
     assert_eq!(assert_old_calls_bind(&mut a, e, c), 4);
+    assert_eq!(
+        other_campaign_calls(&mut a, c),
+        others,
+        "others byte-identical"
+    );
     assert_eq!(charged(&mut a), charged_before);
     let id = run_id.to_string();
     let (ok1, r1) = https_support::cli(&["m1-run-recover", "--run", &id]);
@@ -468,10 +490,9 @@ fn populated_0041_to_0042_preserves_history() {
     let (ok3, r3) = https_support::cli(&["m1-run-inspect", "--run", &id]);
     assert!(ok1 && ok2 && ok3);
     assert_eq!((&r1, &r2, &r3), (&receipt, &receipt, &receipt));
-    assert_eq!(
-        reqs.lock().unwrap().len(),
-        4,
-        "recovery and inspection replay nothing"
+    assert_eq!(reqs.lock().unwrap().len(), 4, "no replay on recovery");
+    println!(
+        "POPULATED_0041_TO_0042_WITNESS run_id={id} counts={counts:?} foreign_campaigns={}",
+        others.len()
     );
-    println!("POPULATED_0041_TO_0042_WITNESS run_id={id} counts={counts:?}");
 }

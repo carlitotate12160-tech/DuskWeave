@@ -34,14 +34,13 @@ pub(crate) const SQL_0042: &str =
 const PACK_FN: &str = "execution.assert_autonomous_pack";
 const SNAPSHOT_FN: &str = "execution.public_https_effect_snapshot";
 
-fn body_sha(a: &mut Client, name: &str) -> String {
-    catalog_row(a, name).get(6)
-}
-
 pub(crate) fn is_at_0042(a: &mut Client) -> bool {
     let sql = "SELECT to_regprocedure('execution.public_https_effect_snapshot(uuid,uuid,uuid,uuid)') IS NOT NULL";
     let present: bool = a.query_one(sql, &[]).unwrap().get(0);
-    present && body_sha(a, PACK_FN) == expected_fn_sha256(SQL_0042, PACK_FN)
+    let exact = |a: &mut Client, f| {
+        catalog_row(a, f).get::<_, String>(6) == expected_fn_sha256(SQL_0042, f)
+    };
+    present && exact(a, PACK_FN) && exact(a, SNAPSHOT_FN)
 }
 
 /// Apply the exact 0042 overlay over a 0041 database; idempotent for the shared fixture.
@@ -50,10 +49,6 @@ pub(crate) fn ensure_0042(a: &mut Client) {
     if !is_at_0042(a) {
         a.batch_execute(SQL_0042).expect("apply exact 0042 overlay");
         assert!(is_at_0042(a));
-        assert_eq!(
-            body_sha(a, SNAPSHOT_FN),
-            expected_fn_sha256(SQL_0042, SNAPSHOT_FN)
-        );
     }
 }
 
@@ -115,6 +110,16 @@ pub(crate) fn setup_ceiling_run(
     ceiling: i64,
     ttl: i64,
 ) -> (PublicCampaign, PgRunStore) {
+    setup_ceiling_run_ips(a, ceiling, ttl, PUBLIC_TARGET_IPV4)
+}
+
+/// As `setup_ceiling_run`, with the operator-reviewed DNS answers listed comma-separated.
+pub(crate) fn setup_ceiling_run_ips(
+    a: &mut Client,
+    ceiling: i64,
+    ttl: i64,
+    ips: &str,
+) -> (PublicCampaign, PgRunStore) {
     ensure_0042(a);
     let [e, c, run_id, qref] = [(); 4].map(|_| Uuid::new_v4());
     let (rel, now_ms) = (sample_release(), db_now_ms(a));
@@ -122,8 +127,7 @@ pub(crate) fn setup_ceiling_run(
     let mut reg = public_registration_json(e, c, qref, &rel, now_ms / 1000);
     reg["m1_permission"]["campaign_limits"]["head_requests"] = ceiling.into();
     register_campaign(&reg).unwrap();
-    let dns =
-        admit_operator_reviewed_dns(&reg, PUBLIC_TARGET_IPV4, ttl, now_ms / 1000 - 5, 0, true);
+    let dns = admit_operator_reviewed_dns(&reg, ips, ttl, now_ms / 1000 - 5, 0, true);
     let (camp, runs, _, _) =
         start_registered_campaign(e, c, run_id, qref, rel, now_ms, reg, true, dns.0, dns.1);
     (camp, runs)
@@ -164,6 +168,27 @@ pub(crate) fn stored_calls(a: &mut Client, e: Uuid, c: Uuid, d: Option<Uuid>) ->
     let rows = a.query(sql, &[&e, &c, &d]).unwrap();
     rows.iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+/// Stored calls of every campaign except `skip`, kept for before/after upgrade comparison.
+pub(crate) fn other_campaign_calls(
+    a: &mut Client,
+    skip: Uuid,
+) -> Vec<(Uuid, Uuid, Vec<StoredCall>)> {
+    let sql = "SELECT DISTINCT e, c FROM execution.inference_calls WHERE c <> $1 ORDER BY 1, 2";
+    let ids: Vec<(Uuid, Uuid)> = a
+        .query(sql, &[&skip])
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let verified = |a: &mut Client, e, c| {
+        assert_old_calls_bind(a, e, c);
+        stored_calls(a, e, c, None)
+    };
+    ids.into_iter()
+        .map(|(e, c)| (e, c, verified(a, e, c)))
         .collect()
 }
 
@@ -441,15 +466,6 @@ pub(crate) fn infer_unchecked(
         &mut history,
         input,
     )
-}
-
-pub(crate) fn effects(pack: &Value) -> &Value {
-    &pack["remaining_capacity"]["effects"]
-}
-
-pub(crate) fn avail<'a>(pack: &'a Value, reference: &str) -> &'a Value {
-    let all = pack["manifests"].as_array().unwrap();
-    &all.iter().find(|m| m["reference"] == reference).unwrap()["availability"]
 }
 
 /// `[run_charged, campaign_charged, remaining]` for `head` or `episodes`.
