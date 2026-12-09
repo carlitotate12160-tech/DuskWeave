@@ -23,6 +23,10 @@ use terrain::terrain_support::native;
 mod admission;
 #[path = "m1_https_public_admission/decision.rs"]
 mod decision;
+#[path = "m1_https_public_admission/decision_context.rs"]
+mod decision_context;
+#[path = "m1_https_public_admission/decision_context_fixture.rs"]
+mod decision_context_fixture;
 #[path = "m1_https_public_admission/fixture.rs"]
 mod pub_fixture;
 #[path = "m1_https_public_admission/public_head.rs"]

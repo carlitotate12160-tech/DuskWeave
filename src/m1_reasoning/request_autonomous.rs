@@ -1,5 +1,8 @@
 //! Autonomous request template; legacy binding remains byte-for-byte unchanged.
+#[path = "request_autonomous/https_loop.rs"]
+mod https_loop;
 use super::{BoundCall, bytes, compute_binding, input, schema};
+pub(super) use https_loop::https_loop_material;
 use serde_json::{Value, json};
 
 pub(super) const AUTONOMOUS_INSTRUCTIONS: &str = "DuskWeave autonomous inference v1: propose one objective-led hypothesis, alternative, expected and falsifying observation and next intent over this immutable pack. APT41, Lazarus and Volt Typhoon are behavioral lenses, not playbooks or permission. Operator seeds are premises, observations are not facts, and historical decisions do not grant current authority. Use exact references[].id and qualified manifests[].reference values only. observe_more with a DNS manifest proposes one observation for one seed; observe_more with view_request requests only an owner view. Do not combine them. Do not invent endpoints, references, availability, access or scope. Missing, stale, conflicted and fixture sources retain their limits. Explain uncertainty and any retention/revision from predecessor feedback. Retain, defer and stop are valid choices. Synthesis/unsupported effects are explanations of a capability gap, never permission to execute. Return concise safe explanation, never private reasoning or raw client content. Output grants no dispatch. Fixture results cannot establish live target facts.";
@@ -199,8 +202,6 @@ fn profile(p: &Value) -> Result<Profile, &'static str> {
     }
 }
 
-pub(super) const HTTPS_LOOP_INSTRUCTIONS: &str = "DuskWeave m1_https_loop_v1: propose one objective-led hypothesis, alternative, expected and falsifying observation, uncertainty, rationale and next intent over this immutable pack. APT41, Lazarus and Volt Typhoon are behavioral lenses, not permission. Use exact references[].id (asset_N, endpoint_N, terrain_N, previous_decision, mission) and qualified manifests[].reference (dns_udp, https-head-v1) values only. Never invent hostnames, IPv4s, paths, availability, access or scope. validate with https-head-v1 requires one asset_N and its issued endpoint_N, and may set dependency_refresh to none or dns_once_if_stale; all other categories must set dependency_refresh to none. Return concise safe explanation only; output grants no dispatch.";
-
 pub(super) fn autonomous_schema(p: &Value, ids: &[String]) -> Result<Value, &'static str> {
     let mut schema = schema(ids);
     let refs: Vec<_> = p["manifests"]
@@ -214,67 +215,6 @@ pub(super) fn autonomous_schema(p: &Value, ids: &[String]) -> Result<Value, &'st
             json!({"anyOf":[{"type":"null"},{"type":"string","enum":refs}]});
     }
     Ok(schema)
-}
-
-fn qualified_manifest(refs: &[Value], name: &str) -> bool {
-    refs.iter()
-        .any(|m| m["reference"] == name && m["availability"] == "qualified")
-}
-
-pub(super) fn https_loop_material(
-    p: &Value,
-    ids: &[String],
-) -> Result<(String, Value), &'static str> {
-    let mut s = schema(ids);
-    s["properties"]["version"]["enum"] = json!([crate::m1_https::VERSION_HTTPS_LOOP]);
-    let refs = p["manifests"].as_array().ok_or("request_encode")?;
-    apply_https_variants(&mut s, refs)?;
-    Ok((HTTPS_LOOP_INSTRUCTIONS.to_owned(), s))
-}
-
-fn apply_https_variants(s: &mut Value, refs: &[Value]) -> Result<(), &'static str> {
-    let has_dns = qualified_manifest(refs, crate::m1_https::INTENT_DNS_UDP);
-    let variants = s["properties"]["next_intent"]["anyOf"]
-        .as_array_mut()
-        .ok_or("request_encode")?;
-    for v in variants.iter_mut() {
-        update_https_variant(v, has_dns)?;
-    }
-    if qualified_manifest(refs, crate::m1_https::INTENT_HTTPS_HEAD_V1) {
-        variants.push(https_validate_variant(variants)?);
-    }
-    Ok(())
-}
-
-fn https_validate_variant(variants: &[Value]) -> Result<Value, &'static str> {
-    let mut v = variants
-        .iter()
-        .find(|v| v["properties"]["category"]["enum"][0] == "validate")
-        .cloned()
-        .ok_or("request_encode")?;
-    v["properties"]["manifest_reference"] =
-        json!({"type":"string","enum":[crate::m1_https::INTENT_HTTPS_HEAD_V1]});
-    v["properties"]["dependency_refresh"] =
-        json!({"type":"string","enum":["none","dns_once_if_stale"]});
-    push_required_refresh(&mut v)?;
-    Ok(v)
-}
-
-fn push_required_refresh(v: &mut Value) -> Result<(), &'static str> {
-    let req = v["required"].as_array_mut().ok_or("request_encode")?;
-    req.push(json!("dependency_refresh"));
-    req.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    Ok(())
-}
-
-fn update_https_variant(v: &mut Value, has_dns: bool) -> Result<(), &'static str> {
-    let is_observe = v["properties"]["category"]["enum"][0].as_str() == Some("observe_more");
-    v["properties"]["dependency_refresh"] = json!({"type":"string","enum":["none"]});
-    push_required_refresh(v)?;
-    if is_observe && has_dns {
-        v["properties"]["manifest_reference"] = json!({"anyOf":[{"type":"null"},{"type":"string","enum":[crate::m1_https::INTENT_DNS_UDP]}]});
-    }
-    Ok(())
 }
 
 use crate::m1_reasoning::{inference, proposal, provider_diagnostic};
@@ -339,58 +279,5 @@ impl proposal::ProposalBasis for ScreenedBasis<'_> {
             return Err("provider_unsafe_response");
         }
         self.owner.current_authority_for_references(refs)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn https_schema_forbids_refresh_when_manifest_null_or_unavailable() {
-        let pack_unavail = json!({
-            "manifests": [
-                {"reference": "dns_udp", "availability": "qualified"},
-                {"reference": "https-head-v1", "availability": "requires_dns_premise"}
-            ]
-        });
-        let (_, schema_unavail) = https_loop_material(&pack_unavail, &["asset_0".into()]).unwrap();
-        let variants = schema_unavail["properties"]["next_intent"]["anyOf"]
-            .as_array()
-            .unwrap();
-        assert!(
-            variants
-                .iter()
-                .all(|v| { v["properties"]["dependency_refresh"]["enum"] == json!(["none"]) })
-        );
-
-        let pack_qual = json!({
-            "manifests": [
-                {"reference": "dns_udp", "availability": "qualified"},
-                {"reference": "https-head-v1", "availability": "qualified"}
-            ]
-        });
-        let (_, schema_qual) =
-            https_loop_material(&pack_qual, &["asset_0".into(), "endpoint_0".into()]).unwrap();
-        for v in schema_qual["properties"]["next_intent"]["anyOf"]
-            .as_array()
-            .unwrap()
-        {
-            if v["properties"]["manifest_reference"]["type"] == "null" {
-                assert_eq!(
-                    v["properties"]["dependency_refresh"]["enum"],
-                    json!(["none"])
-                );
-            } else if v["properties"]["category"]["enum"] == json!(["validate"]) {
-                assert_eq!(
-                    v["properties"]["manifest_reference"],
-                    json!({"type": "string", "enum": ["https-head-v1"]})
-                );
-                assert_eq!(
-                    v["properties"]["dependency_refresh"]["enum"],
-                    json!(["none", "dns_once_if_stale"])
-                );
-            }
-        }
     }
 }

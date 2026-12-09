@@ -196,7 +196,12 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Review and merge `DW-M1-DEV-HOST-DEPLOY-R1`, run
+**Next product action:** Deliver `DW-FIX-M1-PUBLIC-HTTPS-DECISION-CONTEXT-R1`
+(corrected public HTTPS decision context, migration `0042`; candidate and review
+state belong to GitHub), then AUD-005, then an evidence-based M1 gap selection.
+The candidate applies no migration to any deployed database. The previously
+recorded dev-host lane remains subordinate to that order: review and merge
+`DW-M1-DEV-HOST-DEPLOY-R1`, run
 `dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
 with release-profile ARM64 artifacts on coordinated `pica-arm-01` to establish
 a current `READY_DEV_HOST` binding reusing `dw_native_public_https_deploy_r1_20261202`

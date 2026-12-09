@@ -11,15 +11,13 @@ pub(crate) use crate::public_head_decision::{
     PublicProposalProvider, commit_public_decision, drive_d1_select_head,
 };
 use crate::run_support::LeaseCustodian;
-use duskweave::m1_autonomous_context::{AutonomousContext, RunContextBinding};
-use duskweave::m1_context::https_loop::{self, PreparedHttpsLoop};
-use duskweave::m1_inference_profile::{HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE};
+use duskweave::m1_context::https_loop::PreparedHttpsLoop;
 use duskweave::m1_run::{RunRecord, RunRequest};
 use duskweave::m1_terrain_input::parse_terrain_dns_request;
 use duskweave::mission::{CampaignId, EngagementId, MissionRegistered, OperationId};
 use duskweave::postgres_m1_run::PgRunStore;
 use duskweave::postgres_m1_terrain::PgTerrainStore;
-use duskweave::postgres_mission::{PgAllocator, PgContextReader, PgMissionStore};
+use duskweave::postgres_mission::{PgAllocator, PgMissionStore};
 use duskweave::postgres_terrain_history::record_terrain_history;
 use duskweave::registration::{MissionStore, OperationAllocator};
 use duskweave::trajectory::HistoryStatus;
@@ -289,46 +287,17 @@ pub(crate) fn bind_public_step_input(
     if predecessor.is_none() {
         return bind_public_d1_input(runs, req, decision_id);
     }
-    let e = req.context.mission.engagement_id.0;
-    let c = req.context.mission.campaign_id.0;
-    let lb = req.live_binding.as_ref().expect("public live_binding");
-    let auto = AutonomousContext {
-        binding: RunContextBinding {
-            engagement_id: EngagementId(e),
-            campaign_id: CampaignId(c),
-            run_profile: HTTPS_PUBLIC_RUN_PROFILE.into(),
-            execution_mode: "live".into(),
-            inference_profile: Some(PRO_V2_PROFILE.into()),
-            release_sha256: lb.release_sha256.clone(),
-            qualification_ref: lb.qualification_ref,
-        },
-        predecessor,
-    };
-    let mut reader = PgContextReader::new(broker());
-    let prep = https_loop::prepare(
-        &mut reader,
-        &req.context,
-        OperationId(decision_id),
-        req.run_id,
-        &auto,
-    )
-    .expect("public D2 https_loop::prepare");
-    let input_hash = crate::pub_fixture::sha256_hex(&serde_json::to_vec(&req.context).unwrap());
-    runs.bind_https_input(
-        e,
-        c,
-        decision_id,
-        req.run_id,
-        &input_hash,
-        &prep.endpoint_map,
-        prep.prepared.utf8().as_bytes(),
-    )
-    .unwrap();
+    let (e, c) = (
+        req.context.mission.engagement_id.0,
+        req.context.mission.campaign_id.0,
+    );
+    let bound =
+        crate::decision_context_fixture::bind_public_prepared(runs, req, decision_id, predecessor);
     assert_eq!(
         runs.convert_protected_capacity(e, c, decision_id).unwrap(),
         "converted"
     );
-    (prep, input_hash)
+    bound
 }
 
 pub(crate) fn load_mission(ms: &mut PgMissionStore, e: Uuid, c: Uuid) -> MissionRegistered {

@@ -221,6 +221,7 @@ mod tests {
             request_id: Uuid::from_u128(0x99),
             dns_material: Vec::new(),
             https_claims: Vec::new(),
+            public_effects: None,
         };
         let mut cands = vec![
             Candidate {

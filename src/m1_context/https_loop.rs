@@ -1,5 +1,6 @@
 //! Successor HTTPS-loop ContextPack composition and opaque `endpoint_N` projection.
 mod packing;
+mod public;
 use super::terrain_projection::{
     append_https_dns_references, attach_candidate_refs, endpoint_ref_json, https_ref_json,
 };
@@ -12,6 +13,7 @@ use crate::m1_https::{
 };
 use crate::m1_https_terrain::TerrainHttpsClaimView;
 use crate::m1_terrain_view::TerrainClaimSummary;
+pub use public::PublicEffectSnapshot;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -40,14 +42,18 @@ pub struct HttpsContextBasis {
     pub request_id: Uuid,
     pub dns_material: Vec<DnsEndpointMaterial>,
     pub https_claims: Vec<TerrainHttpsClaimView>,
+    /// Present exactly for public runs: read in the same snapshot as the rest of the basis.
+    pub public_effects: Option<PublicEffectSnapshot>,
 }
 
 pub trait HttpsContextReader {
+    /// `public` asks the reader to include the Broker's public effect snapshot.
     fn read_https_loop(
         &mut self,
         q: &ContextRequest,
         op: OperationId,
         run_id: Uuid,
+        public: bool,
     ) -> Res<HttpsContextBasis>;
 }
 
@@ -84,8 +90,9 @@ pub fn prepare(
     a: &AutonomousContext,
 ) -> Res<PreparedHttpsLoop> {
     check_loop_request(q, op, run_id, a)?;
-    let ctx = reader.read_https_loop(q, op, run_id)?;
+    let ctx = reader.read_https_loop(q, op, run_id, public::is_public(a))?;
     check_autonomous_basis(&ctx.basis, a)?;
+    public::check_basis(&ctx, a)?;
     let disclosure = check_basis(&ctx.basis, q)?;
     let terrain = resolve_terrain(&ctx.basis, &disclosure, q)?;
     packing::fit_https_pack(&ctx, &disclosure, q, op, &terrain, a)
@@ -284,7 +291,10 @@ pub(super) fn apply_https_extensions(
 ) -> Res<()> {
     raw["version"] = json!(VERSION_HTTPS_LOOP);
     raw["question"] = json!(HTTPS_LOOP_QUESTION);
-    raw["manifests"] = manifests_for_binding(a, endpoints);
+    raw["manifests"] = manifests_for_binding(ctx, a, endpoints);
+    if let Some(snapshot) = &ctx.public_effects {
+        public::attach_effects(raw, snapshot)?;
+    }
     let refs = raw["references"]
         .as_array_mut()
         .ok_or(Fail::Store("context_encode"))?;
@@ -311,7 +321,14 @@ pub(super) fn apply_https_extensions(
     attach_candidate_refs(raw, endpoints, deps, https_claims)
 }
 
-fn manifests_for_binding(a: &AutonomousContext, endpoints: &[EndpointBinding]) -> Value {
+fn manifests_for_binding(
+    ctx: &HttpsContextBasis,
+    a: &AutonomousContext,
+    endpoints: &[EndpointBinding],
+) -> Value {
+    if let Some(snapshot) = &ctx.public_effects {
+        return public::manifests(a, snapshot, endpoints, ctx.basis.evaluated_at);
+    }
     let head_avail = if endpoints.is_empty() {
         "requires_dns_premise"
     } else {
