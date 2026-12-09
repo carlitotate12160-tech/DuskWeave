@@ -2,12 +2,12 @@
 
 use crate::native;
 use crate::pub_fixture::{
-    ALL_ROLES, broker, can_exec, catalog_row, db_now_ms, expected_fn_sha256,
-    public_registration_json, register_campaign, sample_release, seed_public_qual, sha256_hex,
+    broker, db_now_ms, public_registration_json, register_campaign, sample_release,
+    seed_public_qual, sha256_hex,
 };
 use crate::public_head_fixture::{
     PUBLIC_TARGET_IPV4, PublicCampaign, PublicProposalProvider, admit_operator_reviewed_dns,
-    ensure_0041, start_registered_campaign,
+    start_registered_campaign,
 };
 use crate::public_head_protocol::PublicHeadLoopBasis;
 use duskweave::m1_autonomous_context::{AutonomousContext, RunContextBinding};
@@ -29,28 +29,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub(crate) const SQL_0042: &str =
-    include_str!("../../migrations/0042_public_https_decision_context.sql");
-const PACK_FN: &str = "execution.assert_autonomous_pack";
-const SNAPSHOT_FN: &str = "execution.public_https_effect_snapshot";
-
-pub(crate) fn is_at_0042(a: &mut Client) -> bool {
-    let sql = "SELECT to_regprocedure('execution.public_https_effect_snapshot(uuid,uuid,uuid,uuid)') IS NOT NULL";
-    let present: bool = a.query_one(sql, &[]).unwrap().get(0);
-    let exact = |a: &mut Client, f| {
-        catalog_row(a, f).get::<_, String>(6) == expected_fn_sha256(SQL_0042, f)
-    };
-    present && exact(a, PACK_FN) && exact(a, SNAPSHOT_FN)
-}
-
-/// Apply the exact 0042 overlay over a 0041 database; idempotent for the shared fixture.
-pub(crate) fn ensure_0042(a: &mut Client) {
-    ensure_0041(a);
-    if !is_at_0042(a) {
-        a.batch_execute(SQL_0042).expect("apply exact 0042 overlay");
-        assert!(is_at_0042(a));
-    }
-}
+use crate::decision_context_catalog::ensure_0042;
 
 /// Prepare through the real reader without binding, so refusals stay observable.
 pub(crate) fn prepare_public(
@@ -301,64 +280,6 @@ impl AdmissionProbe {
             db.map_or_else(|| e.to_string(), |d| d.message().to_owned())
         })
     }
-}
-
-/// Catalog and ACL contract of the new Broker-only accounting port.
-pub(crate) fn assert_port_acl(a: &mut Client) {
-    let row = catalog_row(a, SNAPSHOT_FN);
-    let (cfg, oid): (Vec<String>, u32) = (row.get(2), row.get(5));
-    assert!(row.get::<_, bool>(0), "security definer");
-    assert_eq!(row.get::<_, String>(1), "s", "STABLE");
-    assert!(cfg.iter().any(|c| c == "search_path=pg_catalog, pg_temp"));
-    assert!(
-        !row.get::<_, bool>(3) && !row.get::<_, bool>(7),
-        "PUBLIC/pg_roles"
-    );
-    let owner: u32 = catalog_row(a, "execution.run_record").get(4);
-    assert_eq!(row.get::<_, u32>(4), owner);
-    for role in ALL_ROLES {
-        assert_eq!(can_exec(a, role, oid), *role == "dw_m1_broker", "{role}");
-    }
-    let siblings = [
-        "DW_TEST_DATABASE_URL",
-        "DW_COGNITION_DATABASE_URL",
-        "DW_TERRAIN_DATABASE_URL",
-        "DW_TRAJECTORY_DATABASE_URL",
-        "DW_STOP_WRITER_DATABASE_URL",
-    ];
-    for var in siblings {
-        let id = Uuid::from_u128(7);
-        let err = snapshot(&mut native::client(var), [id; 3], id).expect_err(var);
-        assert_eq!(
-            err.code(),
-            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
-        );
-    }
-}
-
-/// Row counts of the history-bearing tables an upgrade must leave untouched.
-pub(crate) fn table_counts(a: &mut Client) -> [i64; 5] {
-    let row = a
-        .query_one(
-            "SELECT (SELECT count(*) FROM execution.autonomous_runs), \
-                    (SELECT count(*) FROM execution.https_loop_steps), \
-                    (SELECT count(*) FROM execution.live_effect_sessions), \
-                    (SELECT count(*) FROM cognition.reasoning_decisions), \
-                    (SELECT count(*) FROM trajectory.reasoning_history)",
-            &[],
-        )
-        .unwrap();
-    std::array::from_fn(|i| row.get(i))
-}
-
-/// Body digest of every procedure in the project schemas, keyed by signature.
-pub(crate) fn proc_digests(a: &mut Client) -> std::collections::BTreeMap<String, String> {
-    let sql = "SELECT n.nspname || '.' || p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')', \
-               encode(sha256(convert_to(replace(p.prosrc, E'\\r\\n', E'\\n'), 'UTF8')), 'hex') \
-               FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-               WHERE n.nspname IN ('mission','trajectory','execution','cognition','terrain')";
-    let rows = a.query(sql, &[]).unwrap();
-    rows.into_iter().map(|r| (r.get(0), r.get(1))).collect()
 }
 
 /// Every old decision's stored calls verify, and its rebuilt repair intent still binds in SQL.

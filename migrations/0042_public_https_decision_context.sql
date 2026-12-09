@@ -1,6 +1,7 @@
 -- DW-FIX-M1-PUBLIC-HTTPS-DECISION-CONTEXT-R1: truthful public HTTPS decision context over 0041.
--- Adds one read-only Broker accounting port and overrides exactly one function,
--- execution.assert_autonomous_pack, for newly released public HTTPS packs.
+-- Adds one read-only Broker accounting port and overrides two functions for newly released
+-- public HTTPS packs: execution.assert_successor_pack (corrected public question only) and
+-- execution.assert_autonomous_pack (corrected public branch).
 -- No table, role membership, reservation or other mutation is introduced.
 BEGIN;
 
@@ -70,7 +71,131 @@ END $$;
 REVOKE ALL ON FUNCTION execution.public_https_effect_snapshot(uuid, uuid, uuid, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION execution.public_https_effect_snapshot(uuid, uuid, uuid, uuid) TO dw_m1_broker;
 
--- 2. execution.assert_autonomous_pack(uuid, uuid, uuid, jsonb, jsonb) from actual 0040 + corrected public branch.
+-- 2. execution.assert_successor_pack(jsonb, jsonb, jsonb) from actual 0040. Only the question check changes: a pack that
+--    carries remaining_capacity.effects (the corrected public revision) expects the corrected public question; every
+--    other pack, including all historical artifacts, keeps the exact legacy question. A present but malformed or
+--    unknown envelope therefore never downgrades to the legacy question.
+CREATE OR REPLACE FUNCTION execution.assert_successor_pack(p jsonb, reg jsonb, request jsonb) RETURNS void
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    ref jsonb; candidate jsonb; original jsonb; expected jsonb; ordinal integer;
+    https_loop boolean := request->>'version' = 'm1_https_loop_v1';
+    is_live boolean := request->>'version' = 'm1_autonomous_run_request_v4'
+        OR (request->>'version' = 'm1_https_loop_v1' AND request->>'execution_mode' = 'live');
+    exp_purpose text := CASE
+        WHEN request->>'run_profile' IN ('autonomous-dns-genai-live-v1', 'autonomous-https-genai-live-v1') THEN 'LIVE'
+        WHEN request->>'run_profile' = 'autonomous-https-genai-lab-v1' THEN 'HTTPS_LOOP_LAB'
+        ELSE 'LAB' END;
+    exp_https_source text := CASE WHEN request->>'execution_mode' = 'live' THEN 'issued_https_acquisition' ELSE 'fixture_https_acquisition' END;
+    keys text[] := ARRAY['version','engagement_id','campaign_id','decision_id','permission_id','mission_revision','goal_ref',
+        'exercise_mode','scope','question','evaluated_at','owner_views','references','candidates','omissions','pending_unknown',
+        'manifests','remaining_capacity','execution_mode','run_profile','inference_profile','predecessor']
+        || CASE WHEN is_live THEN ARRAY['live_binding','qualification_purpose'] ELSE '{}'::text[] END;
+    cand_keys text[] := CASE WHEN https_loop
+        THEN ARRAY['reference','priority','status','terrain_references','endpoint_references','https_references']
+        ELSE ARRAY['reference','priority','status','terrain_references'] END;
+BEGIN
+    IF NOT is_live AND (p ?| ARRAY['live_binding', 'qualification_purpose']) THEN
+        RAISE EXCEPTION 'run_pack_source_refused';
+    END IF;
+    IF is_live AND (
+        p->'live_binding' IS DISTINCT FROM reg#>'{fields,m1_inference_permission,live_binding}'
+        OR p->>'qualification_purpose' IS DISTINCT FROM exp_purpose
+    ) THEN
+        RAISE EXCEPTION 'run_pack_source_refused';
+    END IF;
+    IF jsonb_typeof(p) IS DISTINCT FROM 'object' OR NOT p ?& keys OR p - keys <> '{}'
+       OR p->'permission_id' IS DISTINCT FROM reg#>'{fields,m1_inference_permission,permission_id}'
+       OR p->>'mission_revision' IS DISTINCT FROM '1' OR jsonb_typeof(p->'mission_revision') IS DISTINCT FROM 'number'
+       OR p->'goal_ref' IS DISTINCT FROM reg#>'{fields,goal_ref}'
+       OR p->'exercise_mode' IS DISTINCT FROM reg#>'{fields,exercise_mode}'
+       OR p->'scope' IS DISTINCT FROM jsonb_build_object('owner', 'mission', 'publication_ref', reg->'event_id')
+       OR (https_loop AND p->>'question' IS DISTINCT FROM CASE WHEN p->'remaining_capacity' ? 'effects'
+           THEN 'Select a qualified single-endpoint https-head-v1 candidate (endpoint_N), or retain/defer/stop/capability_gap. DNS acquisition/refresh is unavailable. Use issued IDs only; HEAD establishes neither access nor objective completion.'
+           ELSE 'Select next authorized candidate for dns_udp or single-endpoint https-head-v1 (endpoint_N), or retain/defer/stop/capability_gap. Use issued IDs only; HEAD tests one endpoint and never proves whole-host reachability or objective completion.' END)
+       OR (NOT https_loop AND p->>'question' IS DISTINCT FROM 'Which already-authorized, mission-relevant HTTPS candidate is the best next subject for access-validation planning within the permitted contact envelope, and which routing or response premise still needs observation, a different candidate, or deferral?'
+           AND (request->>'version' IS DISTINCT FROM 'm1_autonomous_run_request_v4'
+               OR p->>'version' IS DISTINCT FROM 'm1_context_pack_autonomous_v4'
+               OR p->>'question' IS DISTINCT FROM 'Which mission-relevant routing uncertainty warrants a bounded DNS observation, or is retain, defer or stop better? An admitted_operator_seed reference identifies a hostname seed held by the Broker; select that asset reference with dns_udp without inventing or disclosing the name. A seed is a premise, not observed DNS and not an execution grant; the Broker rechecks current input binding, scope and permission. Only DNS observation is executable in this run; HTTPS contact is unavailable. Read Terrain availability and omissions together: shown_claims=0 means no eligible claims are displayed, not never queried or not loaded. A view_request records owner_view_requested and ends this run without fetching a view, executing DNS or another decision; it does not refresh an already loaded empty view. With committed predecessor feedback, explain whether evidence supports or revises the hypothesis; further effects remain proposals. DNS is optional.'))
+       OR jsonb_typeof(p->'evaluated_at') IS DISTINCT FROM 'number' OR coalesce(p->>'evaluated_at', '') !~ '^[1-9][0-9]*$'
+       OR jsonb_typeof(p->'references') IS DISTINCT FROM 'array' OR jsonb_typeof(p->'candidates') IS DISTINCT FROM 'array'
+       OR jsonb_typeof(p->'owner_views') IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'run_pack_source_refused';
+    END IF;
+    IF jsonb_array_length(p->'candidates') NOT BETWEEN 1 AND 8 OR jsonb_array_length(p->'owner_views') <> 6
+       OR (SELECT count(DISTINCT v->>'owner') FROM jsonb_array_elements(p->'owner_views') v) <> 6
+       OR EXISTS (SELECT 1 FROM jsonb_array_elements(p->'owner_views') v WHERE coalesce(v->>'owner', '') NOT IN
+           ('mission', 'cyber_terrain', 'foothold_graph', 'attack_path_view', 'objective_state', 'campaign_trajectory'))
+       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p->'owner_views') v WHERE v = jsonb_build_object('owner', 'mission',
+           'availability', 'available', 'revision', 1, 'frontier', reg->'event_id', 'evaluated_at', p->'evaluated_at'))
+       OR (SELECT count(*) FROM jsonb_array_elements(p->'references') v WHERE v->>'owner' = 'mission') <> 1
+       OR (SELECT count(*) FROM jsonb_array_elements(p->'references') v WHERE v->>'owner' = 'operator') <> jsonb_array_length(p->'candidates') THEN
+        RAISE EXCEPTION 'run_pack_source_refused';
+    END IF;
+    FOR ref IN SELECT value FROM jsonb_array_elements(p->'references') LOOP
+        CASE ref->>'owner'
+            WHEN 'mission' THEN
+                expected := jsonb_build_object('id', 'mission', 'owner', 'mission', 'entity', reg->'campaign_id', 'revision', 1,
+                    'lineage', jsonb_build_array(reg->'event_id', reg->'operation_id'), 'perceived_at', reg->'occurred_at',
+                    'time_uncertainty', 'unspecified_by_owner', 'status', 'owner_published', 'tier', NULL,
+                    'freshness', 'as_of_snapshot', 'completeness', 'scope_reference');
+                IF ref IS DISTINCT FROM expected THEN RAISE EXCEPTION 'run_pack_source_refused'; END IF;
+            WHEN 'operator' THEN
+                SELECT value INTO original FROM jsonb_array_elements(request#>'{context,candidates}') WHERE value->'asset_ref' = ref->'entity';
+                IF original IS NULL OR NOT (reg#>'{fields,included_assets}') @> jsonb_build_array(ref->'entity')
+                   OR (reg#>'{fields,excluded_assets}') @> jsonb_build_array(ref->'entity') THEN
+                    RAISE EXCEPTION 'run_pack_source_refused';
+                END IF;
+                expected := jsonb_build_object('id', ref->'id', 'owner', 'operator', 'entity', original->'asset_ref', 'revision', NULL, 'lineage', '[]'::jsonb,
+                    'source', 'admitted_operator_seed', 'perceived_at', NULL, 'time_uncertainty', 'unknown', 'status', 'premise',
+                    'tier', NULL, 'freshness', 'unknown', 'completeness', 'declared_only');
+                IF ref IS DISTINCT FROM expected THEN RAISE EXCEPTION 'run_pack_source_refused'; END IF;
+            WHEN 'cyber_terrain' THEN
+                IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p->'references') a WHERE a->>'owner' = 'operator' AND a->'entity' = ref->'asset_ref') THEN
+                    RAISE EXCEPTION 'run_pack_source_refused';
+                END IF;
+                IF https_loop AND coalesce(ref->>'id', '') ~ '^endpoint_[0-9]+$' THEN
+                    IF NOT ref ?& ARRAY['id','owner','source','entity','asset_ref','parent_revision','port','method','approved_path','valid_until','ttl_seconds','freshness','status']
+                       OR ref - ARRAY['id','owner','source','entity','asset_ref','parent_revision','port','method','approved_path','valid_until','ttl_seconds','freshness','status'] <> '{}'
+                       OR ref->>'source' IS DISTINCT FROM 'issued_endpoint_binding'
+                       OR ref->'port' IS DISTINCT FROM '443'::jsonb OR ref->>'method' IS DISTINCT FROM 'HEAD' THEN
+                        RAISE EXCEPTION 'run_pack_source_refused';
+                    END IF;
+                ELSIF https_loop AND coalesce(ref->>'id', '') ~ '^https_[0-9]+$' THEN
+                    IF NOT ref ?& ARRAY['id','owner','source','entity','asset_ref','revision','parent_revision','endpoint_ref','outcome','status_code','redirect','endpoint_reachable','whole_host_proven','objective_completed','perceived_at','evaluated_at','limitations','status']
+                       OR ref - ARRAY['id','owner','source','entity','asset_ref','revision','parent_revision','endpoint_ref','outcome','status_code','redirect','endpoint_reachable','whole_host_proven','objective_completed','perceived_at','evaluated_at','limitations','status'] <> '{}'
+                       OR ref->>'source' IS DISTINCT FROM exp_https_source
+                       OR ref->'whole_host_proven' IS DISTINCT FROM 'false'::jsonb
+                       OR ref->'objective_completed' IS DISTINCT FROM 'false'::jsonb THEN
+                        RAISE EXCEPTION 'run_pack_source_refused';
+                    END IF;
+                ELSIF ref - ARRAY['id','owner','source','entity','asset_ref','vantage_ref','revision','lineage','perceived_at','time_uncertainty',
+                    'evaluated_at','temporal_frontier','valid_until','ttl_seconds','status','tier','freshness','completeness','limitations','corroborated','conflicted','integrity_hold'] <> '{}' THEN
+                    RAISE EXCEPTION 'run_pack_source_refused';
+                END IF;
+            WHEN 'campaign_trajectory' THEN
+                IF p#>>'{predecessor,availability}' IS DISTINCT FROM 'committed' OR ref->>'id' IS DISTINCT FROM 'previous_decision'
+                   OR ref - ARRAY['id','owner','source','entity','event','recorded_at','status'] <> '{}' THEN
+                    RAISE EXCEPTION 'run_pack_source_refused';
+                END IF;
+            ELSE
+                RAISE EXCEPTION 'run_pack_source_refused';
+        END CASE;
+    END LOOP;
+    FOR candidate, ordinal IN SELECT value, n::integer FROM jsonb_array_elements(p->'candidates') WITH ORDINALITY a(value, n) LOOP
+        SELECT value INTO ref FROM jsonb_array_elements(p->'references') WHERE value->>'owner' = 'operator' AND value->'id' = candidate->'reference';
+        SELECT value INTO original FROM jsonb_array_elements(request#>'{context,candidates}') WHERE value->'asset_ref' = ref->'entity';
+        IF ref IS NULL OR original IS NULL OR candidate->>'reference' IS DISTINCT FROM 'asset_' || (ordinal - 1)::text
+           OR candidate->>'status' IS DISTINCT FROM 'operator_premise' OR candidate->'priority' IS DISTINCT FROM original->'priority'
+           OR candidate - cand_keys <> '{}' THEN
+            RAISE EXCEPTION 'run_pack_source_refused';
+        END IF;
+    END LOOP;
+END $$;
+
+REVOKE ALL ON FUNCTION execution.assert_successor_pack(jsonb, jsonb, jsonb) FROM PUBLIC;
+
+-- 3. execution.assert_autonomous_pack(uuid, uuid, uuid, jsonb, jsonb) from actual 0040 + corrected public branch.
 CREATE OR REPLACE FUNCTION execution.assert_autonomous_pack(e uuid, c uuid, d uuid, p jsonb, cfg jsonb) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_variable
@@ -84,6 +209,13 @@ BEGIN
     IF x.run_id IS NULL THEN RAISE EXCEPTION 'run_pack_binding_refused'; END IF;
     registration := execution.run_current(x.run_id);
     permission := registration#>'{fields,m1_inference_permission}';
+    -- A new public release must carry the known envelope revision. Refusing here keeps the stripped or
+    -- unknown-envelope contract and prevents a downgrade to the legacy send contract and question.
+    IF x.request->>'version' = 'm1_https_loop_v1' AND x.request->>'run_profile' = 'autonomous-https-genai-live-v1'
+       AND (jsonb_typeof(p#>'{remaining_capacity,effects}') IS DISTINCT FROM 'object'
+            OR p#>'{remaining_capacity,effects,version}' IS DISTINCT FROM to_jsonb('m1_public_https_effect_snapshot_v1'::text)) THEN
+        RAISE EXCEPTION 'run_pack_binding_refused';
+    END IF;
     IF x.request->>'version' IN ('m1_autonomous_run_request_v2', 'm1_autonomous_run_request_v3', 'm1_autonomous_run_request_v4', 'm1_https_loop_v1') THEN
         PERFORM execution.assert_successor_pack(p, registration, x.request);
         IF (p->>'evaluated_at')::bigint > floor(extract(epoch FROM clock_timestamp()))::bigint

@@ -645,10 +645,14 @@ jobs:
           HEAD_PX="dw_hq${RID}m"
           HUPG_DB="dw_native_hq${RID}u"
           HUPG_PX="dw_hq${RID}u"
-          for id in "$MAIN_DB" "$UPG_DB" "$HEAD_DB" "$HUPG_DB"; do
+          DCF_DB="dw_native_dc${RID}f"
+          DCF_PX="dw_dc${RID}f"
+          DCP_DB="dw_native_dc${RID}p"
+          DCP_PX="dw_dc${RID}p"
+          for id in "$MAIN_DB" "$UPG_DB" "$HEAD_DB" "$HUPG_DB" "$DCF_DB" "$DCP_DB"; do
             [[ "$id" =~ ^dw_native_[a-z0-9_]+$ && ${#id} -le 63 ]] || { echo "db identifier out of bounds: $id"; exit 1; }
           done
-          for pfx in "$MAIN_PX" "$UPG_PX" "$HEAD_PX" "$HUPG_PX"; do
+          for pfx in "$MAIN_PX" "$UPG_PX" "$HEAD_PX" "$HUPG_PX" "$DCF_PX" "$DCP_PX"; do
             full="${pfx}_000000000000_terrainsetonly"
             [[ "$pfx" =~ ^dw_[a-z0-9_]+$ && ${#full} -le 63 ]] || { echo "prefix identifier out of bounds: $pfx"; exit 1; }
           done
@@ -656,10 +660,12 @@ jobs:
           UPG_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/upgrade"
           HEAD_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/head-main"
           HUPG_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/head-upgrade"
-          mkdir -p "$MAIN_RPT" "$UPG_RPT" "$HEAD_RPT" "$HUPG_RPT"
+          DCF_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/decision-context-fresh"
+          DCP_RPT="$RUNNER_TEMP/dw-evidence/https-public-admission/decision-context-populated"
+          mkdir -p "$MAIN_RPT" "$UPG_RPT" "$HEAD_RPT" "$HUPG_RPT" "$DCF_RPT" "$DCP_RPT"
           {
             jq -nc --arg exe "$PUB_EXE" '{"label":"fresh-0039-to-0040","args":[$exe,"upgrade::fresh_0039_to_0040_preserves_empty_state","--exact","--ignored","--test-threads=1"]}'
-            jq -nc --arg exe "$PUB_EXE" '{"label":"main-matrix","args":[$exe,"--ignored","--test-threads=1","--skip","upgrade::fresh_0039_to_0040_preserves_empty_state","--skip","upgrade::populated_0039_to_0040_preserves_fixture_history","--skip","public_head::","--skip","public_head_upgrade::"]}'
+            jq -nc --arg exe "$PUB_EXE" '{"label":"main-matrix","args":[$exe,"--ignored","--test-threads=1","--skip","upgrade::fresh_0039_to_0040_preserves_empty_state","--skip","upgrade::populated_0039_to_0040_preserves_fixture_history","--skip","public_head::","--skip","public_head_upgrade::","--skip","decision_context_upgrade::"]}'
             printf '{"exit":true}\n'
           } | DW_TEST_RUN_BINARY="$DW_BIN" \
           python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
@@ -688,14 +694,32 @@ jobs:
           python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
             --schema-revision 0038 --database-name "$HUPG_DB" --role-prefix "$HUPG_PX" \
             --report "$HUPG_RPT" --session
+          # The decision-context upgrade tests start from a pre-0042 database, so each runs
+          # alone on its own fresh database; the main matrix above skips this namespace.
+          {
+            jq -nc --arg exe "$PUB_EXE" '{"label":"fresh-0041-to-0042","args":[$exe,"decision_context_upgrade::fresh_0041_to_0042_preserves_empty_state","--exact","--ignored","--test-threads=1"]}'
+            printf '{"exit":true}\n'
+          } | DW_TEST_RUN_BINARY="$DW_BIN" \
+          python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
+            --schema-revision 0038 --database-name "$DCF_DB" --role-prefix "$DCF_PX" \
+            --report "$DCF_RPT" --session
+          {
+            jq -nc --arg exe "$PUB_EXE" '{"label":"populated-0041-to-0042","args":[$exe,"decision_context_upgrade::populated_0041_to_0042_preserves_history","--exact","--ignored","--test-threads=1"]}'
+            printf '{"exit":true}\n'
+          } | DW_TEST_RUN_BINARY="$DW_BIN" \
+          python3 tests/support/m1_native_bootstrap.py --container dwpg --ci \
+            --schema-revision 0038 --database-name "$DCP_DB" --role-prefix "$DCP_PX" \
+            --report "$DCP_RPT" --session
           for spec in \
             "$MAIN_RPT/fresh-0039-to-0040:1" \
-            "$MAIN_RPT/main-matrix:4" \
+            "$MAIN_RPT/main-matrix:11" \
             "$UPG_RPT/populated-0039-to-0040:1" \
             "$HEAD_RPT/fresh-0040-to-0041:1" \
             "$HEAD_RPT/public-head-matrix:2" \
             "$HEAD_RPT/public-head-live-unit:1" \
-            "$HUPG_RPT/populated-0040-to-0041:1"; do
+            "$HUPG_RPT/populated-0040-to-0041:1" \
+            "$DCF_RPT/fresh-0041-to-0042:1" \
+            "$DCP_RPT/populated-0041-to-0042:1"; do
             base="${spec%:*}"
             want="${spec#*:}"
             res="${base}.result.json"

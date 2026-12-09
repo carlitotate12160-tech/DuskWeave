@@ -19,6 +19,10 @@ use uuid::Uuid;
 
 pub const HTTPS_LOOP_QUESTION: &str = "Select next authorized candidate for dns_udp or single-endpoint https-head-v1 (endpoint_N), or retain/defer/stop/capability_gap. Use issued IDs only; HEAD tests one endpoint and never proves whole-host reachability or objective completion.";
 
+/// Question of the corrected public revision (the pack carries `remaining_capacity.effects`):
+/// DNS acquisition and refresh are not offered, and a HEAD outcome claims no access.
+pub const PUBLIC_HTTPS_LOOP_QUESTION: &str = "Select a qualified single-endpoint https-head-v1 candidate (endpoint_N), or retain/defer/stop/capability_gap. DNS acquisition/refresh is unavailable. Use issued IDs only; HEAD establishes neither access nor objective completion.";
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsEndpointMaterial {
@@ -290,7 +294,11 @@ pub(super) fn apply_https_extensions(
     omitted_cands: usize,
 ) -> Res<()> {
     raw["version"] = json!(VERSION_HTTPS_LOOP);
-    raw["question"] = json!(HTTPS_LOOP_QUESTION);
+    raw["question"] = json!(if ctx.public_effects.is_some() {
+        PUBLIC_HTTPS_LOOP_QUESTION
+    } else {
+        HTTPS_LOOP_QUESTION
+    });
     raw["manifests"] = manifests_for_binding(ctx, a, endpoints);
     if let Some(snapshot) = &ctx.public_effects {
         public::attach_effects(raw, snapshot)?;

@@ -1,21 +1,23 @@
 //! Corrected public HTTPS decision context: producer -> pack/template -> SQL admission -> saved call.
+use crate::decision_context_catalog::{assert_port_acl, ensure_0042};
 use crate::decision_context_fixture::{
-    AdmissionProbe, ENVELOPE_MUTATIONS, SQL_0042, assert_corrected_call, assert_counts,
-    assert_old_calls_bind, assert_port_acl, bind_public_d1_input, ensure_0042, infer_unchecked,
-    intent_cfg, is_at_0042, measure, other_campaign_calls, pack_json, prepare_public, proc_digests,
-    setup_ceiling_run, setup_ceiling_run_ips, snapshot, stored_calls, table_counts,
-    verify_saved_calls,
+    AdmissionProbe, ENVELOPE_MUTATIONS, assert_corrected_call, assert_counts, bind_public_d1_input,
+    infer_unchecked, intent_cfg, measure, pack_json, prepare_public, setup_ceiling_run,
+    setup_ceiling_run_ips, snapshot, verify_saved_calls,
 };
+use crate::native;
 use crate::pub_fixture::{assert_db_raise, broker, db_now_ms, defer_proposal_json};
 use crate::public_head_fixture::{
     PUBLIC_TARGET_IPV4, PublicCampaign, PublicProposalProvider, bind_public_step_input,
-    commit_public_decision, drive_d1_select_head, ensure_0041, setup_public_run,
-    setup_public_run_unleased, start_registered_campaign,
+    commit_public_decision, drive_d1_select_head, setup_public_run, setup_public_run_unleased,
+    start_registered_campaign,
 };
 use crate::public_head_protocol::{deliver_head_and_complete_acq1, run_public_head_step};
-use crate::{https_support, native};
-use duskweave::m1_context::https_loop::PreparedHttpsLoop;
+use duskweave::m1_context::https_loop::{
+    HTTPS_LOOP_QUESTION, PUBLIC_HTTPS_LOOP_QUESTION, PreparedHttpsLoop,
+};
 use duskweave::m1_https::ipc::HttpsOutcome;
+use duskweave::m1_reasoning::inference_intent;
 use duskweave::m1_run::RunPhase;
 use duskweave::mission::OperationId;
 use duskweave::postgres_m1_run::PgRunStore;
@@ -383,7 +385,7 @@ fn native_public_envelope_refusals_and_port_contract() {
     let _guard = native::qualified_existing_db();
     let mut a = native::admin();
     ensure_0042(&mut a);
-    crate::decision_context_fixture::assert_port_acl(&mut a);
+    assert_port_acl(&mut a);
     let (mut camp, mut runs) = setup_public_run(&mut a, 120);
     start_decision(&mut runs, &camp, RunPhase::DecisionOne);
     let d1 = runs.https_step(camp.run_id, 1).unwrap().decision_id;
@@ -393,6 +395,22 @@ fn native_public_envelope_refusals_and_port_contract() {
     let mut probe = AdmissionProbe::new(&mut a);
     let mut check = |p: &Value| probe.check([camp.e, camp.c, d1], p, &cfg);
     check(&pack).expect("unmutated corrected pack is admitted");
+    assert_eq!(pack["question"], PUBLIC_HTTPS_LOOP_QUESTION);
+    assert!(!pack["question"].as_str().unwrap().contains("dns_udp"));
+    let template = |p: &Value| inference_intent::semantic_template(&serde_json::to_vec(p).unwrap());
+    template(&pack).expect("real producer pack builds its semantic template");
+    // Wire-level malformations the reasoning-side decoder must refuse before any template exists.
+    let template_refused = [
+        "unknown_version",
+        "extra_key",
+        "missing_key",
+        "string_number",
+        "negative_number",
+        "fractional_number",
+        "remaining_arithmetic",
+        "evaluated_at",
+        "run_deadline",
+    ];
     for (label, pointer, value) in ENVELOPE_MUTATIONS {
         let mut bad = pack.clone();
         let (parent, key) = pointer.rsplit_once('/').unwrap();
@@ -401,9 +419,16 @@ fn native_public_envelope_refusals_and_port_contract() {
             Some(v) => holder[key] = serde_json::from_str(v).unwrap(),
             None => drop(holder.as_object_mut().unwrap().remove(key)),
         }
+        if template_refused.contains(label) {
+            assert_eq!(template(&bad).map(|_| ()), Err("request_encode"), "{label}");
+        }
         let msg = check(&bad).expect_err(label);
         assert_eq!(msg, "run_pack_binding_refused", "{label}");
     }
+    // The legacy question is bound to a pack without the envelope; with it, only the public question passes.
+    let mut legacy_q = pack.clone();
+    legacy_q["question"] = json!(HTTPS_LOOP_QUESTION);
+    assert_eq!(check(&legacy_q).unwrap_err(), "run_pack_source_refused");
     // An unavailable snapshot refuses preparation instead of substituting defaults.
     assert!(snapshot(&mut broker(), [camp.e, camp.c, d1], Uuid::new_v4()).is_err());
     camp.finish_lease();
@@ -414,85 +439,4 @@ fn native_public_envelope_refusals_and_port_contract() {
         .unwrap()
         .decision_id;
     assert!(prepare_public(&late.req, step, None).is_err());
-}
-
-#[ignore]
-#[test]
-fn fresh_0041_to_0042_preserves_empty_state() {
-    let _guard = native::qualified_existing_db();
-    let mut a = native::admin();
-    ensure_0041(&mut a);
-    assert!(!is_at_0042(&mut a), "fresh upgrade must start before 0042");
-    assert_eq!(table_counts(&mut a), [0; 5]);
-    let before = proc_digests(&mut a);
-    a.batch_execute(SQL_0042).expect("apply exact 0042");
-    assert!(is_at_0042(&mut a));
-    assert_eq!(table_counts(&mut a), [0; 5]);
-    assert_port_acl(&mut a);
-    let after = proc_digests(&mut a);
-    let changed: Vec<_> = after
-        .iter()
-        .filter(|(k, v)| before.get(*k) != Some(*v))
-        .collect();
-    assert_eq!(changed.len(), 2, "unexpected changed procs: {changed:?}");
-    println!("FRESH_0041_TO_0042_WITNESS changed={}", changed.len());
-}
-
-#[ignore]
-#[test]
-fn populated_0041_to_0042_preserves_history() {
-    let _guard = native::qualified_existing_db();
-    let mut a = native::admin();
-    ensure_0041(&mut a);
-    assert!(!is_at_0042(&mut a), "needs a pre-0042 DB");
-    let (_srv, reqs) = https_support::start_server(https_support::principal_witness_proposal);
-    let q = https_support::registered_with(0xf402, |_| {});
-    let uuid = |v: &Value| Uuid::parse_str(v.as_str().unwrap()).unwrap();
-    let m = &q["context"]["mission"];
-    let (run_id, e, c) = (
-        uuid(&q["run_id"]),
-        uuid(&m["engagement_id"]),
-        uuid(&m["campaign_id"]),
-    );
-    let (ok, receipt) = https_support::run_cli(&q);
-    assert!(ok && receipt["status"] == "completed", "{receipt}");
-    assert_eq!(reqs.lock().unwrap().len(), 4);
-    let (counts, calls) = (table_counts(&mut a), stored_calls(&mut a, e, c, None));
-    assert_eq!(calls.len(), 4);
-    let charged = |a: &mut Client| -> Value {
-        let sql = "SELECT execution.inference_capacity_snapshot($1,$2)->'charged'";
-        a.query_one(sql, &[&e, &c]).unwrap().get(0)
-    };
-    let charged_before = charged(&mut a);
-    assert_eq!(assert_old_calls_bind(&mut a, e, c), 4);
-    // Calls another binary stored before this one (for example a pre-0042 public run).
-    let others = other_campaign_calls(&mut a, c);
-
-    a.batch_execute(SQL_0042).expect("apply 0042");
-    assert!(is_at_0042(&mut a));
-    assert_port_acl(&mut a);
-    assert_eq!(table_counts(&mut a), counts);
-    assert_eq!(
-        stored_calls(&mut a, e, c, None),
-        calls,
-        "calls byte-identical"
-    );
-    assert_eq!(assert_old_calls_bind(&mut a, e, c), 4);
-    assert_eq!(
-        other_campaign_calls(&mut a, c),
-        others,
-        "others byte-identical"
-    );
-    assert_eq!(charged(&mut a), charged_before);
-    let id = run_id.to_string();
-    let (ok1, r1) = https_support::cli(&["m1-run-recover", "--run", &id]);
-    let (ok2, r2) = https_support::cli(&["m1-run-recover", "--run", &id]);
-    let (ok3, r3) = https_support::cli(&["m1-run-inspect", "--run", &id]);
-    assert!(ok1 && ok2 && ok3);
-    assert_eq!((&r1, &r2, &r3), (&receipt, &receipt, &receipt));
-    assert_eq!(reqs.lock().unwrap().len(), 4, "no replay on recovery");
-    println!(
-        "POPULATED_0041_TO_0042_WITNESS run_id={id} counts={counts:?} foreign_campaigns={}",
-        others.len()
-    );
 }

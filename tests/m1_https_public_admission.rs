@@ -25,8 +25,12 @@ mod admission;
 mod decision;
 #[path = "m1_https_public_admission/decision_context.rs"]
 mod decision_context;
+#[path = "m1_https_public_admission/decision_context_catalog.rs"]
+mod decision_context_catalog;
 #[path = "m1_https_public_admission/decision_context_fixture.rs"]
 mod decision_context_fixture;
+#[path = "m1_https_public_admission/decision_context_upgrade.rs"]
+mod decision_context_upgrade;
 #[path = "m1_https_public_admission/fixture.rs"]
 mod pub_fixture;
 #[path = "m1_https_public_admission/public_head.rs"]

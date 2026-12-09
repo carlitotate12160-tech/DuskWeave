@@ -323,28 +323,32 @@ pub(crate) fn is_at_0039(a: &mut Client) -> bool {
     sha == expected_fn_sha256(SQL_0039, "execution.run_start")
 }
 
-/// Historical 0040 callers must see the exact 0040 pack assertion even after a 0042 overlay.
-fn restore_0040_pack_assertion(a: &mut Client) {
-    let name = "execution.assert_autonomous_pack";
-    if catalog_row(a, name).get::<_, String>(6) == expected_fn_sha256(SQL_0040, name) {
-        return;
-    }
+/// Historical 0040 callers must see both exact 0040 pack assertions even after a 0042 overlay.
+fn restore_0040_pack_assertions(a: &mut Client) {
     let sql = SQL_0040.replace("\r\n", "\n");
-    let start = sql
-        .find(&format!("CREATE OR REPLACE FUNCTION {name}("))
-        .expect("0040 pack assertion");
-    let end = sql[start..].find("$$;").expect("$$;") + start + 3;
-    a.batch_execute(&sql[start..end])
-        .expect("restore exact 0040 pack assertion");
-    assert_eq!(
-        catalog_row(a, name).get::<_, String>(6),
-        expected_fn_sha256(SQL_0040, name)
-    );
+    for name in [
+        "execution.assert_successor_pack",
+        "execution.assert_autonomous_pack",
+    ] {
+        if catalog_row(a, name).get::<_, String>(6) == expected_fn_sha256(SQL_0040, name) {
+            continue;
+        }
+        let start = sql
+            .find(&format!("CREATE OR REPLACE FUNCTION {name}("))
+            .expect("0040 pack assertion");
+        let end = sql[start..].find("$$;").expect("$$;") + start + 3;
+        a.batch_execute(&sql[start..end])
+            .expect("restore exact 0040 pack assertion");
+        assert_eq!(
+            catalog_row(a, name).get::<_, String>(6),
+            expected_fn_sha256(SQL_0040, name)
+        );
+    }
 }
 
 pub(crate) fn ensure_0039_then_0040(a: &mut Client) -> (bool, bool) {
     if is_at_0040(a) {
-        restore_0040_pack_assertion(a);
+        restore_0040_pack_assertions(a);
         return (false, false);
     }
     let applied_0039 = if is_at_0039(a) {
