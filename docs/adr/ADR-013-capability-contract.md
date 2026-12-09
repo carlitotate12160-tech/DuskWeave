@@ -238,8 +238,10 @@ requires a declared profile change under the owning accepted boundaries. Product
 changes require the applicable product/architecture decision.
 Generated implementations extend internal computation within this lane without widening
 the externally visible vocabulary. The bounded candidate manifest, lifecycle, qualification
-and catalog responsibilities above are not the deferred ADR-014 registry model, which
-remains reserved.
+and catalog responsibilities above are not the
+[ADR-014 mature-tool-adapter model](ADR-014-mature-tool-adapter.md), which is now written
+and accepted: it governs shell, post-exploitation, exploit and proxy profiles via adapters
+to already-mature external tools, not this ADR's fixed CT/DNS/HTTPS vocabulary.
 
 ## 6. Invariant compliance matrix
 
