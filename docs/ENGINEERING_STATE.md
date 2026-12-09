@@ -105,19 +105,17 @@ document or owner direction is proposed, not accepted.
 
 ## 6. Current slices and next action
 
-**Active direction (owner, 2026-12-07):** implement the short dev-host delivery
-lane for all MVP capability increments under
+**Active direction (owner, 2026-12-07):** the short dev-host delivery lane under
 [roadmap section 1.7](MVP_AND_DEFERRED_SCOPE.md#17-mvp-devlive-delivery-direction-owner-direction-2026-12-07)
-and [ADR-015 section 8](adr/ADR-015-execution-boundary.md#8-mvp-dev-host-delivery-and-formal-promotion-owner-direction-2026-12-07).
-The unimplemented `DW-M1-PUBLIC-HTTPS-RUNTIME-RELEASE-R2` and
-`DW-M1-PUBLIC-HTTPS-R2-CLOSURE-R1` assignments are superseded as next work;
-do not restart their fixed-slot rollover, repinning or artifact-only handoffs.
-This repository candidate (`DW-M1-DEV-HOST-DEPLOY-R1`) implements
-`dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
-and read-only `--inspect --operation-id UUID` plus the embedded
-`dw-boundary-launcher` native boundary verifier (`dev_host_native`); host
-activation on `pica-arm-01` and live SQL/Docker qualification are not claimed
-until executed on coordinated host/CI infrastructure.
+and [ADR-015 section 8](adr/ADR-015-execution-boundary.md#8-mvp-dev-host-delivery-and-formal-promotion-owner-direction-2026-12-07)
+supersedes the fixed-slot `DW-M1-PUBLIC-HTTPS-RUNTIME-RELEASE-R2` and
+`DW-M1-PUBLIC-HTTPS-R2-CLOSURE-R1` handoffs; do not restart their rollover,
+repinning or artifact-only steps. `dw-qualify dev-deploy` and the embedded
+`dw-boundary-launcher` native verifier (`dev_host_native`) are merged
+([PR #184](https://github.com/carlitotate12160-tech/DuskWeave/pull/184), with
+#185 and #186); they are not a pending delivery. Host activation, live
+SQL/Docker qualification and any target contact remain unclaimed until
+separately authorized and executed on coordinated infrastructure.
 
 **Latest merged delivery:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
 [PR #183](https://github.com/carlitotate12160-tech/DuskWeave/pull/183), candidate
@@ -196,26 +194,26 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Next product action:** Review and merge `DW-M1-DEV-HOST-DEPLOY-R1`, run
-`dw-qualify dev-deploy --input /etc/duskweave/m1/dev-host-deploy/request.json`
-with release-profile ARM64 artifacts on coordinated `pica-arm-01` to establish
-a current `READY_DEV_HOST` binding reusing `dw_native_public_https_deploy_r1_20261202`
-and `/etc/duskweave/m1/public-https-deployment-r1`, then invoke
-`duskweave m1-run` directly for the separately authorized bounded apex+www
-HEAD-first functional episode (using current DB file selectors and protected
-`DEEPSEEK_API_KEY_FILE`; no extra package/prepare/reconcile/bridge packet is
-required between deploy and run). Retain the R1 native `BLOCKED_NATIVE` observation: debug binaries exceeded the
-1000 ms `HostQualify` read window on pica-arm-01; this is not the HTTPS attempt
-deadline or current-candidate native evidence. Retained preparation
-`06696693-5b7b-4af4-8d22-5e38e8098bee` expires at
-`2026-12-07T13:05:36.487Z`; it grants no authority after expiry.
-The intended bounded apex+www HEAD-first episode still needs fresh
-owner-admitted DNS, actual Pro-v2, consent/disclosure, a concrete window and
-shared domain budgets. Client-pilot/release promotion remains a distinct
-outcome. Same-run public DNS acquisition/refresh remains deferred; AUD-005
-remains after pilot review and before another capability. Historical evidence
-gaps and M1 seal remain open/unclaimed; no activation or target contact is
-authorized by this tracking update.
+**Next product action:** finish `DW-FIX-M1-PUBLIC-HTTPS-DECISION-CONTEXT-R1`
+(corrected public HTTPS decision context, migration `0042`; candidate, review
+and CI state belong to GitHub). AUD-005 then remains the maintenance step before
+another capability; this section keeps no second pilot sequence, and the next
+capability is selected from evidence after that.
+
+**Offline candidate boundary:** migration `0042` is a draft overlay applied to no
+deployed database. This candidate is `NOT_READY_DEV_HOST`: schema `0041` lacks
+the required effect-snapshot function, and schema `0042` differs from the
+dev-host verifier's embedded `0041` assertion corpus (the autonomous and the
+successor pack assertions). Compatible schema/verifier integration is a
+remaining dependency of a later assigned delivery; it is not a reason to bypass
+the dev-host probe, and this change performs no release promotion, no `0042`
+application on any host and no M1 seal. Earlier bounded observations (including
+the retained `BLOCKED_NATIVE` debug-binary timing observation and the expired
+retained preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`) are historical
+provenance: expired consent or windows grant no authority, and any later
+episode needs fresh owner admission, a concrete window and consent. Same-run
+public DNS acquisition/refresh remains deferred, and historical evidence gaps
+remain open/unclaimed.
 
 ## 7. Unresolved constraints
 

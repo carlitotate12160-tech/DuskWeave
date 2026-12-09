@@ -1,5 +1,6 @@
 //! Successor HTTPS-loop ContextPack composition and opaque `endpoint_N` projection.
 mod packing;
+mod public;
 use super::terrain_projection::{
     append_https_dns_references, attach_candidate_refs, endpoint_ref_json, https_ref_json,
 };
@@ -12,10 +13,24 @@ use crate::m1_https::{
 };
 use crate::m1_https_terrain::TerrainHttpsClaimView;
 use crate::m1_terrain_view::TerrainClaimSummary;
+pub use public::PublicEffectSnapshot;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub const HTTPS_LOOP_QUESTION: &str = "Select next authorized candidate for dns_udp or single-endpoint https-head-v1 (endpoint_N), or retain/defer/stop/capability_gap. Use issued IDs only; HEAD tests one endpoint and never proves whole-host reachability or objective completion.";
+
+/// Question of the corrected public revision (the pack carries `remaining_capacity.effects`):
+/// DNS acquisition and refresh are not offered, and a HEAD outcome claims no access.
+pub const PUBLIC_HTTPS_LOOP_QUESTION: &str = "Select a qualified single-endpoint https-head-v1 candidate (endpoint_N), or retain/defer/stop/capability_gap. DNS acquisition/refresh is unavailable. Use issued IDs only; HEAD establishes neither access nor objective completion.";
+
+/// The envelope-bearing (corrected public) revision selects the public question.
+const fn question(public: bool) -> &'static str {
+    if public {
+        PUBLIC_HTTPS_LOOP_QUESTION
+    } else {
+        HTTPS_LOOP_QUESTION
+    }
+}
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,14 +55,18 @@ pub struct HttpsContextBasis {
     pub request_id: Uuid,
     pub dns_material: Vec<DnsEndpointMaterial>,
     pub https_claims: Vec<TerrainHttpsClaimView>,
+    /// Present exactly for public runs: read in the same snapshot as the rest of the basis.
+    pub public_effects: Option<PublicEffectSnapshot>,
 }
 
 pub trait HttpsContextReader {
+    /// `public` asks the reader to include the Broker's public effect snapshot.
     fn read_https_loop(
         &mut self,
         q: &ContextRequest,
         op: OperationId,
         run_id: Uuid,
+        public: bool,
     ) -> Res<HttpsContextBasis>;
 }
 
@@ -84,8 +103,9 @@ pub fn prepare(
     a: &AutonomousContext,
 ) -> Res<PreparedHttpsLoop> {
     check_loop_request(q, op, run_id, a)?;
-    let ctx = reader.read_https_loop(q, op, run_id)?;
+    let ctx = reader.read_https_loop(q, op, run_id, public::is_public(a))?;
     check_autonomous_basis(&ctx.basis, a)?;
+    public::check_basis(&ctx, a)?;
     let disclosure = check_basis(&ctx.basis, q)?;
     let terrain = resolve_terrain(&ctx.basis, &disclosure, q)?;
     packing::fit_https_pack(&ctx, &disclosure, q, op, &terrain, a)
@@ -283,8 +303,11 @@ pub(super) fn apply_https_extensions(
     omitted_cands: usize,
 ) -> Res<()> {
     raw["version"] = json!(VERSION_HTTPS_LOOP);
-    raw["question"] = json!(HTTPS_LOOP_QUESTION);
-    raw["manifests"] = manifests_for_binding(a, endpoints);
+    raw["question"] = json!(question(ctx.public_effects.is_some()));
+    raw["manifests"] = manifests_for_binding(ctx, a, endpoints);
+    if let Some(snapshot) = &ctx.public_effects {
+        public::attach_effects(raw, snapshot)?;
+    }
     let refs = raw["references"]
         .as_array_mut()
         .ok_or(Fail::Store("context_encode"))?;
@@ -311,7 +334,14 @@ pub(super) fn apply_https_extensions(
     attach_candidate_refs(raw, endpoints, deps, https_claims)
 }
 
-fn manifests_for_binding(a: &AutonomousContext, endpoints: &[EndpointBinding]) -> Value {
+fn manifests_for_binding(
+    ctx: &HttpsContextBasis,
+    a: &AutonomousContext,
+    endpoints: &[EndpointBinding],
+) -> Value {
+    if let Some(snapshot) = &ctx.public_effects {
+        return public::manifests(a, snapshot, endpoints, ctx.basis.evaluated_at);
+    }
     let head_avail = if endpoints.is_empty() {
         "requires_dns_premise"
     } else {

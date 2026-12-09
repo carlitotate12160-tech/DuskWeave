@@ -3,8 +3,6 @@
 
 use crate::native;
 use duskweave::Fail;
-use duskweave::m1_autonomous_context::{AutonomousContext, RunContextBinding};
-use duskweave::m1_context::https_loop;
 use duskweave::m1_https::VERSION_HTTPS_LOOP;
 use duskweave::m1_inference_profile::{
     HTTPS_PUBLIC_RUN_PROFILE, PRO_V2_PROFILE, PRO_V2_TIMING_PROFILE,
@@ -14,10 +12,7 @@ use duskweave::m1_reasoning::inference_intent;
 use duskweave::m1_reasoning::postgres_terrain::TerrainBasis;
 use duskweave::m1_reasoning::proposal::{self, ProposalBasis, RecordingPremises};
 use duskweave::m1_reasoning::request::BoundCall;
-use duskweave::m1_run::RunRequest;
-use duskweave::mission::{CampaignId, EngagementId, OperationId};
-use duskweave::postgres_m1_run::PgRunStore;
-use duskweave::postgres_mission::{PgAllocator, PgContextReader, PgMissionStore};
+use duskweave::postgres_mission::{PgAllocator, PgMissionStore};
 use duskweave::postgres_trajectory::PgTrajectory;
 use postgres::Client;
 use postgres::error::SqlState;
@@ -91,48 +86,8 @@ pub(crate) fn assert_db_check(err: postgres::Error, allowed: &[&str], ctx: &str)
     );
 }
 
-pub(crate) fn bind_public_d1_input(
-    runs: &mut PgRunStore,
-    req: &RunRequest,
-    d1: Uuid,
-) -> (https_loop::PreparedHttpsLoop, String) {
-    let e = req.context.mission.engagement_id.0;
-    let c = req.context.mission.campaign_id.0;
-    let lb = req.live_binding.as_ref().expect("public live_binding");
-    let auto = AutonomousContext {
-        binding: RunContextBinding {
-            engagement_id: EngagementId(e),
-            campaign_id: CampaignId(c),
-            run_profile: HTTPS_PUBLIC_RUN_PROFILE.into(),
-            execution_mode: "live".into(),
-            inference_profile: Some(PRO_V2_PROFILE.into()),
-            release_sha256: lb.release_sha256.clone(),
-            qualification_ref: lb.qualification_ref,
-        },
-        predecessor: None,
-    };
-    let mut reader = PgContextReader::new(broker());
-    let prep = https_loop::prepare(
-        &mut reader,
-        &req.context,
-        OperationId(d1),
-        req.run_id,
-        &auto,
-    )
-    .expect("public https_loop::prepare");
-    let input_hash = sha256_hex(&serde_json::to_vec(&req.context).unwrap());
-    runs.bind_https_input(
-        e,
-        c,
-        d1,
-        req.run_id,
-        &input_hash,
-        &prep.endpoint_map,
-        prep.prepared.utf8().as_bytes(),
-    )
-    .unwrap();
-    (prep, input_hash)
-}
+/// Current-public D1/D2 consumers need 0042; the historical 0040 helpers below never apply it.
+pub(crate) use crate::decision_context_fixture::bind_public_d1_input;
 
 pub(crate) const ALL_ROLES: &[&str] = &[
     "dw_runtime",
@@ -368,8 +323,32 @@ pub(crate) fn is_at_0039(a: &mut Client) -> bool {
     sha == expected_fn_sha256(SQL_0039, "execution.run_start")
 }
 
+/// Historical 0040 callers must see both exact 0040 pack assertions even after a 0042 overlay.
+fn restore_0040_pack_assertions(a: &mut Client) {
+    let sql = SQL_0040.replace("\r\n", "\n");
+    for name in [
+        "execution.assert_successor_pack",
+        "execution.assert_autonomous_pack",
+    ] {
+        if catalog_row(a, name).get::<_, String>(6) == expected_fn_sha256(SQL_0040, name) {
+            continue;
+        }
+        let start = sql
+            .find(&format!("CREATE OR REPLACE FUNCTION {name}("))
+            .expect("0040 pack assertion");
+        let end = sql[start..].find("$$;").expect("$$;") + start + 3;
+        a.batch_execute(&sql[start..end])
+            .expect("restore exact 0040 pack assertion");
+        assert_eq!(
+            catalog_row(a, name).get::<_, String>(6),
+            expected_fn_sha256(SQL_0040, name)
+        );
+    }
+}
+
 pub(crate) fn ensure_0039_then_0040(a: &mut Client) -> (bool, bool) {
     if is_at_0040(a) {
+        restore_0040_pack_assertions(a);
         return (false, false);
     }
     let applied_0039 = if is_at_0039(a) {

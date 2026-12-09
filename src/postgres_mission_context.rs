@@ -1,6 +1,8 @@
 //! Mission-owned publication qualification, composed with Broker's public read port.
 use super::{REGISTRATION_READ, decode_registration, store_err};
-use crate::m1_context::https_loop::{DnsEndpointMaterial, HttpsContextBasis, HttpsContextReader};
+use crate::m1_context::https_loop::{
+    DnsEndpointMaterial, HttpsContextBasis, HttpsContextReader, PublicEffectSnapshot,
+};
 use crate::m1_context::{ContextBasis, ContextReader, TerrainContextState};
 use crate::m1_context_input::ContextRequest;
 use crate::m1_https_terrain::TerrainHttpsClaimView;
@@ -76,6 +78,7 @@ impl HttpsContextReader for PgContextReader {
         q: &ContextRequest,
         op: OperationId,
         run_id: Uuid,
+        public: bool,
     ) -> Res<HttpsContextBasis> {
         let mut tx = self
             .client
@@ -92,7 +95,7 @@ impl HttpsContextReader for PgContextReader {
                 &[&q.mission.engagement_id.0, &q.mission.campaign_id.0, &op.0],
             )
             .map_err(|e| store_err(&e))?;
-        build_https_basis(tx, &row, q, run_id)
+        build_https_basis(tx, &row, q, (op, run_id), public)
     }
 }
 
@@ -100,12 +103,16 @@ fn build_https_basis(
     mut tx: postgres::Transaction<'_>,
     row: &postgres::Row,
     q: &ContextRequest,
-    run_id: Uuid,
+    (op, run_id): (OperationId, Uuid),
+    public: bool,
 ) -> Res<HttpsContextBasis> {
     let mission = qualify_publication(&mut tx, row, q)?;
     let (capacity, evaluated_at) = decode_snapshot(row)?;
     let terrain = read_terrain(&mut tx, &mission, q, evaluated_at)?;
     let (dns_material, https_claims) = read_https_materials(&mut tx, &mission, q, evaluated_at)?;
+    let public_effects = public
+        .then(|| read_public_effects(&mut tx, &mission, op, run_id))
+        .transpose()?;
     tx.commit()
         .map_err(|_| Fail::Unresolved("context_snapshot_unknown"))?;
     Ok(HttpsContextBasis {
@@ -118,7 +125,32 @@ fn build_https_basis(
         request_id: run_id,
         dns_material,
         https_claims,
+        public_effects,
     })
+}
+
+// Broker-owned, read-only accounting port; it neither reserves nor renews anything.
+fn read_public_effects(
+    tx: &mut postgres::Transaction<'_>,
+    mission: &MissionRegistered,
+    op: OperationId,
+    run_id: Uuid,
+) -> Res<PublicEffectSnapshot> {
+    let row = tx
+        .query_one(
+            "SELECT execution.public_https_effect_snapshot($1,$2,$3,$4)",
+            &[
+                &mission.engagement_id.0,
+                &mission.campaign_id.0,
+                &op.0,
+                &run_id,
+            ],
+        )
+        .map_err(|_| Fail::Store("context_capacity_unavailable"))?;
+    let raw: Option<Value> = row
+        .try_get(0)
+        .map_err(|_| Fail::Store("context_capacity_unavailable"))?;
+    PublicEffectSnapshot::from_value(raw.ok_or(Fail::Store("context_capacity_unavailable"))?)
 }
 
 fn read_https_materials(
