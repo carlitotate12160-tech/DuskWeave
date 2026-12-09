@@ -1,5 +1,4 @@
 //! Current-public (0042) overlay, corrected D1 binding, ceiling campaigns and saved-call inspection.
-#![allow(dead_code)]
 
 use crate::native;
 use crate::pub_fixture::{
