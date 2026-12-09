@@ -1,29 +1,40 @@
 //! One preparation's local-control scope and the owned lifecycle of the fixed
 //! custody query of the control root. The query grants no authority.
-use super::super::control_domain::{Fail, Res};
+//! Only Windows starts a query process, so its driver exists only there; other
+//! platforms check custody in-process and share the deadline and cancellation.
+#[cfg(windows)]
+use super::super::control_domain::Fail;
+use super::super::control_domain::Res;
 use super::{CONTROL_BOUND, UNAVAILABLE};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::Instant;
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const QUERY_CEILING: Duration = Duration::from_millis(1500);
+#[cfg(windows)]
 const DISPOSAL_BOUND: Duration = Duration::from_millis(2000);
+#[cfg(windows)]
 const UNRESOLVED: Fail = Fail::Unresolved("run_control_probe_unresolved");
 
 /// Absolute bound, cancellation and query owner shared by one preparation.
-/// Without an owner port the calling thread runs the query itself.
+/// On Windows, without an owner port the calling thread runs the query itself.
 pub(crate) struct PreparationScope {
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     owner: Option<Sender<ProbeRequest>>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 pub(crate) struct ProbeRequest {
     root: PathBuf,
     reply: SyncSender<Res<()>>,
@@ -34,6 +45,7 @@ impl PreparationScope {
         Self {
             deadline,
             cancelled: Arc::default(),
+            #[cfg(windows)]
             owner: None,
         }
     }
@@ -41,16 +53,25 @@ impl PreparationScope {
     pub(crate) fn bounded() -> Self {
         Self::until(Instant::now() + CONTROL_BOUND)
     }
-    /// A scope whose custody queries are started, polled and reaped by the returned owner.
+    /// A scope the returned owner can cancel; on Windows the owner also starts,
+    /// polls and reaps its custody queries.
     #[allow(dead_code)]
     pub(crate) fn parent_owned(deadline: Instant) -> (Self, ProbeOwner) {
+        #[cfg(windows)]
         let (port, requests) = channel();
-        let mut scope = Self::until(deadline);
-        scope.owner = Some(port);
-        let owner = ProbeOwner {
-            requests,
+        let scope = Self {
             deadline,
+            cancelled: Arc::default(),
+            #[cfg(windows)]
+            owner: Some(port),
+        };
+        let owner = ProbeOwner {
             cancelled: Arc::clone(&scope.cancelled),
+            #[cfg(windows)]
+            requests,
+            #[cfg(windows)]
+            deadline,
+            #[cfg(windows)]
             live: None,
         };
         (scope, owner)
@@ -82,12 +103,16 @@ impl PreparationScope {
 /// Parent-side port: at most one live query, never a blocking wait.
 #[allow(dead_code)]
 pub(crate) struct ProbeOwner {
-    requests: Receiver<ProbeRequest>,
-    deadline: Instant,
     cancelled: Arc<AtomicBool>,
+    #[cfg(windows)]
+    requests: Receiver<ProbeRequest>,
+    #[cfg(windows)]
+    deadline: Instant,
+    #[cfg(windows)]
     live: Option<(OwnedProbe, SyncSender<Res<()>>)>,
 }
 
+#[cfg(windows)]
 #[allow(dead_code)]
 impl ProbeOwner {
     /// Advance the live query, or accept the next request while still open.
@@ -132,7 +157,23 @@ impl ProbeOwner {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+/// No query exists here: closing only cancels the shared scope.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+impl ProbeOwner {
+    pub(crate) fn service(&mut self) -> Res<()> {
+        Ok(())
+    }
+    pub(crate) fn settled(&self) -> bool {
+        true
+    }
+    pub(crate) fn close(self) -> Res<()> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 struct OwnedProbe {
     child: Child,
     end: Instant,
@@ -140,6 +181,7 @@ struct OwnedProbe {
     abandoned: bool,
 }
 
+#[cfg(windows)]
 impl OwnedProbe {
     fn start(root: &Path, deadline: Instant) -> Res<Self> {
         if Instant::now() >= deadline {
@@ -202,6 +244,7 @@ impl OwnedProbe {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedProbe {
     fn drop(&mut self) {
         let _ = self.dispose();
@@ -245,14 +288,8 @@ fn custody_command(root: &Path) -> Res<Command> {
     Ok(command)
 }
 
-/// Other platforms check custody in-process and never request a query process.
-#[cfg(not(windows))]
-fn custody_command(_root: &Path) -> Res<Command> {
-    Err(UNAVAILABLE)
-}
-
 /// Per-thread record of query processes, so tests can prove which thread owned them.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) mod witness {
     use std::cell::{Cell, RefCell};
     thread_local! {
