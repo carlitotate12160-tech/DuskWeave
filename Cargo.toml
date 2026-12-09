@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.11.0"
 curl = "=0.4.51"
-process-wrap = { version = "=10.0.1", optional = true, default-features = false, features = ["std", "job-object", "process-group"] }
+process-wrap = { version = "=11.0.0", optional = true, default-features = false, features = ["std", "job-object", "process-group"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process", "net"] }
