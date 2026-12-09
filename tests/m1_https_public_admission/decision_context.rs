@@ -296,6 +296,7 @@ fn native_public_stale_endpoint_is_not_permission() {
     let (prep, hash) = bind_public_d1_input(&mut late_runs, &late.req, ld1);
     let lp = pack_json(&prep);
     assert_eq!(avail(&lp, "https-head-v1"), "stale_premise");
+    measure(prep.prepared.utf8().as_bytes());
     let refs = lp["references"].as_array().unwrap();
     assert_eq!(
         refs.iter().find(|r| r["id"] == "endpoint_0").unwrap()["freshness"],
