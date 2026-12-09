@@ -293,6 +293,20 @@ fn no_heartbeat_starts_once_the_preparation_cutoff_has_passed() {
     done.recv_timeout(Duration::from_secs(5)).unwrap();
 }
 
+/// No query exists outside Windows, yet closing the owner must still cancel the
+/// scope. `check` has one refusal for cancellation and expiry, so the deadline
+/// is shown to be still open when it refuses.
+#[cfg(not(windows))]
+#[test]
+fn closing_the_owner_cancels_the_shared_scope_before_its_deadline() {
+    let deadline = after(20_000);
+    let (scope, owner) = PreparationScope::parent_owned(deadline);
+    assert_eq!(scope.check(), Ok(()), "open before close");
+    assert_eq!(owner.close(), Ok(()));
+    assert_eq!(scope.check(), Err(UNQUALIFIED), "cancelled by close");
+    assert!(Instant::now() < deadline, "refused before the deadline");
+}
+
 /// One bounded disposal wait, even though the probe is dropped afterwards.
 #[cfg(windows)]
 #[test]
