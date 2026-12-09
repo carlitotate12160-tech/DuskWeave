@@ -2,7 +2,8 @@
 
 | Metadata | Value |
 | --- | --- |
-| Status | ACCEPTED — product owner, 2026-10-06; M1 selected lane only |
+| Status | **SUPERSEDED for new capability work — product owner, 2026-12-09, by [ADR-014](ADR-014-mature-tool-adapter.md).** This capture/egress container pattern remains the historical authority basis for the already-merged DNS/HTTPS fixture lane only (ADR-013's `ct-existing-v2`/`dns-routing-v2`/`https-head-v1` profiles and their ADR-016/017 runtime). It is no longer the required or recommended isolation model for shell, post-exploitation, exploit, or proxy capability — see ADR-014 §4-5. Original status below is retained unchanged for historical interpretation. |
+| Status (original) | ACCEPTED — product owner, 2026-10-06; M1 selected lane only |
 | Date | 2026-10-06 |
 | Revision | R1 — scoped architecture accepted by the product owner on 2026-10-06; R2 adds the isolated build/generated-worker lane, published under the owner-approved 2026-10-07 direction with exact-text acceptance recorded separately |
 | Authoring base | `086936d2903b8958c0e5bc69af9891d9710e092f` |
