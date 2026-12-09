@@ -393,13 +393,50 @@ Before any provider contact:
   not receive or need it. Never put it in input JSON, arguments or reports.
 
 Use the same single `m1-run --input` entrypoint. There is no phase-by-phase
-operator input. Keep the same trusted control-root configuration for separate
-stop, withdrawal and manual Terrain-writer commands. Run-stop writes the UUID
-run marker before database lookup; withdrawal and manual premise replacement
-signal the campaign before slow SQL. Markers/EOF only revoke local work: they do
-not commit authenticated SQL authority and cannot resume a run. Direct SQL
-writers still require their common fence; their fallback is permit loss, not an
-assumed shared in-process flag. Inspection/recovery does not emit a new stop.
+operator input. Keep the same trusted control-root configuration across
+`m1-run`, `m1-run-stop`, `withdraw`, and `m1-terrain-record`. Run-stop and
+withdrawal still write monotonic `<run>.run-stop` and `<e>.<c>.campaign-stop`
+markers; retained legacy markers stay effective and are never deleted or
+reassigned. `m1-terrain-record` instead uses a campaign lock and
+generation/pending premise state (`<e>.<c>.premise.lock`,
+`<e>.<c>.premise/state.json`), aborting before SQL if local control fails to
+begin and invalidating prior runs before slow SQL. A new supervised run binds
+its immutable `<run>.premise-binding/binding.json` once at initial `DecisionOne`
+launch, while later phases and children load only. The parent keeps renewing the
+run lease while local preparation waits, and spawns a phase only after the lease
+renews and the original phase deadline still holds.
+Markers/EOF only revoke local work: they do not commit SQL authority and
+cannot resume a run. Direct SQL writers still require their common fence;
+inspection and recovery remain database-only and never clear pending state or
+create bindings.
+
+`m1-terrain-record` reports the local-control acknowledgment separately from the
+SQL `publication` and `history` fields:
+
+| `local_control` | Meaning |
+| --- | --- |
+| absent | Nothing to report. Either an acquired guard published and acknowledged `pending=false`, or local control was not attempted: no control root is configured, the command does not record, or the input was refused before the guard. |
+| `unresolved` | Local state is not resolved or not known. Pending history, a crash, a generic error or a failure before publication leave `pending=true`; after an ambiguous publication failure neither state is proven. |
+| `published_durability_unconfirmed` | The resolved state is visible and a later run can bind it, but its directory acknowledgment failed. The command exits non-zero with `run_control_durability_unconfirmed`. Do not repeat the intake. |
+
+The same acknowledgment failure before SQL refuses the intake with
+`run_control_durability_unconfirmed` and leaves the visible `pending=true`
+state. The acknowledgment is a directory sync on Linux. Windows has no such
+step, so a successful rename is all that is confirmed there; neither platform
+claim covers storage hardware that ignores flushes.
+
+A new premise or run-baseline directory is also synced into the control root
+before any record is written in it. If that fails, the command refuses with
+`run_control_durability_unconfirmed`; the empty directory remains and later use
+of it refuses.
+
+There is no clear or resume procedure for a blocked campaign scope. Preserve its
+control files and historical records, and reconcile outstanding durable
+obligations under their existing no-effect recovery contracts. Retire the
+blocked scope before any separately owner-authorized replacement campaign with
+its own current registration, permission, qualification and premises. A new
+campaign identifier is not permission to evade unresolved effects or budget
+obligations.
 
 The canonical finite successor allocations and independent clocks are in
 [ADR-016's timing table](adr/ADR-016-execution-broker.md#selected-successor-timing-policy-reasoning-bounded-v1),

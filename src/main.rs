@@ -296,3 +296,7 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/m1_control_lifecycle.rs"]
+mod m1_control_lifecycle_tests;

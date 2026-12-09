@@ -1,7 +1,7 @@
 //! Independent child reaper. The deadline thread never waits on SQL or output pipes.
 use duskweave::m1_reasoning::transport_control::ReportedGuard;
 use duskweave::m1_run::{
-    CauseSource, DiagnosticCause, PhaseDiagnostic, RunPhase, RunRecord, safe_child_error,
+    CauseSource, DiagnosticCause, PhaseDiagnostic, RunPhase, safe_child_error,
 };
 use duskweave::{Fail, Res};
 use std::io::Read;
@@ -12,10 +12,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod launch;
-use launch::phase_command;
-pub(super) use launch::selected_phase_deadline;
+pub(super) use launch::{PreparedPhase, prepare_phase, selected_phase_deadline};
 #[cfg(test)]
-use launch::{install_provider_environment, phase_deadline};
+use {
+    duskweave::m1_run::RunRecord,
+    launch::{install_provider_environment, phase_deadline},
+};
 
 pub(super) struct PhaseChild {
     child: Arc<Mutex<Child>>,
@@ -70,48 +72,6 @@ fn observed(state: &Arc<Mutex<Observation>>, cause: DiagnosticCause) {
     }
 }
 impl PhaseChild {
-    pub(super) fn launch(run: &RunRecord, phase: RunPhase, deadline: Instant) -> Res<Self> {
-        let (mut command, control, readiness) = phase_command(run, phase)?;
-        let launched = Instant::now();
-        let prepared_by = Instant::now() + super::m1_run_control::preparation_bound();
-        let mut spawned = command
-            .spawn()
-            .map_err(|_| Fail::Store("run_child_start_unknown"))?;
-        let pipe = readiness.as_ref().and_then(|_| spawned.stdout.take());
-        let mut owned = Self::supervise(spawned, deadline)?;
-        owned.launched = launched;
-        owned.timing = run.request.timing_profile()?;
-        owned.arm_guards(control, readiness.zip(pipe), prepared_by, deadline)?;
-        Ok(owned)
-    }
-    fn arm_guards(
-        &mut self,
-        control: Option<super::m1_run_control::Binding>,
-        ready: Option<(String, ChildStdout)>,
-        prepared_by: Instant,
-        deadline: Instant,
-    ) -> Res<()> {
-        if let Some(binding) = control {
-            monitor_control(
-                Arc::clone(&self.child),
-                binding,
-                deadline,
-                Arc::clone(&self.observation),
-            )?;
-        }
-        if let Some((expected, pipe)) = ready {
-            self.readiness_required = true;
-            self.terminal = Some(monitor_readiness(
-                Arc::clone(&self.child),
-                pipe,
-                expected,
-                prepared_by,
-                deadline,
-                Arc::clone(&self.observation),
-            )?);
-        }
-        Ok(())
-    }
     fn supervise(child: Child, deadline: Instant) -> Res<Self> {
         let child = Arc::new(Mutex::new(child));
         let (done, rx) = mpsc::channel();

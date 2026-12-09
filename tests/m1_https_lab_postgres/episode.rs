@@ -3,6 +3,8 @@ use crate::genai::{Reply, Server, envelope};
 use crate::lab_support;
 use crate::recovery::{FakeDnsBoundary, Renewals};
 use crate::terrain::terrain_support::native;
+#[path = "../support/m1_local_control_fixture.rs"]
+mod local_control_fixture;
 use duskweave::m1_effect_control::acquire as acquire_dns;
 use duskweave::m1_effect_control::https::{HttpsBoundary, HttpsEvent};
 use duskweave::m1_https::{HttpsIpcRequest, HttpsOutcome, HttpsPhase};
@@ -206,12 +208,19 @@ pub(crate) fn cli_json(args: &[&str]) -> (bool, Value) {
     (out.status.success(), parsed)
 }
 
+fn init_decision_one(runs: &mut PgRunStore, run_id: Uuid, phase: RunPhase, ctrl: &ControlDir) {
+    if phase == RunPhase::DecisionOne {
+        local_control_fixture::initialize(&ctrl.0, &runs.inspect(run_id).unwrap().request);
+    }
+}
+
 pub(crate) fn run_decision_phase(
     runs: &mut PgRunStore,
     run_id: Uuid,
     phase: RunPhase,
     ctrl: &ControlDir,
 ) {
+    init_decision_one(runs, run_id, phase, ctrl);
     runs.start_phase(run_id, phase).unwrap();
     let run_s = run_id.to_string();
     let mut child = cli_cmd()

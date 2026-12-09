@@ -1,5 +1,7 @@
 //! Provider startup, local STOP, and independently supervised deadlines.
 use super::{native, provider_permission, proxy, run_support, terrain, withdrawal};
+#[path = "../support/m1_local_control_fixture.rs"]
+mod local_control_fixture;
 use duskweave::m1_run::RunPhase;
 use duskweave::mission::OperationId;
 use duskweave::postgres_inference_budget::PgInferenceReservationStore;
@@ -96,6 +98,7 @@ fn diagnose_phase(root: &std::path::Path) -> String {
     use std::process::Stdio;
     let q = registered_with(0xc906, provider_permission);
     let rec = start_only(&q);
+    local_control_fixture::initialize(root, &rec.request);
     let custodian = LeaseCustodian::start(&rec, broker_store());
     broker_store()
         .start_phase(rec.request.run_id, RunPhase::DecisionOne)
@@ -139,64 +142,18 @@ fn diagnose_phase(root: &std::path::Path) -> String {
 pub(super) fn production_stop_withdraw_and_manual_terrain_signal_before_blocked_authority_sql() {
     let _guard = native::db();
     refresh();
-    for (slot, writer) in [(0xc940, "stop"), (0xc942, "terrain")] {
-        signal_before_sql(slot, writer);
-    }
+    stop_signal_before_sql(0xc940);
+    terrain_signal_before_sql(0xc942);
     withdrawal::signal_before_sql(0xc941, false);
 }
-fn signal_before_sql(slot: u128, writer: &str) {
-    use std::process::Stdio;
-    let q = registered_with(slot, provider_permission);
-    let rec = start_only(&q);
-    let custodian = LeaseCustodian::start(&rec, broker_store());
-    let root = control_root();
-    let m = &rec.request.context.mission;
-    let mut c = command();
-    c.env("DW_M1_RUN_CONTROL_ROOT", &root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut input = None;
-    let marker = if writer == "stop" {
-        c.args(["m1-run-stop", "--run", &rec.request.run_id.to_string()]);
-        root.join(format!("{}.run-stop", rec.request.run_id))
-    } else {
-        let now: i64 = native::admin()
-            .query_one(
-                "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
-                &[],
-            )
-            .unwrap()
-            .get(0);
-        let doc = terrain::terrain_support::dns_request_json(m.engagement_id, m.campaign_id, now);
-        let path = std::env::temp_dir().join(format!("dw-pre-sql-{}.json", rec.request.run_id));
-        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-        c.args([
-            "m1-terrain-record",
-            "--input",
-            path.to_str().unwrap(),
-            "--operation",
-            &consent_id().to_string(),
-        ]);
-        input = Some(path);
-        root.join(format!(
-            "{}.{}.campaign-stop",
-            m.engagement_id.0, m.campaign_id.0
-        ))
-    };
-    let mut locker = native::admin();
-    let key = scope_key(&rec);
-    lock_scope(&mut locker, &key);
-    let mut child = c.spawn().unwrap();
+
+fn wait_advisory_fence_blocked(
+    locker: &mut postgres::Client,
+    child: &mut std::process::Child,
+    run_id: Uuid,
+    label: &str,
+) {
     let end = Instant::now() + Duration::from_secs(5);
-    while !marker.exists() {
-        assert!(Instant::now() < end, "missing pre-SQL signal for {writer}");
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "writer exited before signal: {writer}"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(std::fs::metadata(&marker).unwrap().len() <= 5);
     loop {
         let blocked: bool = locker
             .query_one(
@@ -211,18 +168,18 @@ fn signal_before_sql(slot: u128, writer: &str) {
         }
         assert!(
             Instant::now() < end,
-            "writer never reached the held SQL fence: {writer}"
+            "writer never reached the held SQL fence: {label}"
         );
         assert!(
             child.try_wait().unwrap().is_none(),
-            "writer refused before held fence: {writer}"
+            "writer refused before held fence: {label}"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
     let status: String = locker
         .query_one(
             "SELECT status FROM execution.autonomous_control WHERE run_id=$1",
-            &[&rec.request.run_id],
+            &[&run_id],
         )
         .unwrap()
         .get(0);
@@ -230,20 +187,53 @@ fn signal_before_sql(slot: u128, writer: &str) {
         status, "running",
         "a local intent is not a committed SQL withdrawal"
     );
-    unlock_scope(&mut locker, &key);
+}
+
+fn wait_child_success(child: &mut std::process::Child, label: &str) {
     let end = Instant::now() + Duration::from_secs(8);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= end {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("writer not reaped: {writer}");
+            panic!("writer not reaped: {label}");
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
         child.wait().unwrap().success(),
-        "authoritative writer failed: {writer}"
+        "authoritative writer failed: {label}"
     );
+}
+
+fn stop_signal_before_sql(slot: u128) {
+    use std::process::Stdio;
+    let q = registered_with(slot, provider_permission);
+    let rec = start_only(&q);
+    let custodian = LeaseCustodian::start(&rec, broker_store());
+    let root = control_root();
+    let mut c = command();
+    c.env("DW_M1_RUN_CONTROL_ROOT", &root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["m1-run-stop", "--run", &rec.request.run_id.to_string()]);
+    let marker = root.join(format!("{}.run-stop", rec.request.run_id));
+    let mut locker = native::admin();
+    let key = scope_key(&rec);
+    lock_scope(&mut locker, &key);
+    let mut child = c.spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < end, "missing pre-SQL signal for stop");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "writer exited before signal: stop"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(std::fs::metadata(&marker).unwrap().len() <= 5);
+    wait_advisory_fence_blocked(&mut locker, &mut child, rec.request.run_id, "stop");
+    unlock_scope(&mut locker, &key);
+    wait_child_success(&mut child, "stop");
     assert!(
         marker.exists(),
         "a terminal marker must not be cleared to resume"
@@ -252,13 +242,89 @@ fn signal_before_sql(slot: u128, writer: &str) {
     let summary = broker_store().summary(rec.request.run_id).unwrap();
     assert_eq!(summary["effect_count"], 0);
     assert_eq!(summary["inference"], json!([]));
-    if writer == "terrain" {
-        broker_store().stop(rec.request.run_id).unwrap();
-    }
     let _ = custodian.finish();
-    if let Some(path) = input {
-        std::fs::remove_file(path).unwrap();
+}
+
+fn premise_state(root: &std::path::Path, e: Uuid, c: Uuid) -> Option<Value> {
+    let path = root.join(format!("{e}.{c}.premise")).join("state.json");
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn terrain_signal_before_sql(slot: u128) {
+    use std::process::Stdio;
+    let q = registered_with(slot, provider_permission);
+    let rec = start_only(&q);
+    let custodian = LeaseCustodian::start(&rec, broker_store());
+    let root = control_root();
+    local_control_fixture::initialize(&root, &rec.request);
+    let m = &rec.request.context.mission;
+    let now: i64 = native::admin()
+        .query_one(
+            "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let doc = terrain::terrain_support::dns_request_json(m.engagement_id, m.campaign_id, now);
+    let path = std::env::temp_dir().join(format!("dw-pre-sql-{}.json", rec.request.run_id));
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let mut c = command();
+    c.env("DW_M1_RUN_CONTROL_ROOT", &root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "m1-terrain-record",
+            "--input",
+            path.to_str().unwrap(),
+            "--operation",
+            &consent_id().to_string(),
+        ]);
+    let mut locker = native::admin();
+    let key = scope_key(&rec);
+    lock_scope(&mut locker, &key);
+    let mut child = c.spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if premise_state(&root, m.engagement_id.0, m.campaign_id.0)
+            .is_some_and(|s| s["generation"] == json!(1) && s["pending"] == json!(true))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "missing pre-SQL premise pending state for terrain"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "terrain exited before pending state"
+        );
+        std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(local_control_fixture::is_stopped(&root, &rec.request));
+    assert!(
+        !root
+            .join(format!(
+                "{}.{}.campaign-stop",
+                m.engagement_id.0, m.campaign_id.0
+            ))
+            .exists()
+    );
+    wait_advisory_fence_blocked(&mut locker, &mut child, rec.request.run_id, "terrain");
+    unlock_scope(&mut locker, &key);
+    wait_child_success(&mut child, "terrain");
+    let settled = premise_state(&root, m.engagement_id.0, m.campaign_id.0).unwrap();
+    assert_eq!(
+        (&settled["generation"], &settled["pending"]),
+        (&json!(1), &json!(false))
+    );
+    assert!(local_control_fixture::is_stopped(&root, &rec.request));
+    let summary = broker_store().summary(rec.request.run_id).unwrap();
+    assert_eq!(summary["effect_count"], 0);
+    assert_eq!(summary["inference"], json!([]));
+    broker_store().stop(rec.request.run_id).unwrap();
+    let _ = custodian.finish();
+    std::fs::remove_file(path).unwrap();
 }
 
 fn deadline_parent(

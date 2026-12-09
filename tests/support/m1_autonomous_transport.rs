@@ -1,13 +1,19 @@
 //! Private loopback construction; production exposes no endpoint/CA override.
 use super::tests::Server;
 use super::*;
-use crate as control_domain;
 use crate::m1_reasoning::{proposal::Admission, request};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[path = "../../src/m1_run_control.rs"]
-mod run_control;
+#[path = "../../src"]
+mod run_control_host {
+    pub(super) use crate as control_domain;
+    #[allow(dead_code)]
+    pub(super) mod m1_run_control;
+}
+use run_control_host::m1_run_control as run_control;
+#[path = "m1_autonomous_control_markers.rs"]
+mod control_markers;
 
 struct Basis {
     checks: AtomicUsize,
@@ -340,8 +346,14 @@ fn autonomous_control_worker() {
         assert!(run_control::Binding::qualify(&request).is_err());
         return;
     }
+    if std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
+        return control_markers::signal_only(&mode, &request);
+    }
+    if mode == "baseline_only" {
+        return control_markers::establish_baseline(&request);
+    }
     let preparation = run_control::Preparation::start().unwrap();
-    let binding = run_control::Binding::qualify(&request).unwrap();
+    let binding = run_control::Binding::initialize(&request).unwrap();
     drop(preparation);
     if mode.starts_with("successor_") {
         return successor_clock_case(&mode, binding);
@@ -351,20 +363,6 @@ fn autonomous_control_worker() {
     }
     if mode.starts_with("pre_send_") {
         return pre_send_control_case(&mode, binding);
-    }
-    if mode == "signal_run" && std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
-        run_control::signal_run(request.run_id).unwrap();
-        assert!(binding.current().is_err());
-        return;
-    }
-    if mode == "signal_campaign" && std::env::var_os("DW_AUTONOMOUS_SIGNAL_ONLY").is_some() {
-        run_control::signal_campaign(
-            request.context.mission.engagement_id.0,
-            request.context.mission.campaign_id.0,
-        )
-        .unwrap();
-        assert!(binding.current().is_err());
-        return;
     }
     let b = bound(mode == "repair_remaining");
     let p = permit();
@@ -1078,40 +1076,6 @@ fn actual_control_eof_marker_and_coordinator_loss_close_owned_idle_io_and_reap()
             "actual control mode={mode} closed/reaped after {}ms",
             started.elapsed().as_millis()
         );
-    }
-}
-
-#[test]
-fn private_root_and_write_once_markers_refuse_traversal_and_cannot_resume() {
-    use std::process::Stdio;
-    let root = private_root();
-    assert!(
-        child("reject_root", &root.join(".."))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        child("signal_run", &root)
-            .env("DW_AUTONOMOUS_SIGNAL_ONLY", "1")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        child("reject_root", &root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    for marker in std::fs::read_dir(&root).unwrap() {
-        assert_eq!(std::fs::read(marker.unwrap().path()).unwrap(), b"STOP\n");
     }
 }
 

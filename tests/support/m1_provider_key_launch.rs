@@ -105,6 +105,20 @@ fn run_record(version: &str, run_profile: &str, profile: Option<&str>) -> RunRec
     serde_json::from_value(record).unwrap()
 }
 
+fn sdk_run_record(index: usize, version: &str, run_profile: &str, profile: &str) -> RunRecord {
+    let mut record = run_record(version, run_profile, Some(profile));
+    record.request.run_id = Uuid::from_u128(0x8801 + index as u128);
+    record
+}
+
+#[cfg(unix)]
+fn init_sdk_binding(run: &RunRecord) {
+    crate::m1_run_control::Binding::initialize(&run.request).unwrap();
+}
+
+#[cfg(not(unix))]
+fn init_sdk_binding(_run: &RunRecord) {}
+
 fn run_sdk_child_phase() {
     let scope = Scope {
         engagement: Uuid::from_u128(0x21),
@@ -285,8 +299,9 @@ fn assert_matrix_in_child(mode: &str) {
         RunPhase::AcquisitionOne,
     ];
     let dual = mode.starts_with("both");
-    for (ver, rp, name) in sdk_runs {
-        let run = run_record(ver, rp, Some(name));
+    for (index, (ver, rp, name)) in sdk_runs.into_iter().enumerate() {
+        let run = sdk_run_record(index, ver, rp, name);
+        init_sdk_binding(&run);
         for phase in phases {
             let mut cmd = Command::new("unused");
             cmd.env_clear();
@@ -394,8 +409,6 @@ fn handoff_matrix_enforces_source_separation_and_refuses_dual_source_without_spa
         assert_matrix_in_child(&mode);
         return;
     }
-    #[cfg(unix)]
-    let ctrl = unix_control_root();
     for (mode, envs) in [
         (
             "file",
@@ -423,6 +436,8 @@ fn handoff_matrix_enforces_source_separation_and_refuses_dual_source_without_spa
             ][..],
         ),
     ] {
+        #[cfg(unix)]
+        let ctrl = unix_control_root();
         let mut cmd = clean_child_cmd(&["--exact", MATRIX_FILTER, "--test-threads=1"]);
         cmd.env(ROLE_ENV, mode);
         #[cfg(unix)]

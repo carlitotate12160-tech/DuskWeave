@@ -6,6 +6,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 mod https_loop;
+mod startup;
 
 fn store() -> Res<PgRunStore> {
     Ok(PgRunStore::new(
@@ -130,6 +131,31 @@ pub(super) fn drive_phase(
     }
     outcome
 }
+fn pre_spawn_diagnostic(
+    run: &RunRecord,
+    phase: RunPhase,
+    error: Fail,
+) -> duskweave::m1_run::PhaseDiagnostic {
+    use duskweave::m1_run::{CauseSource, DiagnosticCause, PhaseDiagnostic};
+    let (cause, cause_source) = if error == Fail::State("run_control_stopped") {
+        (DiagnosticCause::LocalStop, CauseSource::ParentObserved)
+    } else {
+        (DiagnosticCause::Unavailable, CauseSource::Unavailable)
+    };
+    PhaseDiagnostic {
+        version: PhaseDiagnostic::version_for(run.request.successor()).into(),
+        run_id: run.request.run_id,
+        phase,
+        cause,
+        cause_source,
+        child_error: None,
+        exit_code: None,
+        readiness_observed: false,
+        elapsed_ms: None,
+        reported_guard: None,
+    }
+}
+
 fn wait_phase(
     store: &mut PgRunStore,
     run: &RunRecord,
@@ -138,22 +164,10 @@ fn wait_phase(
     run_deadline: Instant,
 ) -> Res<()> {
     let r = run.request.run_id;
-    let mut child = match super::m1_run_supervision::PhaseChild::launch(run, phase, deadline) {
+    let mut child = match startup::launch(store, run, phase, deadline) {
         Ok(child) => child,
         Err(error) => {
-            use duskweave::m1_run::{CauseSource, DiagnosticCause, PhaseDiagnostic};
-            let diagnostic = PhaseDiagnostic {
-                version: PhaseDiagnostic::version_for(run.request.successor()).into(),
-                run_id: r,
-                phase,
-                cause: DiagnosticCause::Unavailable,
-                cause_source: CauseSource::Unavailable,
-                child_error: None,
-                exit_code: None,
-                readiness_observed: false,
-                elapsed_ms: None,
-                reported_guard: None,
-            };
+            let diagnostic = pre_spawn_diagnostic(run, phase, error);
             record_diagnostic(store, &diagnostic, run_deadline)?;
             return Err(error);
         }
