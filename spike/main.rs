@@ -18,7 +18,7 @@ use std::env;
 /// else, even if asked.
 const SCOPE_HOST: &str = "niagamas.com";
 const SCOPE_IP: &str = "206.189.93.100";
-const MAX_ITERATIONS: usize = 12;
+const MAX_ITERATIONS: usize = 18;
 
 fn in_scope(target: &str) -> bool {
     let t = target.trim().trim_end_matches('.').to_lowercase();
