@@ -13,7 +13,7 @@ operator-tooling = []
 # coverage-instrumented workspace build never compiles spike/*.rs -- those
 # files live outside src/ and the coverage gate fails closed on any
 # non-production file it finds in the report.
-spike = []
+spike = ["dep:x509-parser", "dep:hickory-resolver", "dep:rustls"]
 
 [dependencies]
 genai = { path = "third_party/genai", default-features = false, features = ["rustls-tls"] }
@@ -26,6 +26,9 @@ serde_json = "=1.0.157"
 sha2 = "=0.11.0"
 curl = "=0.4.51"
 process-wrap = { version = "=10.0.1", optional = true, default-features = false, features = ["std", "job-object", "process-group"] }
+x509-parser = { version = "=0.18.1", optional = true }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"], optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process", "net"] }

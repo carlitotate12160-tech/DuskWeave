@@ -31,6 +31,12 @@ pub struct Step {
     pub target: String,
     #[serde(default)]
     pub path: Option<String>,
+    /// `port_probe` only: one TCP port from the allowed list.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// `dns` only: "A" (default), "MX" or "TXT".
+    #[serde(default)]
+    pub record_type: Option<String>,
     #[serde(default)]
     pub rationale: String,
     #[serde(default)]

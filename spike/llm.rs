@@ -20,20 +20,29 @@ use genai::{ModelIden, ModelSpec, ServiceTarget};
 // same suffix before constructing its ServiceTarget the same way).
 const DEEPSEEK_RESPONSES_BASE_ENDPOINT: &str = "https://api.deepseek.com/";
 
+// Keep in sync with exec_port::ALLOWED_PORTS -- duplicated here only because
+// this prompt is a plain const str, not worth a format! for one list.
 const SYSTEM: &str = r#"You are an autonomous security-research agent inside a bounded,
 authorized test spike against a single owner-controlled target. You may act ONLY on the
 target named in the objective and its subdomains/IP. Reply with EXACTLY one JSON object
 and nothing else (no markdown fences, no prose before or after) matching this shape:
 
-{"action":"dns|http_get|http_probe|conclude","target":"<host>","path":"<path, required for http_get/http_probe>","rationale":"<why this step>","finding":"<required only if action=conclude>","evidence":"<required only if action=conclude: the exact request and response you are citing>"}
+{"action":"dns|http_get|http_probe|port_probe|tls_probe|subdomain_enum|conclude","target":"<host>","path":"<path, required for http_get/http_probe>","port":"<integer, required for port_probe>","record_type":"<A|MX|TXT, dns only, defaults to A>","rationale":"<why this step>","finding":"<required only if action=conclude>","evidence":"<required only if action=conclude: the exact request and response you are citing>"}
 
 http_probe sends HEAD only (status/headers, no body) -- use it to cheaply check many
 paths. http_get fetches the body too -- use it once a path looks worth reading in full.
+port_probe opens a raw TCP connection to one port on target; allowed ports are exactly
+21, 22, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 3306, 3389, 8080, 8443 -- any other
+port is rejected. tls_probe does a TLS handshake to target:443 and reports the server
+certificate's subject/issuer/validity/SANs (no trust check -- it reports whatever
+certificate the server sent, even if invalid). subdomain_enum tries a small fixed list of
+common subdomain labels under target and reports which resolve -- use target as the bare
+parent domain, not a guessed subdomain.
 
 Pick exactly one next step based on the objective and the observations/rejections so far.
 If your previous step was rejected (out of scope or invalid), pick a different, in-scope
 step -- do not repeat it. If an attempted step failed or returned nothing useful, pick a
-genuinely different path (different host, path or action), not a repeat or an empty
+genuinely different path (different host, path, port or action), not a repeat or an empty
 conclude. Only use action=conclude once you have a concrete finding backed by a raw
 request/response you actually observed -- never invent one."#;
 
@@ -41,9 +50,14 @@ fn step_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["dns", "http_get", "http_probe", "conclude"]},
+            "action": {"type": "string", "enum": [
+                "dns", "http_get", "http_probe", "port_probe", "tls_probe",
+                "subdomain_enum", "conclude"
+            ]},
             "target": {"type": "string"},
             "path": {"type": ["string", "null"]},
+            "port": {"type": ["integer", "null"]},
+            "record_type": {"type": ["string", "null"]},
             "rationale": {"type": "string"},
             "finding": {"type": ["string", "null"]},
             "evidence": {"type": ["string", "null"]}

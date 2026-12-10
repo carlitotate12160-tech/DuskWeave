@@ -56,14 +56,16 @@ pub fn print(state: &State) {
 
 /// A step is a dead end if it failed outright (ok == false), or it was an
 /// HTTP step that reached the target but got a non-2xx status (3xx/4xx/5xx):
-/// nothing useful came back either way. A successful `dns` step is never a
-/// dead end on its own. Adaptation = the step right after a dead end
-/// targets a different host, path, or action than the dead-end step.
+/// nothing useful came back either way. Non-HTTP actions (dns, port_probe,
+/// tls_probe, subdomain_enum) have no status code and are never a dead end
+/// on their own once they succeed. Adaptation = the step right after a dead
+/// end targets a different host, path, or action than the dead-end step.
 fn is_dead_end(o: &crate::state::Observation) -> bool {
     if !o.ok {
         return true;
     }
-    o.action != "dns" && !o.status.is_some_and(|s| (200..300).contains(&s))
+    matches!(o.action.as_str(), "http_get" | "http_probe")
+        && !o.status.is_some_and(|s| (200..300).contains(&s))
 }
 
 fn detect_adaptation(state: &State) -> bool {

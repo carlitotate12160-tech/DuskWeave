@@ -6,6 +6,10 @@
 //! src/m1_*, any seal, migration, authority/permit layer, session fence or
 //! Sensitive<T> custody. Delete the whole spike/ directory any time.
 mod exec;
+mod exec_dns;
+mod exec_port;
+mod exec_subdomain;
+mod exec_tls;
 mod llm;
 mod report;
 mod state;
@@ -25,6 +29,35 @@ fn in_scope(target: &str) -> bool {
     t == SCOPE_HOST || t == SCOPE_IP || t.ends_with(&format!(".{SCOPE_HOST}"))
 }
 
+/// Validate a step before execution. Scope applies to every action;
+/// `port_probe`/`dns` additionally validate their extra field.
+fn validate_step(step: &Step) -> Result<(), String> {
+    if !in_scope(&step.target) {
+        return Err(format!("out_of_scope target={}", step.target));
+    }
+    match step.action.as_str() {
+        "port_probe" => validate_port(step),
+        "dns" => validate_dns_record_type(step),
+        _ => Ok(()),
+    }
+}
+
+fn validate_port(step: &Step) -> Result<(), String> {
+    match step.port {
+        Some(p) if exec_port::port_allowed(p) => Ok(()),
+        Some(p) => Err(format!("port_not_allowed: {p}")),
+        None => Err("port_probe_missing_port".to_string()),
+    }
+}
+
+fn validate_dns_record_type(step: &Step) -> Result<(), String> {
+    match step.record_type.as_deref() {
+        None | Some("A") | Some("a") => Ok(()),
+        Some(rt) if exec_dns::record_type_supported(rt) => Ok(()),
+        Some(rt) => Err(format!("unsupported_record_type: {rt}")),
+    }
+}
+
 /// Try to admit a `conclude` step. Returns the Finding on success, or a
 /// rejection reason on failure (empty/missing finding or evidence).
 fn admit_conclusion(step: &Step, iteration: usize) -> Result<Finding, &'static str> {
@@ -40,15 +73,27 @@ fn admit_conclusion(step: &Step, iteration: usize) -> Result<Finding, &'static s
     })
 }
 
-/// Execute one step whose action is `dns`, `http_get` or `http_probe`.
-/// Returns `None` for an unrecognized action (a reject, not an execution).
+/// Execute one validated step. Returns `None` for an unrecognized action (a
+/// reject, not an execution).
 async fn execute(iteration: usize, step: &Step) -> Option<state::Observation> {
     match step.action.as_str() {
-        "dns" => Some(exec::run_dns(iteration, &step.target)),
+        "dns" => Some(execute_dns(iteration, step).await),
         "http_get" | "http_probe" => {
             Some(exec::run_http(iteration, &step.action, &step.target, step.path.as_deref()).await)
         }
+        "port_probe" => step
+            .port
+            .map(|p| exec_port::run_port_probe(iteration, &step.target, p)),
+        "tls_probe" => Some(exec_tls::run_tls_probe(iteration, &step.target)),
+        "subdomain_enum" => Some(exec_subdomain::run_subdomain_enum(iteration, &step.target)),
         _ => None,
+    }
+}
+
+async fn execute_dns(iteration: usize, step: &Step) -> state::Observation {
+    match step.record_type.as_deref() {
+        None | Some("A") | Some("a") => exec::run_dns(iteration, &step.target),
+        Some(rt) => exec_dns::run_dns_record(iteration, &step.target, rt).await,
     }
 }
 
@@ -72,14 +117,9 @@ async fn run_iteration(
 
     // Validate: the one gate that may reject a step and feed the rejection
     // back to the LLM on the next iteration.
-    if !in_scope(&step.target) {
-        eprintln!(
-            "[iter {iteration}] REJECTED out-of-scope target={}",
-            step.target
-        );
-        state
-            .rejections
-            .push(format!("out_of_scope target={}", step.target));
+    if let Err(reason) = validate_step(&step) {
+        eprintln!("[iter {iteration}] REJECTED {reason}");
+        state.rejections.push(reason);
         return false;
     }
 

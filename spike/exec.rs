@@ -6,7 +6,7 @@ use crate::state::Observation;
 use std::net::ToSocketAddrs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
