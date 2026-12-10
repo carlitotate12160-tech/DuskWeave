@@ -29,10 +29,15 @@ pub fn print(state: &State) {
     println!("=== DuskWeave spike report ===");
     println!("Objective: {}", state.objective);
     println!("Iterations used: {}", state.steps.len());
-    println!("Rejections (out-of-scope / invalid steps): {}", state.rejections.len());
+    println!(
+        "Rejections (out-of-scope / invalid steps): {}",
+        state.rejections.len()
+    );
     println!("Dead-end-then-different-path observed: {adaptation_detected}");
     if state.findings.is_empty() {
-        println!("Result: NO FINDING. Loop exhausted iterations, or concluded with no evidenced finding.");
+        println!(
+            "Result: NO FINDING. Loop exhausted iterations, or concluded with no evidenced finding."
+        );
     } else {
         for f in &state.findings {
             println!("--- finding (iteration {}) ---", f.iteration);
@@ -43,13 +48,25 @@ pub fn print(state: &State) {
     println!("Full raw JSON log: {path}");
 }
 
-/// Adaptation = the step right after an observation that failed (ok == false)
-/// targets a different host, path, or action than the failing one.
+/// A step is a dead end if it failed outright (ok == false), or it was an
+/// HTTP step that reached the target but got a non-2xx status (3xx/4xx/5xx):
+/// nothing useful came back either way. A successful `dns` step is never a
+/// dead end on its own. Adaptation = the step right after a dead end
+/// targets a different host, path, or action than the dead-end step.
+fn is_dead_end(o: &crate::state::Observation) -> bool {
+    if !o.ok {
+        return true;
+    }
+    o.action != "dns" && !o.status.is_some_and(|s| (200..300).contains(&s))
+}
+
 fn detect_adaptation(state: &State) -> bool {
     for i in 1..state.observations.len() {
         let prev = &state.observations[i - 1];
         let cur = &state.observations[i];
-        if !prev.ok && (cur.target != prev.target || cur.path != prev.path || cur.action != prev.action) {
+        if is_dead_end(prev)
+            && (cur.target != prev.target || cur.path != prev.path || cur.action != prev.action)
+        {
             return true;
         }
     }

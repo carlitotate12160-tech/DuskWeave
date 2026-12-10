@@ -45,17 +45,23 @@ fn admit_conclusion(step: &Step, iteration: usize) -> Result<Finding, &'static s
 async fn execute(iteration: usize, step: &Step) -> Option<state::Observation> {
     match step.action.as_str() {
         "dns" => Some(exec::run_dns(iteration, &step.target)),
-        "http_get" | "http_probe" => Some(
-            exec::run_http(iteration, &step.action, &step.target, step.path.as_deref()).await,
-        ),
+        "http_get" | "http_probe" => {
+            Some(exec::run_http(iteration, &step.action, &step.target, step.path.as_deref()).await)
+        }
         _ => None,
     }
 }
 
 /// Run one loop iteration. Returns `true` when the loop should stop
 /// (a conclusion was admitted).
-async fn run_iteration(client: &genai::Client, model: &str, iteration: usize, state: &mut State) -> bool {
-    let step = match llm::propose(client, model, state).await {
+async fn run_iteration(
+    client: &genai::Client,
+    model: &str,
+    api_key: &str,
+    iteration: usize,
+    state: &mut State,
+) -> bool {
+    let step = match llm::propose(client, model, api_key, state).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[iter {iteration}] propose_failed: {e}");
@@ -67,8 +73,13 @@ async fn run_iteration(client: &genai::Client, model: &str, iteration: usize, st
     // Validate: the one gate that may reject a step and feed the rejection
     // back to the LLM on the next iteration.
     if !in_scope(&step.target) {
-        eprintln!("[iter {iteration}] REJECTED out-of-scope target={}", step.target);
-        state.rejections.push(format!("out_of_scope target={}", step.target));
+        eprintln!(
+            "[iter {iteration}] REJECTED out-of-scope target={}",
+            step.target
+        );
+        state
+            .rejections
+            .push(format!("out_of_scope target={}", step.target));
         return false;
     }
 
@@ -89,8 +100,13 @@ async fn run_iteration(client: &genai::Client, model: &str, iteration: usize, st
 
     // Execute for real, then adapt: grow the state, nothing else.
     let Some(observation) = execute(iteration, &step).await else {
-        eprintln!("[iter {iteration}] REJECTED unknown action: {}", step.action);
-        state.rejections.push(format!("unknown_action: {}", step.action));
+        eprintln!(
+            "[iter {iteration}] REJECTED unknown action: {}",
+            step.action
+        );
+        state
+            .rejections
+            .push(format!("unknown_action: {}", step.action));
         return false;
     };
 
@@ -101,6 +117,29 @@ async fn run_iteration(client: &genai::Client, model: &str, iteration: usize, st
     state.observations.push(observation);
     state.steps.push(step);
     false
+}
+
+/// Read `DEEPSEEK_API_KEY` from the environment, or exit(1) with a clear
+/// message. No fallback, no default: the spec requires the credential to
+/// live only in an env var the caller sets.
+fn required_deepseek_key() -> String {
+    match env::var("DEEPSEEK_API_KEY") {
+        Ok(k) if !k.trim().is_empty() => k,
+        _ => {
+            eprintln!("spike: DEEPSEEK_API_KEY is not set. Exiting.");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn required_genai_client() -> genai::Client {
+    match genai::Client::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("spike: failed to build genai client: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -118,19 +157,13 @@ async fn main() {
     let objective = env::var("SPIKE_OBJECTIVE").unwrap_or_else(|_| {
         "find a web entry point on niagamas.com and prove one concrete weakness".to_string()
     });
-    let model = env::var("SPIKE_MODEL").unwrap_or_else(|_| "deepseek-chat".to_string());
-
-    let client = match genai::Client::new() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("spike: failed to build genai client: {e}");
-            std::process::exit(1);
-        }
-    };
+    let model = env::var("SPIKE_MODEL").unwrap_or_else(|_| "deepseek-v4-pro".to_string());
+    let api_key = required_deepseek_key();
+    let client = required_genai_client();
     let mut state = State::new(objective);
 
     for iteration in 0..MAX_ITERATIONS {
-        if run_iteration(&client, &model, iteration, &mut state).await {
+        if run_iteration(&client, &model, &api_key, iteration, &mut state).await {
             break;
         }
     }

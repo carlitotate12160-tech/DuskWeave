@@ -44,7 +44,12 @@ pub fn run_dns(iteration: usize, target: &str) -> Observation {
     }
 }
 
-pub async fn run_http(iteration: usize, action: &str, target: &str, path: Option<&str>) -> Observation {
+pub async fn run_http(
+    iteration: usize,
+    action: &str,
+    target: &str,
+    path: Option<&str>,
+) -> Observation {
     let p = path.unwrap_or("/");
     let url = format!("https://{target}{p}");
     let raw_request = format!("GET {p} HTTP/1.1\r\nHost: {target}\r\n\r\n");
@@ -67,7 +72,9 @@ pub async fn run_http(iteration: usize, action: &str, target: &str, path: Option
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
             let body = resp.text().await.unwrap_or_default();
-            let body_truncated: String = body.chars().take(2000).collect();
+            // Kept small: the whole observation history is re-sent to the LLM
+            // every iteration, and genai enforces a 16 KiB request-entity cap.
+            let body_truncated: String = body.chars().take(400).collect();
             Observation {
                 iteration,
                 timestamp: now_iso(),
