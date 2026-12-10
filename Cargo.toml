@@ -9,6 +9,11 @@ default-run = "duskweave"
 # Opt-in development tooling: the fixture supervisor/service-check executable.
 fixture-supervisor = ["dep:process-wrap"]
 operator-tooling = []
+# Opt-in: the throwaway spike (see spike/main.rs). Off by default so the
+# coverage-instrumented workspace build never compiles spike/*.rs -- those
+# files live outside src/ and the coverage gate fails closed on any
+# non-production file it finds in the report.
+spike = []
 
 [dependencies]
 genai = { path = "third_party/genai", default-features = false, features = ["rustls-tls"] }
@@ -43,6 +48,7 @@ path = "src/bin/dw-boundary-launcher/main.rs"
 # entry together whenever the spike is retired.
 name = "dw-spike"
 path = "spike/main.rs"
+required-features = ["spike"]
 
 [[bin]]
 name = "dw-qualify"
