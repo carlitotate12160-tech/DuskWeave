@@ -39,6 +39,12 @@ name = "dw-boundary-launcher"
 path = "src/bin/dw-boundary-launcher/main.rs"
 
 [[bin]]
+# Spike: see spike/main.rs. Not part of the product; delete spike/ and this
+# entry together whenever the spike is retired.
+name = "dw-spike"
+path = "spike/main.rs"
+
+[[bin]]
 name = "dw-qualify"
 path = "src/bin/dw-qualify/main.rs"
 required-features = ["operator-tooling"]
