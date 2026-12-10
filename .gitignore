@@ -8,5 +8,5 @@ __pycache__/
 # Accidental local root artifacts; retain other output/evidence files.
 /nul
 /evidence_authcap.out
-spike_report.json
+spike_report_*.json
 nuclei_baseline.json

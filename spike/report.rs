@@ -1,7 +1,9 @@
-//! Print a JSON log + a human summary. No persistence beyond one file.
+//! Print a JSON log + a human summary. No persistence beyond one timestamped
+//! file per run (so repeated runs don't clobber each other's evidence).
 
 use crate::state::State;
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn print(state: &State) {
     let adaptation_detected = detect_adaptation(state);
@@ -16,10 +18,14 @@ pub fn print(state: &State) {
         "adaptation_detected": adaptation_detected,
     });
 
-    let path = "spike_report.json";
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let path = format!("spike_report_{ts}.json");
     match serde_json::to_string_pretty(&out) {
         Ok(json) => {
-            if let Err(e) = fs::write(path, json) {
+            if let Err(e) = fs::write(&path, json) {
                 eprintln!("[report] failed to write {path}: {e}");
             }
         }
