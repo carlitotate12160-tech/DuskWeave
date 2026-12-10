@@ -27,6 +27,9 @@ and nothing else (no markdown fences, no prose before or after) matching this sh
 
 {"action":"dns|http_get|http_probe|conclude","target":"<host>","path":"<path, required for http_get/http_probe>","rationale":"<why this step>","finding":"<required only if action=conclude>","evidence":"<required only if action=conclude: the exact request and response you are citing>"}
 
+http_probe sends HEAD only (status/headers, no body) -- use it to cheaply check many
+paths. http_get fetches the body too -- use it once a path looks worth reading in full.
+
 Pick exactly one next step based on the objective and the observations/rejections so far.
 If your previous step was rejected (out of scope or invalid), pick a different, in-scope
 step -- do not repeat it. If an attempted step failed or returned nothing useful, pick a

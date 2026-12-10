@@ -44,6 +44,10 @@ pub fn run_dns(iteration: usize, target: &str) -> Observation {
     }
 }
 
+/// `http_get` = full request: fetch the body too (truncated, see below).
+/// `http_probe` = cheap check: HEAD only, status/headers, no body -- for
+/// scanning many paths before committing to a full `http_get` on the one
+/// that looks interesting.
 pub async fn run_http(
     iteration: usize,
     action: &str,
@@ -52,7 +56,12 @@ pub async fn run_http(
 ) -> Observation {
     let p = path.unwrap_or("/");
     let url = format!("https://{target}{p}");
-    let raw_request = format!("GET {p} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let method = if action == "http_probe" {
+        "HEAD"
+    } else {
+        "GET"
+    };
+    let raw_request = format!("{method} {p} HTTP/1.1\r\nHost: {target}\r\n\r\n");
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -63,33 +72,55 @@ pub async fn run_http(
         Err(e) => return err_obs(iteration, action, target, path, raw_request, e.to_string()),
     };
 
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let headers: Vec<(String, String)> = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
-            let body = resp.text().await.unwrap_or_default();
-            // Kept small: the whole observation history is re-sent to the LLM
-            // every iteration, and genai enforces a 16 KiB request-entity cap.
-            let body_truncated: String = body.chars().take(400).collect();
-            Observation {
-                iteration,
-                timestamp: now_iso(),
-                action: action.into(),
-                target: target.into(),
-                path: path.map(Into::into),
-                ok: true,
-                status: Some(status),
-                headers,
-                body_truncated,
-                raw_request,
-                error: None,
-            }
-        }
+    let request = if action == "http_probe" {
+        client.head(&url)
+    } else {
+        client.get(&url)
+    };
+
+    match request.send().await {
+        Ok(resp) => ok_obs(iteration, action, target, path, raw_request, resp).await,
         Err(e) => err_obs(iteration, action, target, path, raw_request, e.to_string()),
+    }
+}
+
+/// Build the Observation for a response that was received (any status).
+/// `http_probe` never reads a body (that is the point: cheap scan).
+/// `http_get` keeps a truncated body: the whole observation history is
+/// re-sent to the LLM every iteration, and genai enforces a 16 KiB
+/// request-entity cap.
+async fn ok_obs(
+    iteration: usize,
+    action: &str,
+    target: &str,
+    path: Option<&str>,
+    raw_request: String,
+    resp: reqwest::Response,
+) -> Observation {
+    let status = resp.status().as_u16();
+    let headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let body_truncated: String = if action == "http_probe" {
+        String::new()
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        body.chars().take(400).collect()
+    };
+    Observation {
+        iteration,
+        timestamp: now_iso(),
+        action: action.into(),
+        target: target.into(),
+        path: path.map(Into::into),
+        ok: true,
+        status: Some(status),
+        headers,
+        body_truncated,
+        raw_request,
+        error: None,
     }
 }
 
