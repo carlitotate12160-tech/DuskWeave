@@ -10,7 +10,7 @@ mod llm;
 mod report;
 mod state;
 
-use state::{Finding, State};
+use state::{Finding, State, Step};
 use std::env;
 
 /// The one safety gate this spike has. Hardcoded on purpose: this spike is
@@ -23,6 +23,84 @@ const MAX_ITERATIONS: usize = 12;
 fn in_scope(target: &str) -> bool {
     let t = target.trim().trim_end_matches('.').to_lowercase();
     t == SCOPE_HOST || t == SCOPE_IP || t.ends_with(&format!(".{SCOPE_HOST}"))
+}
+
+/// Try to admit a `conclude` step. Returns the Finding on success, or a
+/// rejection reason on failure (empty/missing finding or evidence).
+fn admit_conclusion(step: &Step, iteration: usize) -> Result<Finding, &'static str> {
+    let finding = step.finding.as_deref().unwrap_or_default().trim();
+    let evidence = step.evidence.as_deref().unwrap_or_default().trim();
+    if finding.is_empty() || evidence.is_empty() {
+        return Err("conclude_missing_finding_or_evidence");
+    }
+    Ok(Finding {
+        iteration,
+        finding: finding.to_string(),
+        evidence: evidence.to_string(),
+    })
+}
+
+/// Execute one step whose action is `dns`, `http_get` or `http_probe`.
+/// Returns `None` for an unrecognized action (a reject, not an execution).
+async fn execute(iteration: usize, step: &Step) -> Option<state::Observation> {
+    match step.action.as_str() {
+        "dns" => Some(exec::run_dns(iteration, &step.target)),
+        "http_get" | "http_probe" => Some(
+            exec::run_http(iteration, &step.action, &step.target, step.path.as_deref()).await,
+        ),
+        _ => None,
+    }
+}
+
+/// Run one loop iteration. Returns `true` when the loop should stop
+/// (a conclusion was admitted).
+async fn run_iteration(client: &genai::Client, model: &str, iteration: usize, state: &mut State) -> bool {
+    let step = match llm::propose(client, model, state).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[iter {iteration}] propose_failed: {e}");
+            state.rejections.push(format!("propose_failed: {e}"));
+            return false;
+        }
+    };
+
+    // Validate: the one gate that may reject a step and feed the rejection
+    // back to the LLM on the next iteration.
+    if !in_scope(&step.target) {
+        eprintln!("[iter {iteration}] REJECTED out-of-scope target={}", step.target);
+        state.rejections.push(format!("out_of_scope target={}", step.target));
+        return false;
+    }
+
+    if step.action == "conclude" {
+        return match admit_conclusion(&step, iteration) {
+            Ok(finding) => {
+                state.findings.push(finding);
+                state.steps.push(step);
+                true
+            }
+            Err(reason) => {
+                eprintln!("[iter {iteration}] REJECTED conclude: {reason}");
+                state.rejections.push(reason.to_string());
+                false
+            }
+        };
+    }
+
+    // Execute for real, then adapt: grow the state, nothing else.
+    let Some(observation) = execute(iteration, &step).await else {
+        eprintln!("[iter {iteration}] REJECTED unknown action: {}", step.action);
+        state.rejections.push(format!("unknown_action: {}", step.action));
+        return false;
+    };
+
+    eprintln!(
+        "[iter {iteration}] action={} target={} ok={} status={:?}",
+        observation.action, observation.target, observation.ok, observation.status
+    );
+    state.observations.push(observation);
+    state.steps.push(step);
+    false
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -42,71 +120,19 @@ async fn main() {
     });
     let model = env::var("SPIKE_MODEL").unwrap_or_else(|_| "deepseek-chat".to_string());
 
-    let client = genai::Client::new().expect("spike: failed to build genai client");
+    let client = match genai::Client::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("spike: failed to build genai client: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut state = State::new(objective);
 
     for iteration in 0..MAX_ITERATIONS {
-        let step = match llm::propose(&client, &model, &state).await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[iter {iteration}] propose_failed: {e}");
-                state.rejections.push(format!("propose_failed: {e}"));
-                continue;
-            }
-        };
-
-        // Validate: the one gate that may reject a step and feed the
-        // rejection back to the LLM on the next iteration.
-        if !in_scope(&step.target) {
-            eprintln!("[iter {iteration}] REJECTED out-of-scope target={}", step.target);
-            state
-                .rejections
-                .push(format!("out_of_scope target={}", step.target));
-            continue;
+        if run_iteration(&client, &model, iteration, &mut state).await {
+            break;
         }
-
-        if step.action == "conclude" {
-            match (step.finding.clone(), step.evidence.clone()) {
-                (Some(finding), Some(evidence)) if !finding.trim().is_empty() && !evidence.trim().is_empty() => {
-                    state.findings.push(Finding {
-                        iteration,
-                        finding,
-                        evidence,
-                    });
-                    state.steps.push(step);
-                    break;
-                }
-                _ => {
-                    eprintln!("[iter {iteration}] REJECTED conclude without a finding + evidence");
-                    state
-                        .rejections
-                        .push("conclude_missing_finding_or_evidence".to_string());
-                    continue;
-                }
-            }
-        }
-
-        // Execute for real.
-        let observation = match step.action.as_str() {
-            "dns" => exec::run_dns(iteration, &step.target),
-            "http_get" | "http_probe" => {
-                exec::run_http(iteration, &step.action, &step.target, step.path.as_deref()).await
-            }
-            other => {
-                eprintln!("[iter {iteration}] REJECTED unknown action: {other}");
-                state.rejections.push(format!("unknown_action: {other}"));
-                continue;
-            }
-        };
-
-        eprintln!(
-            "[iter {iteration}] action={} target={} ok={} status={:?}",
-            observation.action, observation.target, observation.ok, observation.status
-        );
-
-        // Adapt: grow the state, nothing else.
-        state.observations.push(observation);
-        state.steps.push(step);
     }
 
     report::print(&state);
