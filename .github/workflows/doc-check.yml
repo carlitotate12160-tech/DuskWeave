@@ -1022,7 +1022,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/geiger"
           rustc --version && cargo --version
           set +e
-          "$RUNNER_TEMP/dw-tools/bin/cargo-geiger" geiger --locked --all-targets --features fixture-supervisor,operator-tooling \
+          # cargo-geiger builds each target by explicit name (unlike plain
+          # cargo, which silently skips a target whose required-features
+          # aren't enabled), so every optional bin's feature must be listed
+          # here even though the coverage build above does not need it.
+          "$RUNNER_TEMP/dw-tools/bin/cargo-geiger" geiger --locked --all-targets --features fixture-supervisor,operator-tooling,spike \
             --output-format Json > "$RUNNER_TEMP/geiger/geiger.json" \
             2> "$RUNNER_TEMP/geiger/geiger.log"
           status=$?
