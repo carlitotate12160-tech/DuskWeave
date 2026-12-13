@@ -3,7 +3,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Packet / Mode** | `DW-M1-R1a` — `DESIGN` (specification only; zero runtime code or migration changes in this PR) |
-| **Status** | `ACCEPTED` — product owner, 2026-12-13 (Asia/Jakarta), by conversation approval of `cae0f45bc04c6017f16c3150fa33b8c8365f987a` (PR #196); grants no live execution authority, qualification, or M1 seal |
+| **Status** | `ACCEPTED` — product owner, 2026-12-13 (Asia/Jakarta), by conversation approval of `cae0f45bc04c6017f16c3150fa33b8c8365f987a` (PR #196) and owner-amended `DW-M1-R1a-IMPL` map; grants no live execution authority, qualification, or M1 seal |
 | **Authoring Base** | `24096700ca781ba38dbda0da8002eb3b49960c11` (`master`, branch `m1-resequence`) |
 | **Concrete Reader / Reuse** | Follow-up implementation packet `DW-M1-R1a-IMPL` and downstream packets `R1b`, `R1c`, and `R2` (owner-authorized single permanent design spec) |
 | **Governing Authority** | [PRD-000](../prd/PRD-000-product-thesis.md), [PRD-010](../prd/PRD-010-sensitive-data-handling.md), [ADR-011](../adr/ADR-011-sensitive-data-barrier.md), [ADR-013](../adr/ADR-013-capability-contract.md), [ADR-015](../adr/ADR-015-execution-boundary.md), [ADR-016](../adr/ADR-016-execution-broker.md), [M1 Enabling Architecture](../contracts/M1-enabling-architecture.md) |
@@ -267,9 +267,9 @@ Crate-level constraints inherited from `src/lib.rs`, `Cargo.toml`, `scripts/chec
 | Module | Single Responsibility | Dependency Direction |
 | :--- | :--- | :--- |
 | `src/capability/mod.rs` | Core domain/application contract types (`ExecutionMode`, `RunStatus`, `RawActionRequest`, `ActionEffect`, `EphemeralSecret`, `RunState`, `ReserveOutcome`, `CapabilityAdapter`, `BrokerStore` port) and re-exports of `AdmittedActionRequest`, `CapabilityRegistry`, `Broker` | Inward only (`crate::{Fail, Res}`, `serde_json`, `uuid`; zero `postgres`) |
-| `src/capability/registry.rs` | Static, compile-time `CapabilityRegistry` (`CapabilityRegistry::stock()` registering `"http_probe"` only; zero dynamic loading) | `super::{CapabilityAdapter, adapters::http_probe::HttpProbeAdapter}` (zero `postgres`) |
+| `src/capability/registry.rs` | Static, compile-time `CapabilityRegistry` generic over `Box<dyn CapabilityAdapter>` (free of concrete adapters; zero dynamic loading) | `super::CapabilityAdapter`, `crate::{Fail, Res}` (zero `postgres`) |
 | `src/capability/broker_dispatch.rs` | Single execution door: `AdmittedActionRequest` (private fields, constructible only here), `Broker::dispatch`, canonical target/secret validation, ordered pre-contact gates, atomic reservation, safe-metadata guard, and Trajectory event payload construction | `super::*` + `crate::m1_https::valid_hostname` (zero `postgres`) |
-| `src/capability/adapters/mod.rs` | Adapter layer root (`pub mod http_probe;`) plus thin `PgBrokerStore` adapter implementing `BrokerStore` over `postgres::Client` via the three `execution.broker_*` SQL functions (mirrors `PgTrajectory`'s narrow-port pattern without violating inward domain boundaries or expanding §6.2) | `postgres`, `super::*` (adapter layer -> inward port) |
+| `src/capability/adapters/mod.rs` | Adapter composition boundary (`pub mod http_probe;`, `stock_registry()` registering `"http_probe"` only) plus thin `PgBrokerStore` adapter implementing `BrokerStore` over `postgres::Client` via the three `execution.broker_*` SQL functions (mirrors `PgTrajectory`'s narrow-port pattern without violating inward domain boundaries) | `postgres`, `super::*` (adapter layer -> inward port) |
 | `src/capability/adapters/http_probe.rs` | Fixture/lab `HttpProbeAdapter` reusing `crate::m1_https` validators (`valid_hostname`, `valid_approved_path`, `HTTPS_PORT`, `HTTPS_METHOD_HEAD`, `HttpsOutcomeKind` semantics); reads hostname solely from `req.target()`, zero live network I/O | `crate::m1_https`, `crate::capability::{ActionEffect, AdmittedActionRequest, CapabilityAdapter}` (zero `postgres`) |
 
 ### 3.2 Core types and trait signatures
@@ -373,7 +373,7 @@ impl Drop for EphemeralSecret {
 }
 ```
 
-> **TCB honesty note on `EphemeralSecret` ([PRD-010 §8](../prd/PRD-010-sensitive-data-handling.md#8-disposal-validation-and-residual-risk))**: Under `#![forbid(unsafe_code)]`, `Drop` performs safe byte zeroing plus `std::hint::black_box(&self.0)` and `compiler_fence(Ordering::SeqCst)` rather than `unsafe` `ptr::write_volatile`. This is best-effort heap scrubbing in safe Rust and does not claim hardware/OS swap, allocator-copy, or core-dump erasure; OS-level containment stays governed by [ADR-015](../adr/ADR-015-execution-boundary.md).
+> **TCB honesty note on `EphemeralSecret` ([PRD-010 §8](../prd/PRD-010-sensitive-data-handling.md#8-disposal-validation-and-residual-risk))**: Under `#![forbid(unsafe_code)]`, `Drop` performs best-effort safe byte zeroing plus `std::hint::black_box(&self.0)` and `compiler_fence(Ordering::SeqCst)` rather than `unsafe` `ptr::write_volatile`. This is a best-effort wipe contract primitive in safe Rust (no authenticated capability consumer in `DW-M1-R1a-IMPL`) and does not claim hardware/OS swap, allocator-copy, or core-dump erasure; OS-level containment stays governed by [ADR-015](../adr/ADR-015-execution-boundary.md).
 
 ### 3.3 Run state, atomic reservation outcome, registry, and Broker signatures
 
@@ -428,7 +428,8 @@ pub trait BrokerStore {
 
 pub struct CapabilityRegistry { /* BTreeMap<&'static str, Box<dyn CapabilityAdapter>> */ }
 impl CapabilityRegistry {
-    pub fn stock() -> Self { /* registers HttpProbeAdapter ("http_probe") only */ }
+    pub fn new() -> Self { /* empty generic registry; stock construction lives in adapters::stock_registry() */ }
+    pub fn register(&mut self, adapter: Box<dyn CapabilityAdapter>) -> Res<()> { /* ... */ }
     pub fn get(&self, capability_id: &str) -> Option<&dyn CapabilityAdapter> { /* ... */ }
 }
 
@@ -492,8 +493,8 @@ On the first failing gate:
 
 ### 5.1 Producer and consumer topology
 
-- **In `DW-M1-R1a-IMPL` (within §6.2's exact editable map)**: the `duskweave` library exposes `duskweave::capability::{Broker, CapabilityRegistry, adapters::PgBrokerStore}`, proving the full entrypoint-to-consumer contract (`Broker::dispatch` -> `PgBrokerStore` -> `execution.broker_*` SQL functions -> `execution.action_requests` / `execution.action_effects` + append-only `trajectory.campaign_events`) against a real disposable PostgreSQL 17 database using a restricted `dw_m1_broker` login in `tests/capability_broker.rs`.
-- **Existing CLI fixture producer call site (explicitly scoped boundary)**: inspected at base `24096700ca781ba38dbda0da8002eb3b49960c11`, the binary CLI fixture HTTPS HEAD handler lives at `src/m1_run_effect/https_loop/fixture.rs::finish_head_acquire` (lines 148–158), which is compiled into read-only `src/main.rs` and lies outside §6.2's editable map (`src/m1_run.rs` and `src/m1_https/**` are also read-only). `DW-M1-R1a-IMPL` must **not** edit `src/m1_run_effect/https_loop/fixture.rs` out of map; switching that single CLI call site to call `Broker::dispatch` is deferred to the next bounded wiring step (or requires an explicit owner map amendment before `DW-M1-R1a-IMPL` starts).
+- **In `DW-M1-R1a-IMPL` (owner-amended map)**: the `duskweave` library exposes `duskweave::capability::{Broker, CapabilityRegistry, adapters::{PgBrokerStore, stock_registry}}`, and the existing CLI fixture HTTPS HEAD handler (`src/m1_run_effect/https_loop/fixture.rs::finish_head_acquire`) now calls `Broker::dispatch` with a `RunState` built from the run's authorized scope, proving the full entrypoint-to-consumer contract (`duskweave m1-run` -> `finish_head_acquire` -> `Broker::dispatch` -> `PgBrokerStore` -> `execution.broker_*` SQL ports -> `execution.action_requests` / `execution.action_effects` + append-only `trajectory.campaign_events`) against restricted `dw_m1_broker` PostgreSQL 17 in `tests/capability_broker.rs`.
+- **Read-only CLI/loop siblings**: `src/main.rs`, `src/m1_run.rs`, `src/m1_https/**`, and other `src/m1_run_effect/**` modules remain read-only; no refactor of the surrounding HTTPS loop is permitted.
 
 ### 5.2 Feasibility & CI notes (QUALITY_BAR §1 & §3.4)
 
@@ -516,12 +517,14 @@ On the first failing gate:
 | :--- | :--- | :--- |
 | NEW | `migrations/0043_generic_broker_core.sql` | §2 additive tables, append-only triggers, `SECURITY DEFINER` Broker ports, guarded role grants |
 | NEW | `src/capability/mod.rs` | Core traits & types (`ExecutionMode`, `RunStatus`, `RawActionRequest`, `ActionEffect`, `EphemeralSecret`, `RunState`, `ReserveOutcome`, `CapabilityAdapter`, `BrokerStore`) |
-| NEW | `src/capability/registry.rs` | `CapabilityRegistry::stock()` registering `"http_probe"` only |
+| NEW | `src/capability/registry.rs` | Generic `CapabilityRegistry` (free of concrete adapters) |
 | NEW | `src/capability/broker_dispatch.rs` | `AdmittedActionRequest` (private fields) and `Broker::dispatch` |
-| NEW | `src/capability/adapters/mod.rs` | Adapter module root (`pub mod http_probe;`) + thin `PgBrokerStore` over `execution.broker_*` SQL ports |
+| NEW | `src/capability/adapters/mod.rs` | Adapter composition root (`pub mod http_probe;`, `stock_registry()`) + thin `PgBrokerStore` over `execution.broker_*` SQL ports |
 | NEW | `src/capability/adapters/http_probe.rs` | Fixture/lab `HttpProbeAdapter` reusing `crate::m1_https` validators |
 | EDIT | `src/lib.rs` | Add `pub mod capability;` only |
-| NEW | `tests/capability_broker.rs` | Unit + restricted-role PostgreSQL 17 contract tests covering §9 assertions (a)–(f) |
+| EDIT | `src/m1_run_effect/https_loop/fixture.rs` | Switch `finish_head_acquire` HTTPS-HEAD call site to `Broker::dispatch` (owner-amended map) |
+| NEW | `tests/capability_broker.rs` | Unit + restricted-role PostgreSQL 17 + CLI fixture contract tests covering assertions (a)–(k) |
+| EDIT | `docs/design/DW-M1-R1a-broker-slice.md` | Bounded amendment for CLI fixture wiring, registry composition, `EphemeralSecret` wording, and budget convention |
 | EDIT | `docs/ENGINEERING_STATE.md` | One freeze/status line only |
 
 ### 6.3 Read-only references (never edited in `DW-M1-R1a` or `DW-M1-R1a-IMPL`)
@@ -546,7 +549,7 @@ Any edit required outside the map above is `SPLIT_REQUIRED`.
 
 ### 7.1 Enforced & advisory budgets for `DW-M1-R1a-IMPL`
 
-- Runtime diff target: `< 300 LOC` (advisory review trigger `> 400`, reference point `600`; [07 §25](../build-order/07-delivery-and-seals.md#25-slice-rule)).
+- Runtime diff (advisory per `QUALITY_BAR` §1, counted by `scripts/check_runtime_budget.py` using physical lines including comments/blanks and including `migrations/0043_generic_broker_core.sql`): `< 300 LOC` preferred, `> 400` advisory review trigger, `600` reference point ([07 §25](../build-order/07-delivery-and-seals.md#25-slice-rule)). An advisory crossing is reviewed with a concrete cohesion/ownership reason rather than auto-failing.
 - Per-function McCabe complexity: `<= 7` for every new function/closure (enforced ratchet in `scripts/check_complexity.py`).
 - File LOC caps: `< 400 LOC` per new production file, `< 500 LOC` for `tests/capability_broker.rs` (enforced ratchet in `scripts/check_file_loc.py`; `migrations/0043_generic_broker_core.sql` is versioned SQL exempt from enforced growth ratchet).
 - Formatting & lints: CRLF line endings preserved, `cargo fmt -- --check`, `cargo clippy --all-targets --features fixture-supervisor,operator-tooling -- -D warnings` (no `[lints]` changes).
@@ -560,7 +563,7 @@ Any edit required outside the map above is `SPLIT_REQUIRED`.
 | Foothold, AttackPath, and Objective models and database tables | `R1c` |
 | `dns_resolve` adapter and lab Docker Compose environment | `R2` |
 | CI changes (`gitleaks` / invariant gate; coupled trio `.github/workflows/doc-check.yml` + `scripts/ci_scope.py` + `tests/test_ci_scope.py`) | `R1b` |
-| Integration of `execution.campaign_runs` with `mission.missions` / `execution.session_fences` and CLI fixture call-site switch (`src/m1_run_effect/https_loop/fixture.rs`) | Follow-up wiring slice |
+| Integration of `execution.campaign_runs` with `mission.missions` / `execution.session_fences` | Follow-up wiring slice (`src/m1_run_effect/https_loop/fixture.rs` CLI fixture call site is in `DW-M1-R1a-IMPL`) |
 | C2 and offensive tool profiles (Sliver/Mythic, `nmap -T1`, hypothesis-driven `nuclei`) | Pinned profiles only after the lab loop passes |
 | Dynamic capability registry (`ADR-014`, PR `#191`) | Parked; not merged |
 | Changes to enforced LOC/McCabe ratchets (`QUALITY_BAR.md`, `AGENTS.md`) | Forbidden in this sequence |

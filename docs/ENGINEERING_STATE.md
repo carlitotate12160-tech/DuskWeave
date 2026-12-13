@@ -194,6 +194,8 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
+**Active slice (`DW-M1-R1a-IMPL` candidate on `m1-resequence`):** implements `migrations/0043_generic_broker_core.sql`, `src/capability/**`, CLI fixture `Broker::dispatch` wiring in `src/m1_run_effect/https_loop/fixture.rs`, and `tests/capability_broker.rs`; PR/CI/review state belongs to GitHub (no merge or M1 seal claimed).
+
 **Next product action:** finish `DW-FIX-M1-PUBLIC-HTTPS-DECISION-CONTEXT-R1`
 (corrected public HTTPS decision context, migration `0042`; candidate, review
 and CI state belong to GitHub). AUD-005 then remains the maintenance step before
