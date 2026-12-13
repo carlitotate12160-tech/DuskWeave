@@ -2,7 +2,7 @@
 use super::delivery::{deliver_dns, deliver_https_step};
 use crate::m1_reasoning_cli;
 use duskweave::capability::adapters::{
-    MemoryBrokerStore, PgBrokerStore, lookup_campaign_run, stock_registry,
+    MemoryBrokerStore, PgBrokerStore, http_probe::head_outcome, lookup_campaign_run, stock_registry,
 };
 use duskweave::capability::{
     ActionEffect, Broker, ExecutionMode, RawActionRequest, RunState, RunStatus,
@@ -168,7 +168,11 @@ fn finish_head_acquire(
     ) {
         return Err(Fail::State("fixture_release_refused"));
     }
-    broker.commit_https_head(id, step, &fixture_head_result(admitted))?;
+    let Some(class) = head_outcome(&effect) else {
+        broker.block_https_head(id, step, "fixture_head_effect_unclassified")?;
+        return broker.close_https_effect_session(id, "blocked");
+    };
+    broker.commit_https_head(id, step, &fixture_head_result(admitted, class))?;
     deliver_https_step(broker, run, step)?;
     broker.close_https_effect_session(id, "completed")
 }
@@ -185,6 +189,7 @@ fn dispatch_head_via_broker(
         target: admitted.hostname.clone(),
         params: serde_json::json!({
             "approved_path": admitted.approved_path,
+            "ipv4": admitted.ipv4,
             "port": admitted.port,
             "method": admitted.method,
         }),
@@ -192,7 +197,10 @@ fn dispatch_head_via_broker(
         idempotency_key: format!("https-head:{step}:{}", admitted.attempt_id),
     };
     let mut conn = m1_reasoning_cli::broker_connection()?;
-    let db_row = lookup_campaign_run(&mut conn, run.request.run_id)?;
+    // `None` is a pre-`0043` schema; a `0043` schema without the run row fails closed.
+    let db_row = lookup_campaign_run(&mut conn, run.request.run_id)?
+        .map(|row| row.ok_or(Fail::State("run_not_found")))
+        .transpose()?;
     let (budget_steps, steps_used, stop_signal) = db_row.unwrap_or((200, 0, false));
     let mut state = build_broker_run_state(run, budget_steps, steps_used, stop_signal);
     let broker = Broker::new(stock_registry());
@@ -349,29 +357,15 @@ fn refresh_dns_answers(seed_name: &str) -> Vec<DnsAnswer> {
     }
 }
 
-fn fixture_head_result(req: &AdmittedHttpsHeadRequest) -> HttpsHeadResult {
+fn fixture_head_result(
+    req: &AdmittedHttpsHeadRequest,
+    (outcome, status_code, lim): (HttpsOutcomeKind, Option<u16>, &str),
+) -> HttpsHeadResult {
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1_700_000_000, |d| {
             i64::try_from(d.as_secs()).unwrap_or(1_700_000_000)
         });
-    let (outcome, status_code, lim) = match (req.hostname.as_str(), req.ipv4.as_str()) {
-        ("tlsfail.example.invalid", "198.51.100.10") => (
-            HttpsOutcomeKind::TlsFailed,
-            None,
-            "single_endpoint_tls_failed_not_whole_host",
-        ),
-        ("failboth.example.invalid", _) | (_, "198.51.100.10") => (
-            HttpsOutcomeKind::ConnectionFailed,
-            None,
-            "single_endpoint_connection_failed_not_whole_host",
-        ),
-        _ => (
-            HttpsOutcomeKind::HeadResponse,
-            Some(200),
-            "head_response_does_not_prove_access_or_objective_completion",
-        ),
-    };
     HttpsHeadResult {
         version: VERSION_HEAD_RESULT.into(),
         engagement_id: req.engagement_id,

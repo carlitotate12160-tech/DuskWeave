@@ -74,15 +74,11 @@ impl Broker {
         let target = canonicalize_target(&raw.target);
         let adapter = match evaluate_gates(&self.registry, run_state, &raw, &target) {
             Ok(adapter) => adapter,
-            Err((kind, reason)) => return record_refusal(store, &raw, &target, kind, reason),
+            Err((kind, reason)) => return record_refusal(store, &raw, kind, reason),
         };
         let admitted = admit_request(adapter.capability_id(), raw, target);
-        let refusal_payload = refusal_event_payload(
-            admitted.request_id(),
-            admitted.capability_id(),
-            admitted.target(),
-            None,
-        );
+        let refusal_payload =
+            refusal_event_payload(admitted.request_id(), admitted.capability_id(), None);
         match store.reserve_admitted_request(&admitted, &refusal_payload)? {
             ReserveOutcome::Refused(reason) => Ok(ActionEffect::Refused(reason.to_owned())),
             ReserveOutcome::Admitted { steps_used } => {
@@ -143,6 +139,9 @@ fn evaluate_gates<'a>(
         check_scope_mode_window(adapter.capability_id(), run_state, raw, canonical_target)
     {
         return Err(("GATE", reason));
+    }
+    if adapter.validate_params(&raw.params).is_err() {
+        return Err(("GATE", "invalid_capability_params"));
     }
     if let Err(reason) = check_budget_and_stop(run_state) {
         return Err(("GATE", reason));
@@ -254,13 +253,11 @@ fn admit_request(
 fn refusal_event_payload(
     request_id: Uuid,
     capability_id: &str,
-    target: &str,
     refused_reason: Option<&str>,
 ) -> Value {
     let mut obj = json!({
         "request_id": request_id,
         "capability_id": capability_id,
-        "target": target,
         "admitted": false,
         "dispatch_granted": false,
     });
@@ -276,13 +273,12 @@ fn refusal_event_payload(
 fn record_refusal(
     store: &mut dyn BrokerStore,
     raw: &RawActionRequest,
-    target: &str,
     kind: &str,
     reason: &str,
 ) -> Res<ActionEffect> {
-    let payload = refusal_event_payload(raw.request_id, &raw.capability_id, target, Some(reason));
+    let payload = refusal_event_payload(raw.request_id, &raw.capability_id, Some(reason));
     validate_bounded_json(&payload)?;
-    store.record_refused_request(raw, target, reason, kind, &payload)?;
+    store.record_refused_request(raw, reason, kind, &payload)?;
     Ok(ActionEffect::Refused(reason.to_owned()))
 }
 

@@ -28,7 +28,6 @@ impl BrokerStore for MemoryBrokerStore {
         _: &RawActionRequest,
         _: &str,
         _: &str,
-        _: &str,
         _: &Value,
     ) -> Res<()> {
         Ok(())
@@ -54,8 +53,12 @@ impl BrokerStore for MemoryBrokerStore {
     }
 }
 
-/// Read durable run budget/stop tuple if `0043` is applied and `run_id` is registered.
-pub fn lookup_campaign_run(conn: &mut Client, run_id: Uuid) -> Res<Option<(i32, i32, bool)>> {
+/// Read the durable run budget/stop tuple. The outer `None` means the `0043` ports are absent
+/// (pre-`0043` schema); `Some(None)` means they exist but `run_id` is not registered.
+pub fn lookup_campaign_run(
+    conn: &mut Client,
+    run_id: Uuid,
+) -> Res<Option<Option<(i32, i32, bool)>>> {
     let has_port: bool = conn
         .query_one(
             "SELECT pg_catalog.to_regprocedure('execution.broker_reserve_action(uuid,uuid,text,text,jsonb,text,text,uuid,jsonb)') IS NOT NULL",
@@ -72,7 +75,7 @@ pub fn lookup_campaign_run(conn: &mut Client, run_id: Uuid) -> Res<Option<(i32, 
             &[&run_id],
         )
         .map_err(|_| Fail::Store("fixture_reserve_unknown"))?;
-    Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+    Ok(Some(row.map(|r| (r.get(0), r.get(1), r.get(2)))))
 }
 
 pub struct PgBrokerStore {
@@ -89,7 +92,6 @@ impl BrokerStore for PgBrokerStore {
     fn record_refused_request(
         &mut self,
         raw: &RawActionRequest,
-        canonical_target: &str,
         reason: &str,
         event_kind: &str,
         event_payload: &Value,
@@ -100,14 +102,11 @@ impl BrokerStore for PgBrokerStore {
             .map_err(|_| Fail::Store("refusal_record_unknown"))?;
         let event_id = Uuid::new_v4();
         tx.execute(
-            "SELECT execution.broker_record_refusal($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            "SELECT execution.broker_record_refusal($1,$2,$3,$4,$5,$6,$7,$8)",
             &[
                 &raw.request_id,
                 &raw.run_id,
                 &raw.capability_id,
-                &canonical_target,
-                &raw.params,
-                &raw.custody_secret_ref,
                 &raw.idempotency_key,
                 &reason,
                 &event_id,

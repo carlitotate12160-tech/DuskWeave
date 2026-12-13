@@ -20,15 +20,18 @@ CREATE TABLE IF NOT EXISTS execution.action_requests (
     request_id uuid PRIMARY KEY,
     run_id uuid NOT NULL REFERENCES execution.campaign_runs(run_id),
     capability_id text NOT NULL,
-    target text NOT NULL,
-    params_jsonb jsonb NOT NULL,
+    target text NULL,
+    params_jsonb jsonb NULL,
     custody_secret_ref text NULL,
     idempotency_key text NOT NULL,
     admitted boolean NOT NULL DEFAULT false,
     refused_reason text NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (run_id, idempotency_key),
-    CHECK ((admitted AND refused_reason IS NULL) OR (NOT admitted AND refused_reason IS NOT NULL))
+    -- Closed projection (INV-005): a refused attempt keeps safe identifiers only.
+    CHECK ((admitted AND refused_reason IS NULL AND target IS NOT NULL AND params_jsonb IS NOT NULL)
+        OR (NOT admitted AND refused_reason IS NOT NULL AND target IS NULL
+            AND params_jsonb IS NULL AND custody_secret_ref IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS execution.action_effects (
@@ -73,8 +76,7 @@ REVOKE UPDATE, DELETE, TRUNCATE ON trajectory.campaign_events FROM PUBLIC;
 
 -- Narrow SECURITY DEFINER Broker write ports (compatible with qualify_owner / qualify_runtime).
 CREATE OR REPLACE FUNCTION execution.broker_record_refusal(
-    p_request_id uuid, p_run_id uuid, p_capability_id text, p_target text,
-    p_params jsonb, p_custody_secret_ref text, p_idempotency_key text,
+    p_request_id uuid, p_run_id uuid, p_capability_id text, p_idempotency_key text,
     p_refused_reason text, p_event_id uuid, p_event_kind text, p_event_payload jsonb
 ) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -85,11 +87,9 @@ BEGIN
     PERFORM 1 FROM execution.campaign_runs WHERE run_id = p_run_id FOR KEY SHARE;
     IF NOT FOUND THEN RAISE EXCEPTION 'run_not_found'; END IF;
     INSERT INTO execution.action_requests (
-        request_id, run_id, capability_id, target, params_jsonb,
-        custody_secret_ref, idempotency_key, admitted, refused_reason
+        request_id, run_id, capability_id, idempotency_key, admitted, refused_reason
     ) VALUES (
-        p_request_id, p_run_id, p_capability_id, p_target, p_params,
-        p_custody_secret_ref, p_idempotency_key, false, p_refused_reason
+        p_request_id, p_run_id, p_capability_id, p_idempotency_key, false, p_refused_reason
     );
     INSERT INTO trajectory.campaign_events (event_id, run_id, kind, payload)
     VALUES (p_event_id, p_run_id, p_event_kind, p_event_payload);
@@ -118,11 +118,9 @@ BEGIN
     END IF;
     IF reason IS NOT NULL THEN
         INSERT INTO execution.action_requests (
-            request_id, run_id, capability_id, target, params_jsonb,
-            custody_secret_ref, idempotency_key, admitted, refused_reason
+            request_id, run_id, capability_id, idempotency_key, admitted, refused_reason
         ) VALUES (
-            p_request_id, p_run_id, p_capability_id, p_target, p_params,
-            p_custody_secret_ref, p_idempotency_key, false, reason
+            p_request_id, p_run_id, p_capability_id, p_idempotency_key, false, reason
         );
         INSERT INTO trajectory.campaign_events (event_id, run_id, kind, payload)
         VALUES (p_event_id, p_run_id, 'GATE',
@@ -168,7 +166,7 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION
-    execution.broker_record_refusal(uuid, uuid, text, text, jsonb, text, text, text, uuid, text, jsonb),
+    execution.broker_record_refusal(uuid, uuid, text, text, text, uuid, text, jsonb),
     execution.broker_reserve_action(uuid, uuid, text, text, jsonb, text, text, uuid, jsonb),
     execution.broker_record_effect(uuid, uuid, uuid, text, jsonb, uuid, jsonb)
 FROM PUBLIC;
@@ -180,7 +178,7 @@ BEGIN
         GRANT SELECT ON execution.campaign_runs, execution.action_requests,
                         execution.action_effects, trajectory.campaign_events TO dw_m1_broker;
         GRANT EXECUTE ON FUNCTION
-            execution.broker_record_refusal(uuid, uuid, text, text, jsonb, text, text, text, uuid, text, jsonb),
+            execution.broker_record_refusal(uuid, uuid, text, text, text, uuid, text, jsonb),
             execution.broker_reserve_action(uuid, uuid, text, text, jsonb, text, text, uuid, jsonb),
             execution.broker_record_effect(uuid, uuid, uuid, text, jsonb, uuid, jsonb)
         TO dw_m1_broker;

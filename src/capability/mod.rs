@@ -14,6 +14,8 @@ use uuid::Uuid;
 /// Object-safe capability execution adapter. Invoked only with a Broker-admitted request.
 pub trait CapabilityAdapter: Send + Sync {
     fn capability_id(&self) -> &'static str;
+    /// Full params contract, checked at Gate 2 so refused params are never persisted (INV-005).
+    fn validate_params(&self, params: &Value) -> Res<()>;
     fn execute(&self, req: &AdmittedActionRequest) -> Res<ActionEffect>;
 }
 
@@ -113,10 +115,10 @@ pub enum ReserveOutcome {
 }
 
 pub trait BrokerStore {
+    /// Persist safe identifiers only: never `raw.target`, `raw.params` or `raw.custody_secret_ref`.
     fn record_refused_request(
         &mut self,
         raw: &RawActionRequest,
-        canonical_target: &str,
         reason: &str,
         event_kind: &str,
         event_payload: &Value,
