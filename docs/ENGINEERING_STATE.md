@@ -125,7 +125,8 @@ separately authorized and executed on coordinated infrastructure.
 [the slice design](design/DW-M1-R1a-broker-slice.md). No live target contact or
 M1 seal is claimed.
 
-**Earlier merged delivery:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
+**Historical provenance (earlier merged delivery):**
+`DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
 [PR #183](https://github.com/carlitotate12160-tech/DuskWeave/pull/183), candidate
 `a620ac596e22fb640dac8a75863543cd9b12f41c`, merged as
 `71b774f10c0f022777d7cc2d8a63fde0b0ec0a0d` over PR #182 /
@@ -202,18 +203,20 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Active slice (`DW-M1-R1b`, CI only):** require a pinned Gitleaks secret scan
-through `ci-ok` and classify plain Markdown under `docs/design/` into the
+**Current assigned work (`DW-M1-R1b`, CI only, branch `m1-r1b-ci-gate`):**
+require a pinned Gitleaks secret scan through `ci-ok` and classify plain Markdown under `docs/design/` into the
 documentation lane; no runtime change. The scan is static credential-leak
 detection supporting INV-005, not the complete sensitive-data boundary. PR, CI
 and review state belong to GitHub.
 
+**Next action:** complete R1b delivery (required CI and the assigned review).
+The capability after it is selected from evidence; this section keeps no second
+pilot sequence.
+
 **Deferred outside this slice:** production campaign-run registration and
 Mission/session-fence integration of `execution.campaign_runs`
 ([design section 8](design/DW-M1-R1a-broker-slice.md#8-explicitly-deferred-scope)).
-AUD-005 remains open maintenance debt; neither R1a nor R1b completes it. This
-section keeps no second pilot sequence, and the next capability is selected from
-evidence.
+AUD-005 remains open maintenance debt; neither R1a nor R1b completes it.
 
 **Offline boundary carried from
 [PR #190](https://github.com/carlitotate12160-tech/DuskWeave/pull/190)** (merged as `2409670`,
