@@ -1040,9 +1040,69 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  gitleaks:
+    # Required on every event and scope: static credential-leak detection.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: "8.24.3"
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+      # Qualifies the detector the scan above installed; it never scans or
+      # waives the checkout. The canary is synthetic, not an issued credential.
+      - name: Synthetic scanner smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          engine="$(command -v gitleaks)" || { echo "smoke: scanner binary unavailable"; exit 1; }
+          engine="$(realpath "$engine")"
+          [ -x "$engine" ] || { echo "smoke: scanner binary not executable"; exit 1; }
+          if [ "$("$engine" version)" != "8.24.3" ]; then
+            echo "smoke: unexpected engine version"
+            exit 1
+          fi
+          echo "smoke: engine gitleaks 8.24.3"
+          work="$(mktemp -d "$RUNNER_TEMP/gitleaks-smoke.XXXXXX")"
+          trap 'rm -rf -- "${work:?}"' EXIT
+          fixture="$work/repo"
+          git init -q "$fixture"
+          git -C "$fixture" config user.name "Synthetic CI"
+          git -C "$fixture" config user.email "ci@example.invalid"
+          scan() {
+            "$engine" detect --source "$fixture" --redact --no-banner --exit-code=2 \
+              --report-format=json --report-path "$1" >/dev/null 2>&1
+          }
+          echo "synthetic clean fixture" > "$fixture/clean.txt"
+          git -C "$fixture" add clean.txt
+          git -C "$fixture" commit -qm clean
+          scan "$work/clean.json" || { echo "smoke: clean fixture scan failed"; exit 1; }
+          jq -e 'type == "array" and length == 0' "$work/clean.json" >/dev/null \
+            || { echo "smoke: clean fixture report is not empty"; exit 1; }
+          echo "smoke: clean fixture passed"
+          printf '%s%s%s%s' 'AK' 'IA' 'BCDEFGHI' 'JKLMNOPQ' > "$fixture/canary.txt"
+          git -C "$fixture" add canary.txt
+          git -C "$fixture" commit -qm canary
+          status=0
+          scan "$work/canary.json" || status=$?
+          if [ "$status" -ne 2 ]; then
+            echo "smoke: canary scan exited $status, expected 2"
+            exit 1
+          fi
+          jq -e 'type == "array" and any(.[]; .RuleID == "aws-access-token" and .File == "canary.txt")' \
+            "$work/canary.json" >/dev/null || { echo "smoke: expected finding missing"; exit 1; }
+          echo "smoke: canary detection passed"
+
   ci-ok:
     name: ci-ok
-    needs: [changes, links, structure, metrics, rust, codeql, dependencies, go-boundary]
+    needs: [changes, links, structure, metrics, rust, codeql, dependencies, go-boundary, gitleaks]
     if: always()
     runs-on: ubuntu-latest
     steps:

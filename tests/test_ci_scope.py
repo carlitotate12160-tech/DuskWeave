@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/ci_scope.py"
-JOBS = ("changes", "links", "structure", "metrics", "rust", "codeql", "dependencies", "go-boundary")
+JOBS = ("changes", "links", "structure", "metrics", "rust", "codeql", "dependencies", "go-boundary", "gitleaks")
 
 
 class ScopeHistory(unittest.TestCase):
