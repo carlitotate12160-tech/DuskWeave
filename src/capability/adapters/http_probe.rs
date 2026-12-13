@@ -101,9 +101,15 @@ fn validate_probe_params(params: &Value) -> Res<(&str, &str)> {
     let path = obj
         .get("approved_path")
         .and_then(Value::as_str)
-        .filter(|path| valid_approved_path(path))
+        .filter(|path| valid_approved_path(path) && is_plain_path(path))
         .ok_or(Fail::Input("invalid_http_probe_params"))?;
     Ok((path, ipv4))
+}
+
+/// ADR-013: visible ASCII only, with no query or fragment.
+fn is_plain_path(path: &str) -> bool {
+    path.bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'?' && b != b'#')
 }
 
 fn check_optional_port_method(obj: &Map<String, Value>) -> Res<()> {

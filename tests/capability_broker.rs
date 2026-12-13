@@ -332,12 +332,19 @@ fn m_refused_and_prevalidation_content_is_never_persisted() {
     let r = raw(id, "http_probe", H, extra, "m-params");
     let got = stock.dispatch(&mut ctx.store, &mut ctx.st, r).unwrap();
     assert_eq!(got, ref_d("invalid_capability_params"));
+    let paths = ["/health?x=sentinel", "/health#sentinel", "/sentinel\t"];
+    for (i, path) in paths.into_iter().enumerate() {
+        let params = json!({"approved_path":path,"ipv4":"198.51.100.11"});
+        let r = raw(id, "http_probe", H, params, &format!("m-path-{i}"));
+        let got = stock.dispatch(&mut ctx.store, &mut ctx.st, r).unwrap();
+        assert_eq!(got, ref_d("invalid_capability_params"), "{path:?}");
+    }
     let stop = "UPDATE execution.campaign_runs SET stop_signal=true WHERE run_id=$1";
     native::admin().execute(stop, &[&id]).unwrap();
     let r = raw(id, "http_probe", H, note, "m-reserve");
     assert_eq!(ctx.disp(r).unwrap(), ref_d("stop_signal_active"));
     assert_eq!(ctx.calls.load(Ordering::SeqCst), 0);
-    assert_closed_projection(id, 3);
+    assert_closed_projection(id, 6);
 }
 
 type R = RawReq;

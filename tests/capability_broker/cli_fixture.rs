@@ -59,13 +59,21 @@ fn prepare_cli_db() -> (Option<upgrade_db::OwnedUpgradeDatabase>, String) {
     (owned, out)
 }
 
-fn cli_in(var: &str, db: &str) -> (String, Client) {
-    let raw = std::env::var(var).unwrap();
+/// Child DSN for database `db`, from either DSN form the operator environment may use.
+fn with_dbname(raw: &str, db: &str) -> String {
     let cfg: postgres::Config = raw.parse().unwrap();
+    if !raw.starts_with("postgres://") && !raw.starts_with("postgresql://") {
+        // Keyword form: the last `dbname` wins.
+        return format!("{raw} dbname={db}");
+    }
     let (a, b) = (format!("/{}", cfg.get_dbname().unwrap()), format!("/{db}"));
-    let dsn = raw.replacen(&a, &b, 1);
-    let c2: postgres::Config = dsn.parse().unwrap();
-    (dsn, c2.connect(NoTls).unwrap())
+    raw.replacen(&a, &b, 1)
+}
+
+fn cli_in(var: &str, db: &str) -> (String, Client) {
+    let dsn = with_dbname(&std::env::var(var).unwrap(), db);
+    let config: postgres::Config = dsn.parse().unwrap();
+    (dsn, config.connect(NoTls).unwrap())
 }
 
 fn seed_cli_run(db: &str, slot: u128, register_run: bool) -> (Value, Uuid) {
@@ -223,6 +231,12 @@ fn l_cli_unregistered_campaign_run_is_run_not_found_and_writes_nothing() {
     let _srv = fixture::Server::start("127.0.0.1:18083", srv_reply);
     let out = run_m1_cli(&db, run_id, &q);
     assert!(!out.status.success(), "{out:?}");
+    // The parent drops the child's category, so pin the phase that does the lookup.
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(r#""phase":"acquisition_two","steps""#),
+        "{out:?}"
+    );
     let count = "SELECT (SELECT count(*) FROM execution.action_requests WHERE run_id=$1)+(SELECT count(*) FROM trajectory.campaign_events WHERE run_id=$1)+(SELECT count(*) FROM execution.fixture_https_results WHERE run_id=$1)";
     let row = upgrade_db::admin_in(&db)
         .query_one(count, &[&run_id])
@@ -230,5 +244,17 @@ fn l_cli_unregistered_campaign_run_is_run_not_found_and_writes_nothing() {
     assert_eq!(row.get::<_, i64>(0), 0, "{out:?}");
     if let Some(o) = owned {
         o.finish().unwrap();
+    }
+}
+
+#[test]
+fn n_child_dsn_rebinds_the_database_for_uri_and_keyword_forms() {
+    for raw in [
+        "postgres://u:p%40w@127.0.0.1:5432/primary",
+        "postgresql://u@127.0.0.1/primary?connect_timeout=5",
+        "host=127.0.0.1 port=5432 user=u dbname=primary",
+    ] {
+        let config: postgres::Config = with_dbname(raw, "owned").parse().unwrap();
+        assert_eq!(config.get_dbname(), Some("owned"), "{raw}");
     }
 }
