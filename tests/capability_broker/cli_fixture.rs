@@ -64,9 +64,10 @@ fn prepare_cli_db() -> (Option<upgrade_db::OwnedUpgradeDatabase>, String) {
 fn with_dbname(raw: &str, db: &str) -> String {
     // Both forms take a later `dbname` over an earlier one, however the first was spelled.
     let sep = match raw {
-        uri if !uri.starts_with("postgres://") && !uri.starts_with("postgresql://") => ' ',
-        uri if uri.contains('?') => '&',
-        _ => '?',
+        uri if !uri.starts_with("postgres://") && !uri.starts_with("postgresql://") => " ",
+        uri if uri.ends_with(['?', '&']) => "",
+        uri if uri.contains('?') => "&",
+        _ => "?",
     };
     format!("{raw}{sep}dbname={db}")
 }
@@ -257,6 +258,8 @@ fn n_child_dsn_rebinds_the_database_for_uri_and_keyword_forms() {
         "postgres://u:p%40w@127.0.0.1:5432/primary",
         "postgresql://u@127.0.0.1/primary?connect_timeout=5",
         "postgres://u@127.0.0.1/%70rimary",
+        "postgres://u@127.0.0.1/primary?",
+        "postgres://u@127.0.0.1/primary?connect_timeout=5&",
         "host=127.0.0.1 port=5432 user=u dbname=primary",
     ] {
         let config: postgres::Config = with_dbname(raw, "owned").parse().unwrap();
