@@ -63,10 +63,13 @@ fn prepare_cli_db() -> (Option<upgrade_db::OwnedUpgradeDatabase>, String) {
 /// Child DSN for database `db`, from either DSN form the operator environment may use.
 fn with_dbname(raw: &str, db: &str) -> String {
     // Both forms take a later `dbname` over an earlier one, however the first was spelled.
-    let sep = match raw {
-        uri if !uri.starts_with("postgres://") && !uri.starts_with("postgresql://") => " ",
-        uri if uri.ends_with(['?', '&']) => "",
-        uri if uri.contains('?') => "&",
+    let uri = ["postgres://", "postgresql://"]
+        .iter()
+        .any(|scheme| raw.starts_with(scheme));
+    let sep = match (uri, raw.ends_with(['?', '&']), raw.contains('?')) {
+        (false, ..) => " ",
+        (_, true, _) => "",
+        (_, _, true) => "&",
         _ => "?",
     };
     format!("{raw}{sep}dbname={db}")
