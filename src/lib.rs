@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! DuskWeave M0A: durable mission registration and sourced history.
 
+pub mod capability;
 pub mod input;
 pub mod m1_inference_budget;
 pub mod m1_inference_permission;
