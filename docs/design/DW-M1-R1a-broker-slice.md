@@ -3,7 +3,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Packet / Mode** | `DW-M1-R1a` — `DESIGN` (specification only; zero runtime code or migration changes in this PR) |
-| **Status** | `PROPOSED` — draft design specification; never self-accepted, grants no live execution authority, qualification, or M1 seal |
+| **Status** | `ACCEPTED` — product owner, 2026-12-13 (Asia/Jakarta), by conversation approval of `cae0f45bc04c6017f16c3150fa33b8c8365f987a` (PR #196); grants no live execution authority, qualification, or M1 seal |
 | **Authoring Base** | `24096700ca781ba38dbda0da8002eb3b49960c11` (`master`, branch `m1-resequence`) |
 | **Concrete Reader / Reuse** | Follow-up implementation packet `DW-M1-R1a-IMPL` and downstream packets `R1b`, `R1c`, and `R2` (owner-authorized single permanent design spec) |
 | **Governing Authority** | [PRD-000](../prd/PRD-000-product-thesis.md), [PRD-010](../prd/PRD-010-sensitive-data-handling.md), [ADR-011](../adr/ADR-011-sensitive-data-barrier.md), [ADR-013](../adr/ADR-013-capability-contract.md), [ADR-015](../adr/ADR-015-execution-boundary.md), [ADR-016](../adr/ADR-016-execution-broker.md), [M1 Enabling Architecture](../contracts/M1-enabling-architecture.md) |
