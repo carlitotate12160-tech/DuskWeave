@@ -1100,6 +1100,35 @@ jobs:
             "$work/canary.json" >/dev/null || { echo "smoke: expected finding missing"; exit 1; }
           echo "smoke: canary detection passed"
 
+      # The action above walks --no-merges --first-parent over the first page of
+      # pull-request commits, so merged side branches can slip past it. Scan the
+      # whole introduced range with the same qualified engine.
+      - name: Scan every introduced commit
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) base="$PR_BASE" head="$PR_HEAD" ;;
+            push) base="$PUSH_BEFORE" head="$PUSH_HEAD" ;;
+            *) echo "range scan: $EVENT already scans full history"; exit 0 ;;
+          esac
+          git rev-parse --verify --quiet "$head^{commit}" >/dev/null || { echo "range scan: head unavailable"; exit 1; }
+          if git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+            range="$base..$head"
+          elif [ "$EVENT" = "push" ]; then
+            range="$head"
+          else
+            echo "range scan: pull request base unavailable"
+            exit 1
+          fi
+          gitleaks detect --source . --redact --verbose --no-banner --exit-code=2 --log-opts="$range"
+
   ci-ok:
     name: ci-ok
     needs: [changes, links, structure, metrics, rust, codeql, dependencies, go-boundary, gitleaks]

@@ -1,5 +1,6 @@
 """Required Gitleaks result, its workflow wiring and the docs/design lane."""
 import re
+import subprocess
 import unittest
 
 import test_ci_scope as support
@@ -8,6 +9,7 @@ WORKFLOW = support.SCRIPT.parents[1] / ".github/workflows/doc-check.yml"
 SCAN_ACTION = "gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 SMOKE_STEP = "Synthetic scanner smoke check"
+RANGE_STEP = "Scan every introduced commit"
 DOCS_SKIPS = {"rust": "skipped", "go-boundary": "skipped"}
 
 
@@ -64,6 +66,12 @@ class GitleaksWorkflowWiring(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn(text, block)
         self.assertLess(block.index(SCAN_ACTION), block.index(SMOKE_STEP))
+        self.assertLess(block.index(SMOKE_STEP), block.index(RANGE_STEP))
+        for text in ("PR_BASE: ${{ github.event.pull_request.base.sha }}",
+                     "PR_HEAD: ${{ github.event.pull_request.head.sha }}",
+                     "PUSH_BEFORE: ${{ github.event.before }}",
+                     "PUSH_HEAD: ${{ github.sha }}", "EVENT: ${{ github.event_name }}"):
+            self.assertIn(text, block)
 
     def test_smoke_step_reuses_the_installed_engine_and_asserts_exact_results(self):
         body = support.step_body(self.job(), SMOKE_STEP)
@@ -93,6 +101,70 @@ class GitleaksWorkflowWiring(unittest.TestCase):
     def test_canary_is_never_stored_assembled(self):
         canary = "".join(("AK", "IA", "BCDEFGHI", "JKLMNOPQ"))
         self.assertNotIn(canary, WORKFLOW.read_text(encoding="utf-8"))
+
+
+class IntroducedRangeScan(unittest.TestCase):
+    """Execute the real range-scan body; the stub logs what that range would walk."""
+
+    def setUp(self):
+        self.history = support.ScopeHistory(methodName="runTest")
+        self.addCleanup(self.history.doCleanups)
+        self.history.setUp()
+        git = self.history.git
+        git("checkout", "-qb", "feature")
+        self.commit("feature.txt", "feature clean")
+        git("checkout", "-qb", "side")
+        self.commit("side.txt", "side branch")
+        git("checkout", "-q", "feature")
+        git("merge", "-q", "--no-ff", "side", "-m", "merge side")
+        self.head = git("rev-parse", "HEAD").strip()
+
+    def commit(self, name, subject):
+        self.history.write(name, f"{subject}\n")
+        self.history.git("add", name)
+        self.history.git("commit", "-qm", subject)
+
+    def scan(self, event, base, stub_exit=0):
+        step = support.step_body(support.job_blocks(WORKFLOW)["gitleaks"], RANGE_STEP)
+        root = self.history.root
+        (root / "stub").mkdir(exist_ok=True)
+        (root / "stub/gitleaks").write_bytes(
+            b'#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in --log-opts=*) '
+            b'git log --format=%s ${a#--log-opts=} > seen.txt ;; esac; done\n'
+            + f"exit {stub_exit}\n".encode())
+        preamble = (f'chmod +x stub/gitleaks\nexport PATH="$PWD/stub:$PATH" EVENT={event}\n'
+                    f'export PR_BASE={base} PR_HEAD={self.head}\n'
+                    f'export PUSH_BEFORE={base} PUSH_HEAD={self.head}\n')
+        (root / "range.sh").write_bytes((preamble + step).encode())
+        (root / "seen.txt").unlink(missing_ok=True)
+        result = subprocess.run(["bash", "range.sh"], cwd=root, capture_output=True, text=True)
+        seen = root / "seen.txt"
+        return result.returncode, seen.read_text().splitlines() if seen.exists() else None
+
+    def test_range_includes_commits_the_first_parent_walk_hides(self):
+        hidden = self.history.git("log", "--format=%s", "--no-merges", "--first-parent",
+                                  f"{self.history.base}..{self.head}").splitlines()
+        self.assertNotIn("side branch", hidden)
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                code, seen = self.scan(event, self.history.base)
+                self.assertEqual(code, 0)
+                self.assertEqual(sorted(seen), ["feature clean", "merge side", "side branch"])
+
+    def test_push_without_a_usable_before_scans_all_reachable_history(self):
+        for base in ("0" * 40, "1" * 40):
+            with self.subTest(base=base):
+                code, seen = self.scan("push", base)
+                self.assertEqual((code, len(seen)), (0, 4))
+
+    def test_unusable_pull_request_base_and_findings_fail_the_step(self):
+        self.assertEqual(self.scan("pull_request", "1" * 40), (1, None))
+        self.assertNotEqual(self.scan("pull_request", self.history.base, stub_exit=2)[0], 0)
+
+    def test_full_history_events_add_no_range_scan(self):
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertEqual(self.scan(event, self.history.base), (0, None))
 
 
 class DesignDocumentLane(unittest.TestCase):
