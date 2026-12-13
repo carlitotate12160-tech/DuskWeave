@@ -1,0 +1,4 @@
+# Owner-authorized (2026-12-13, PR #198). Exact commit fingerprints only; never add
+# a path or rule wildcard. Both are synthetic test sentinels already in master history.
+9d6cd89d8349c57dfca67e0a246daf1e5125f339:tests/test_ci_candidate_database.py:generic-api-key:154
+49ecb848213301ce4769df7000883a688350a7ef:tests/m1_permission_cli.rs:generic-api-key:243

@@ -80,6 +80,16 @@ class GitleaksWorkflowWiring(unittest.TestCase):
         for forbidden in ("set -x", "xtrace", "curl", "wget", "EXAMPLE"):
             self.assertNotIn(forbidden, body)
 
+    def test_ignore_file_lists_only_the_two_accepted_historical_sentinels(self):
+        lines = (support.SCRIPT.parents[1] / ".gitleaksignore").read_text(
+            encoding="utf-8").splitlines()
+        self.assertEqual(
+            [line for line in lines if line and not line.startswith("#")],
+            ["9d6cd89d8349c57dfca67e0a246daf1e5125f339:"
+             "tests/test_ci_candidate_database.py:generic-api-key:154",
+             "49ecb848213301ce4769df7000883a688350a7ef:"
+             "tests/m1_permission_cli.rs:generic-api-key:243"])
+
     def test_canary_is_never_stored_assembled(self):
         canary = "".join(("AK", "IA", "BCDEFGHI", "JKLMNOPQ"))
         self.assertNotIn(canary, WORKFLOW.read_text(encoding="utf-8"))
