@@ -61,13 +61,13 @@ fn prepare_cli_db() -> (Option<upgrade_db::OwnedUpgradeDatabase>, String) {
 
 /// Child DSN for database `db`, from either DSN form the operator environment may use.
 fn with_dbname(raw: &str, db: &str) -> String {
-    let cfg: postgres::Config = raw.parse().unwrap();
-    if !raw.starts_with("postgres://") && !raw.starts_with("postgresql://") {
-        // Keyword form: the last `dbname` wins.
-        return format!("{raw} dbname={db}");
-    }
-    let (a, b) = (format!("/{}", cfg.get_dbname().unwrap()), format!("/{db}"));
-    raw.replacen(&a, &b, 1)
+    // Both forms take a later `dbname` over an earlier one, however the first was spelled.
+    let sep = match raw {
+        uri if !uri.starts_with("postgres://") && !uri.starts_with("postgresql://") => ' ',
+        uri if uri.contains('?') => '&',
+        _ => '?',
+    };
+    format!("{raw}{sep}dbname={db}")
 }
 
 fn cli_in(var: &str, db: &str) -> (String, Client) {
@@ -252,6 +252,7 @@ fn n_child_dsn_rebinds_the_database_for_uri_and_keyword_forms() {
     for raw in [
         "postgres://u:p%40w@127.0.0.1:5432/primary",
         "postgresql://u@127.0.0.1/primary?connect_timeout=5",
+        "postgres://u@127.0.0.1/%70rimary",
         "host=127.0.0.1 port=5432 user=u dbname=primary",
     ] {
         let config: postgres::Config = with_dbname(raw, "owned").parse().unwrap();
