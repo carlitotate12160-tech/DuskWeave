@@ -117,7 +117,16 @@ repinning or artifact-only steps. `dw-qualify dev-deploy` and the embedded
 SQL/Docker qualification and any target contact remain unclaimed until
 separately authorized and executed on coordinated infrastructure.
 
-**Latest merged delivery:** `DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
+**Latest merged delivery:** `DW-M1-R1a` generic Execution Broker slice,
+[PR #197](https://github.com/carlitotate12160-tech/DuskWeave/pull/197), merged as
+`e7ab2557e38ebec62ac2ff19f753c7cc92df8f2b`: `migrations/0043_generic_broker_core.sql`,
+`src/capability/**`, the CLI fixture `Broker::dispatch` wiring in
+`src/m1_run_effect/https_loop/fixture.rs` and `tests/capability_broker.rs`, per
+[the slice design](design/DW-M1-R1a-broker-slice.md). No live target contact or
+M1 seal is claimed.
+
+**Historical provenance (earlier merged delivery):**
+`DW-M1-PUBLIC-HTTPS-CANDIDATE-BRIDGE-R1`,
 [PR #183](https://github.com/carlitotate12160-tech/DuskWeave/pull/183), candidate
 `a620ac596e22fb640dac8a75863543cd9b12f41c`, merged as
 `71b774f10c0f022777d7cc2d8a63fde0b0ec0a0d` over PR #182 /
@@ -194,21 +203,30 @@ fixtures. These are not a seal, paid-provider qualification or live
 qualification; legacy libcurl remains only for its explicitly retained old
 profiles and M0 consumers.
 
-**Active slice (`DW-M1-R1a-IMPL` candidate on `m1-resequence`):** implements `migrations/0043_generic_broker_core.sql`, `src/capability/**`, CLI fixture `Broker::dispatch` wiring in `src/m1_run_effect/https_loop/fixture.rs`, and `tests/capability_broker.rs`; PR/CI/review state belongs to GitHub (no merge or M1 seal claimed).
+**Current assigned work (`DW-M1-R1b`, CI only, branch `m1-r1b-ci-gate`):**
+require a pinned Gitleaks secret scan through `ci-ok` and classify plain Markdown under `docs/design/` into the
+documentation lane; no runtime change. The scan is static credential-leak
+detection supporting INV-005, not the complete sensitive-data boundary. PR, CI
+and review state belong to GitHub.
 
-**Next product action:** finish `DW-FIX-M1-PUBLIC-HTTPS-DECISION-CONTEXT-R1`
-(corrected public HTTPS decision context, migration `0042`; candidate, review
-and CI state belong to GitHub). AUD-005 then remains the maintenance step before
-another capability; this section keeps no second pilot sequence, and the next
-capability is selected from evidence after that.
+**Next action:** complete R1b delivery (required CI and the assigned review).
+The capability after it is selected from evidence; this section keeps no second
+pilot sequence.
 
-**Offline candidate boundary:** migration `0042` is a draft overlay applied to no
-deployed database. This candidate is `NOT_READY_DEV_HOST`: schema `0041` lacks
+**Deferred outside this slice:** production campaign-run registration and
+Mission/session-fence integration of `execution.campaign_runs`
+([design section 8](design/DW-M1-R1a-broker-slice.md#8-explicitly-deferred-scope)).
+AUD-005 remains open maintenance debt; neither R1a nor R1b completes it.
+
+**Offline boundary carried from
+[PR #190](https://github.com/carlitotate12160-tech/DuskWeave/pull/190)** (merged as `2409670`,
+`DW-FIX-M1-PUBLIC-HTTPS-DECISION-CONTEXT-R1`): migration `0042` is a draft
+overlay applied to no deployed database. That delivery is `NOT_READY_DEV_HOST`: schema `0041` lacks
 the required effect-snapshot function, and schema `0042` differs from the
 dev-host verifier's embedded `0041` assertion corpus (the autonomous and the
 successor pack assertions). Compatible schema/verifier integration is a
 remaining dependency of a later assigned delivery; it is not a reason to bypass
-the dev-host probe, and this change performs no release promotion, no `0042`
+the dev-host probe, and it performed no release promotion, no `0042`
 application on any host and no M1 seal. Earlier bounded observations (including
 the retained `BLOCKED_NATIVE` debug-binary timing observation and the expired
 retained preparation `06696693-5b7b-4af4-8d22-5e38e8098bee`) are historical

@@ -15,8 +15,9 @@ SKILL_DOCS = {
     ".agents/skills/duskweave-engineering/references/packet-template.md",
     ".agents/skills/duskweave-adversarial-review/SKILL.md",
 }
-DOC_PATTERN = r"docs/(?:adr|prd|contracts|build-order|workflows)/[A-Za-z0-9_./-]+\.md"
-REQUIRED = {"changes", "links", "structure", "metrics", "rust", "codeql", "dependencies", "go-boundary"}
+DOC_PATTERN = r"docs/(?:adr|prd|contracts|build-order|workflows|design)/[A-Za-z0-9_./-]+\.md"
+REQUIRED = {"changes", "links", "structure", "metrics", "rust", "codeql", "dependencies", "go-boundary",
+            "gitleaks"}
 
 
 def git(*args):
