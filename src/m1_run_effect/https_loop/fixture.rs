@@ -197,10 +197,8 @@ fn dispatch_head_via_broker(
         idempotency_key: format!("https-head:{step}:{}", admitted.attempt_id),
     };
     let mut conn = m1_reasoning_cli::broker_connection()?;
-    // `None` is a pre-`0043` schema; a `0043` schema without the run row fails closed.
-    let db_row = lookup_campaign_run(&mut conn, run.request.run_id)?
-        .map(|row| row.ok_or(Fail::State("run_not_found")))
-        .transpose()?;
+    // `None` is a pre-`0043` schema; the lookup fails closed on an unregistered run.
+    let db_row = lookup_campaign_run(&mut conn, run.request.run_id)?;
     let (budget_steps, steps_used, stop_signal) = db_row.unwrap_or((200, 0, false));
     let mut state = build_broker_run_state(run, budget_steps, steps_used, stop_signal);
     let broker = Broker::new(stock_registry());

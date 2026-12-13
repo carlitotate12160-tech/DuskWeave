@@ -53,12 +53,9 @@ impl BrokerStore for MemoryBrokerStore {
     }
 }
 
-/// Read the durable run budget/stop tuple. The outer `None` means the `0043` ports are absent
-/// (pre-`0043` schema); `Some(None)` means they exist but `run_id` is not registered.
-pub fn lookup_campaign_run(
-    conn: &mut Client,
-    run_id: Uuid,
-) -> Res<Option<Option<(i32, i32, bool)>>> {
+/// Read the durable run budget/stop tuple. `None` means the `0043` ports are absent
+/// (pre-`0043` schema); a `0043` schema without the run row is `run_not_found`.
+pub fn lookup_campaign_run(conn: &mut Client, run_id: Uuid) -> Res<Option<(i32, i32, bool)>> {
     let has_port: bool = conn
         .query_one(
             "SELECT pg_catalog.to_regprocedure('execution.broker_reserve_action(uuid,uuid,text,text,jsonb,text,text,uuid,jsonb)') IS NOT NULL",
@@ -75,7 +72,8 @@ pub fn lookup_campaign_run(
             &[&run_id],
         )
         .map_err(|_| Fail::Store("fixture_reserve_unknown"))?;
-    Ok(Some(row.map(|r| (r.get(0), r.get(1), r.get(2)))))
+    let r = row.ok_or(Fail::State("run_not_found"))?;
+    Ok(Some((r.get(0), r.get(1), r.get(2))))
 }
 
 pub struct PgBrokerStore {

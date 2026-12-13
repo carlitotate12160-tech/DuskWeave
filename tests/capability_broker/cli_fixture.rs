@@ -2,9 +2,10 @@
 use super::{H, P0, bc, cnt, ensure_0043, native, pj, raw, state};
 use crate::{db_support, fixture, terrain, upgrade_db};
 use duskweave::{
+    Fail,
     capability::{
         ActionEffect as Eff, Broker, ExecutionMode,
-        adapters::{PgBrokerStore, stock_registry},
+        adapters::{PgBrokerStore, lookup_campaign_run, stock_registry},
     },
     postgres_mission::{PgAllocator, PgMissionStore},
     postgres_trajectory::PgTrajectory,
@@ -231,7 +232,10 @@ fn l_cli_unregistered_campaign_run_is_run_not_found_and_writes_nothing() {
     let _srv = fixture::Server::start("127.0.0.1:18083", srv_reply);
     let out = run_m1_cli(&db, run_id, &q);
     assert!(!out.status.success(), "{out:?}");
-    // The parent drops the child's category, so pin the phase that does the lookup.
+    // The parent drops the child's category: assert it at the lookup, and the phase here.
+    let mut child_conn = cli_in("DW_INFERENCE_BROKER_DATABASE_URL", &db).1;
+    let got = lookup_campaign_run(&mut child_conn, run_id);
+    assert_eq!(got, Err(Fail::State("run_not_found")));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains(r#""phase":"acquisition_two","steps""#),
